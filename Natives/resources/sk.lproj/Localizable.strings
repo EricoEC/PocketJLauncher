@@ -1,0 +1,69 @@
+/*
+  Localizable.strings
+  StringLocalization
+*/
+
+"game.menu.force_close" = "Vynútené ukončenie";
+"game.menu.log_output" = "Záznam výstupu";
+"game.menu.custom_controls" = "Vlastné ovládacie prvky";
+
+// The play button
+"Play" = "Hrať";
+"Snapshot" = "Snapshot";
+"Old-beta" = "Stará beta";
+"Old-alpha" = "Stará alfa";
+"Edit" = "Upraviť";
+"Remove" = "Odstrániť";
+
+"custom_controls.button_edit.name" = "Názov";
+"custom_controls.button_edit.size" = "Veľkosť";
+"custom_controls.button_edit.mapping" = "Priradenie ku klávese (bind)";
+"custom_controls.button_edit.orientation" = "Orientácia";
+"custom_controls.button_edit.toggleable" = "Prepnuteľné (toggle) - po ťuknutí klávesa ostane stlačená";
+"custom_controls.button_edit.swipeable" = "Posunovateľné";
+"custom_controls.button_edit.bg_color" = "Farba pozadia tlačidla";
+"custom_controls.button_edit.stroke_color" = "Farba obrysu tlačidla";
+
+"custom_controls.button_menu.add_subbutton" = "Pridať podtlačidlo";
+"custom_controls.control_menu.exit" = "Skončiť";
+"custom_controls.control_menu.save" = "Uložiť";
+"custom_controls.control_menu.load" = "Načítať";
+"custom_controls.control_menu.add_button" = "Pridať tlačidlo";
+
+"launcher.menu.custom_controls" = "Vlastné ovládacie prvky";
+"launcher.menu.install_jar" = "Inštalovať .jar";
+"login.option.add" = "Pridať účet";
+"login.option.select" = "Vybrať účet";
+
+"News" = "Novinky";
+"Settings" = "Nastavenie";
+"preference.section.control" = "Ovládanie";
+//"preference.section.footer.control" = "";
+"preference.section.java" = "Nastavenia Javy";
+
+"preference.title.game_directory" = "Zložka hry";
+"preference.title.cosmetica" = "Cosmetica Capeky";
+
+"preference.title.renderer" = "Renderer";
+"preference.title.java_args" = "Spúštacie argumenty pre JVM";
+"preference.title.auto_ram" = "Auto RAM";
+"preference.detail.auto_ram" = "Automaticky bude meniť množstvo RAM";
+"preference.detail.allocated_memory" = "Určite, koľko pamäti bude mať Minecraft";
+"欢迎加入交流群：QQ %@ 或 Telegram" = "Join the community: QQ %@ or Telegram";
+"扫码加入交流群" = "Scan to join the community";
+"完成" = "Done";
+"群号 %@" = "Group %@";
+"%@ 群二维码" = "%@ group QR code";
+"用 QQ 扫一扫加入群聊" = "Scan with QQ to join the group";
+"在 Telegram 中打开邀请链接" = "Open the invite in Telegram";
+"点按链接在 Telegram 中打开" = "Tap the link to open it in Telegram";
+"打开 %@" = "Open %@";
+"显示 %@ 群二维码" = "Show the %@ group QR code";
+"显示 QQ 与 Telegram 群二维码" = "Show the QQ and Telegram group QR codes";
+"点按打开群，或出示二维码" = "Tap to open the group, or show the QR code";
+"稍后可在设置中的最底部查看" = "You can find it at the bottom of Settings later.";
+"不再显示交流群入口" = "Hide the community entry";
+"三秒后隐藏，可在设置最底部重新找到" = "Hides after three seconds; find it at the bottom of Settings";
+"在首页显示交流群入口" = "Show the community entry on Home";
+"已隐藏" = "Hidden";
+"显示中" = "Shown";

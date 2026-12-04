@@ -1,0 +1,74 @@
+/*
+  Localizable.strings
+  StringLocalization
+*/
+
+"game.menu.force_close" = "Paksa tutup";
+"game.menu.log_output" = "Log output";
+"game.menu.custom_controls" = "Kawalan custom";
+
+// The play button
+"Play" = "Main";
+"Snapshot" = "Petikan";
+"Old-beta" = "Beta-lama";
+"Old-alpha" = "Alfa-lama";
+"Edit" = "Sunting";
+"Remove" = "Hapus";
+
+"custom_controls.button_edit.name" = "Nama";
+"custom_controls.button_edit.size" = "Saiz";
+"custom_controls.button_edit.mapping" = "Pemetaan";
+"custom_controls.button_edit.orientation" = "Orientasi";
+"custom_controls.button_edit.toggleable" = "Boleh Ditukar";
+"custom_controls.button_edit.bg_color" = "Warna Latar Belakang";
+"custom_controls.control_menu.exit" = "Keluar";
+"custom_controls.control_menu.save" = "Simpan";
+"custom_controls.control_menu.load" = "Memuat";
+"custom_controls.control_menu.add_button" = "Tambah butang";
+
+"launcher.menu.custom_controls" = "Kawalan custom";
+"launcher.menu.install_jar" = "Pasang .jar";
+"login.option.select" = "Pilih akaun";
+
+"News" = "Berita";
+"Settings" = "Tetapan";
+
+"preference.section.general" = "Tetapan Umum";
+"preference.section.video" = "Tetapan Video";
+"preference.section.debug" = "Tetapan UI Penyahpepijat";
+"preference.section.footer.debug" = "Selain daripada nyahpepijat, tetapan ini mungkin berguna untuk kawalan tersuai. Anda mungkin perlu memulakan semula pelancar untuk perubahan berkuat kuasa.";
+//"preference.section.footer.java" = "";
+
+"preference.title.confirm" = "Adakah anda pasti?";
+
+"preference.title.game_directory" = "Direktori permainan";
+"preference.title.cosmetica" = "Mantel Cosmetica";
+"preference.detail.debug_logging" = "Mengelog tetapan dan tindakan dalaman ke latestlog.txt. Ini membantu pembangun mencari isu dengan lebih mudah, tetapi Minecraft mungkin berjalan lebih perlahan kerana log akan ditulis dengan lebih kerap.";
+
+"preference.title.reset_settings" = "Tetapkan semula semua tetapan";
+"preference.title.confirm.reset_settings" = "Ini akan mengalih keluar semua pilihan tersuai anda, termasuk resolusi, saiz butang dan argumen Java.";
+"preference.title.done.reset_settings" = "Semua tetapan lalai telah dipulihkan.";
+
+"preference.title.renderer" = "Renderer";
+"preference.title.java_args" = "JVM Launch arguments";
+"preference.title.auto_ram" = "Auto RAM";
+"preference.detail.auto_ram" = "Membenarkan pelaras RAM automatik";
+"preference.detail.allocated_memory" = "Mengawal berapa banyak memori yang diberikan kepada Minecraft";
+"欢迎加入交流群：QQ %@ 或 Telegram" = "Join the community: QQ %@ or Telegram";
+"扫码加入交流群" = "Scan to join the community";
+"完成" = "Done";
+"群号 %@" = "Group %@";
+"%@ 群二维码" = "%@ group QR code";
+"用 QQ 扫一扫加入群聊" = "Scan with QQ to join the group";
+"在 Telegram 中打开邀请链接" = "Open the invite in Telegram";
+"点按链接在 Telegram 中打开" = "Tap the link to open it in Telegram";
+"打开 %@" = "Open %@";
+"显示 %@ 群二维码" = "Show the %@ group QR code";
+"显示 QQ 与 Telegram 群二维码" = "Show the QQ and Telegram group QR codes";
+"点按打开群，或出示二维码" = "Tap to open the group, or show the QR code";
+"稍后可在设置中的最底部查看" = "You can find it at the bottom of Settings later.";
+"不再显示交流群入口" = "Hide the community entry";
+"三秒后隐藏，可在设置最底部重新找到" = "Hides after three seconds; find it at the bottom of Settings";
+"在首页显示交流群入口" = "Show the community entry on Home";
+"已隐藏" = "Hidden";
+"显示中" = "Shown";

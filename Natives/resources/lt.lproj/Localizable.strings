@@ -1,0 +1,69 @@
+/*
+  Localizable.strings
+  StringLocalization
+*/
+
+"game.menu.force_close" = "Priverstinai išjungti";
+"game.menu.log_output" = "Žurnalo įrašai";
+"game.menu.custom_controls" = "Kontrolės";
+
+// The play button
+"Play" = "Žaisti";
+"Snapshot" = "Naujinimai";
+"Old-beta" = "Beta";
+"Old-alpha" = "Alpha";
+"Edit" = "Redaguoti";
+"Remove" = "Pašalinti";
+
+"custom_controls.button_edit.name" = "Pavadinimas";
+"custom_controls.button_edit.size" = "Dydis";
+"custom_controls.button_edit.mapping" = "Mygtukų sąrašas";
+"custom_controls.button_edit.orientation" = "Orientacija";
+"custom_controls.button_edit.toggleable" = "Perjungiama";
+"custom_controls.button_edit.swipeable" = "Perbraukiamas";
+"custom_controls.button_edit.bg_color" = "Fono spalva";
+"custom_controls.button_edit.stroke_color" = "Linijos spalva";
+
+"custom_controls.button_menu.add_subbutton" = "Pridetį mygtukų spintos mygtuką";
+"custom_controls.control_menu.exit" = "Išeiti";
+"custom_controls.control_menu.save" = "Išsaugoti";
+"custom_controls.control_menu.load" = "Įjungti";
+"custom_controls.control_menu.add_button" = "Pridėti mygtuką";
+
+"launcher.menu.custom_controls" = "Kontrolės";
+"launcher.menu.install_jar" = "Instaliuoti .jar";
+"login.option.select" = "Pasirinkti paskyrą";
+
+"News" = "Naujienos";
+"Settings" = "Nustatymai";
+"preference.section.control" = "Kontrolių redagavimas";
+//"preference.section.footer.control" = "";
+"preference.section.java" = "Java redagavimas";
+
+"preference.title.game_directory" = "Žaidimo failų vieta";
+"preference.title.cosmetica" = "\"Cosmetica\" apvalkalai";
+
+"preference.title.renderer" = "Vaizdo generatorius";
+"preference.title.java_args" = "JVM Paleidimo argumentai";
+"preference.title.auto_ram" = "Automatiškas RAM";
+"preference.detail.auto_ram" = "Įjungia automatišką RAM keitėją";
+"preference.detail.allocated_memory" = "Kontroliuoja kiek RAM atminties duodama Minecraft";
+"controller_configurator.playstation.title.named_back" = "Pasirinkti";
+"欢迎加入交流群：QQ %@ 或 Telegram" = "Join the community: QQ %@ or Telegram";
+"扫码加入交流群" = "Scan to join the community";
+"完成" = "Done";
+"群号 %@" = "Group %@";
+"%@ 群二维码" = "%@ group QR code";
+"用 QQ 扫一扫加入群聊" = "Scan with QQ to join the group";
+"在 Telegram 中打开邀请链接" = "Open the invite in Telegram";
+"点按链接在 Telegram 中打开" = "Tap the link to open it in Telegram";
+"打开 %@" = "Open %@";
+"显示 %@ 群二维码" = "Show the %@ group QR code";
+"显示 QQ 与 Telegram 群二维码" = "Show the QQ and Telegram group QR codes";
+"点按打开群，或出示二维码" = "Tap to open the group, or show the QR code";
+"稍后可在设置中的最底部查看" = "You can find it at the bottom of Settings later.";
+"不再显示交流群入口" = "Hide the community entry";
+"三秒后隐藏，可在设置最底部重新找到" = "Hides after three seconds; find it at the bottom of Settings";
+"在首页显示交流群入口" = "Show the community entry on Home";
+"已隐藏" = "Hidden";
+"显示中" = "Shown";

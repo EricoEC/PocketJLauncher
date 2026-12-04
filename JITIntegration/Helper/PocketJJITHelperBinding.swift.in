@@ -1,0 +1,19 @@
+import ExtensionFoundation
+
+@main
+struct PocketJJITHelperExtension: AppExtension {
+    @AppExtensionPoint.Bind
+    var extensionPoint: AppExtensionPoint {
+        AppExtensionPoint.Identifier(
+            host: "__POCKETJ_HOST_BUNDLE_ID__",
+            name: "PocketJJITHelper")
+    }
+
+    var configuration: some AppExtensionConfiguration {
+        ConnectionHandler(onSessionRequest: { request in
+            request.accept { _ in
+                PocketJJITMessageHandler()
+            }
+        })
+    }
+}

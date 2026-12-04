@@ -1,0 +1,30 @@
+/packages
+/artifacts
+/Release
+/build
+/JavaApp/.gradle
+/JavaApp/build
+/JavaApp/local_out
+/Natives/AngelAuraAmethyst
+/Natives/build
+/Natives/external/UnzipKit
+.DS_Store
+com.apple.DeveloperTools/
+xcshareddata/
+!/PocketJLauncher.xcodeproj/xcshareddata/
+!/PocketJLauncher.xcodeproj/xcshareddata/xcschemes/
+!/PocketJLauncher.xcodeproj/xcshareddata/xcschemes/*.xcscheme
+xcuserdata/
+project.xcworkspace/
+/depends
+/SharedDependencies
+/Natives/config.h
+/Natives/CurseForgeSecrets.local.h
+*.mobiledevicepairing
+*.mobileprovision
+*.p12
+entitlements.codesign.xml
+
+# Build leftovers that must never be committed
+/PocketJLauncher.app/
+/Natives/resources/Frameworks 2/
