@@ -427,7 +427,15 @@ Copyright © 2026 Erico.
 If you enjoy PocketJ, consider giving it a Star.  
 如果你喜欢 PocketJ，欢迎为项目点亮一颗 Star！
 
-[View Star History / 查看星标历史](https://www.star-history.com/?repos=EricoEC%2FPocketJLauncher&type=date) · [GitHub Stargazers](../../stargazers)
+<a href="https://www.star-history.com/#EricoEC/PocketJLauncher&Date">
+  <img
+    src="https://api.star-history.com/svg?repos=EricoEC/PocketJLauncher&type=Date"
+    alt="PocketJ Launcher Star History Chart"
+    width="100%"
+  />
+</a>
+
+[GitHub Stargazers / 查看 Star 用户](../../stargazers)
 
 </div>
 
