@@ -4,9 +4,25 @@
 #import "UnzipKit.h"
 #include <sys/stat.h>
 static NSError *PJArchiveError(NSString *text) { return [NSError errorWithDomain:@"PocketJ.Archive" code:1 userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(text,nil)}]; }
+// Zip producers commonly prefix entries with "./" and macOS adds __MACOSX
+// sidecars; neither is unsafe. Only reject names that can escape the
+// destination after normalisation.
+static NSString *PJArchiveNormalizedName(NSString *name) {
+    NSString *normalized = name;
+    while ([normalized hasPrefix:@"./"]) normalized = [normalized substringFromIndex:2];
+    return normalized;
+}
+static BOOL PJArchiveIgnoredName(NSString *name) {
+    for (NSString *part in name.pathComponents) {
+        if ([part isEqual:@"__MACOSX"] || [part isEqual:@".DS_Store"]) return YES;
+    }
+    return NO;
+}
 static BOOL PJArchiveName(NSString *name) {
     if (!name.length || [name hasPrefix:@"/"] || [name containsString:@"\\"] || [name containsString:@":"]) return NO;
-    for (NSString *part in name.pathComponents) if ([part isEqual:@".."] || [part isEqual:@"."]) return NO;
+    for (NSString *part in PJArchiveNormalizedName(name).pathComponents) {
+        if ([part isEqual:@".."] || [part isEqual:@"."]) return NO;
+    }
     return YES;
 }
 @implementation PocketJArchiveService
@@ -16,11 +32,25 @@ static BOOL PJArchiveName(NSString *name) {
     if (!entries.count || entries.count>100000) { if (error && !*error) *error=PJArchiveError(@"Invalid archive or too many files."); return NO; }
     unsigned long long total=0; NSMutableSet *names=[NSMutableSet set];
     for (UZKFileInfo *entry in entries) {
+        if (PJArchiveIgnoredName(entry.filename)) continue;
+        NSString *normalized=PJArchiveNormalizedName(entry.filename);
         total+=entry.uncompressedSize;
-        if (!PJArchiveName(entry.filename) || (entry.posixPermissions & S_IFMT)==S_IFLNK || entry.isEncryptedWithPassword || total>4ULL*1024*1024*1024 || [names containsObject:entry.filename]) {
-            if (error) *error=PJArchiveError(@"Unsafe, encrypted, duplicate or oversized archive entries."); return NO;
+        if (!PJArchiveName(entry.filename)) {
+            if (error) *error=PJArchiveError(@"Archive entry escapes the destination folder."); return NO;
         }
-        [names addObject:entry.filename];
+        if ((entry.posixPermissions & S_IFMT)==S_IFLNK) {
+            if (error) *error=PJArchiveError(@"Archive contains symbolic links."); return NO;
+        }
+        if (entry.isEncryptedWithPassword) {
+            if (error) *error=PJArchiveError(@"Archive is password protected."); return NO;
+        }
+        if (total>4ULL*1024*1024*1024) {
+            if (error) *error=PJArchiveError(@"Uncompressed size exceeds 4 GB."); return NO;
+        }
+        if ([names containsObject:normalized]) {
+            if (error) *error=PJArchiveError(@"Archive contains duplicate entries."); return NO;
+        }
+        [names addObject:normalized];
     }
     return YES;
 }

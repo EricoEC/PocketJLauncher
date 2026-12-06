@@ -392,12 +392,6 @@
                     return DeviceHasJITFlags(JIT_FLAG_FORCE_MIRRORED | JIT_FLAG_HAS_TXM) && whenNotInGame();
                 },
             },
-            @{@"key": @"debug_skip_wait_jit",
-                @"hasDetail": @YES,
-                @"icon": @"forward",
-                @"type": self.typeSwitch,
-                @"enableCondition": whenNotInGame
-            },
             @{@"key": @"debug_hide_home_indicator",
                 @"hasDetail": @YES,
                 @"icon": @"iphone.and.arrow.forward",

@@ -14,13 +14,18 @@ void* SecTaskCreateFromSelf(CFAllocatorRef allocator);
 
 BOOL getEntitlementValue(NSString *key) {
     void *secTask = SecTaskCreateFromSelf(NULL);
+    if (!secTask) return NO;
     CFTypeRef value = SecTaskCopyValueForEntitlement(secTask, key, nil);
     CFRelease(secTask);
     if (value == nil) {
         return NO;
     }
-    BOOL available = ![(__bridge id)value isKindOfClass:NSNumber.class] ||
-                     [(__bridge id)value boolValue];
+    BOOL available;
+    if ([key isEqualToString:@"get-task-allow"]) {
+        available = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
+    } else {
+        available = ![(__bridge id)value isKindOfClass:NSNumber.class] || [(__bridge id)value boolValue];
+    }
     CFRelease(value);
     return available;
 }
@@ -30,8 +35,8 @@ BOOL isJITEnabled(BOOL checkCSFlags) {
         return YES;
     }
 
-    int flags;
-    csops(getpid(), 0, &flags, sizeof(flags));
+    int flags = 0;
+    if (csops(getpid(), 0, &flags, sizeof(flags)) != 0) return NO;
     if ((flags & CS_DEBUGGED) == 0) {
         return NO;
     }

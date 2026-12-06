@@ -802,7 +802,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     // One tap owns the complete launch pipeline. Resource preparation runs
     // first; when it finishes, invokeAfterJITEnabled enables JIT if needed and
     // immediately continues into the Minecraft surface.
-    self.deferGameLaunchAfterJITEnable = !isJITEnabled(false);
+    self.deferGameLaunchAfterJITEnable = !isJITEnabled(NO);
 
     [self setInteractionEnabled:NO forDownloading:YES];
 
@@ -1073,7 +1073,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             [PLProfiles.current save];
             [self setDownloadState:YES identifier:self.selectedDownloadIdentifier
                 key:LauncherVerifiedCompletesKey];
-            [self invokeAfterJITEnabled:^{
+            [self invokeAfterJITEnabledForGame:YES handler:^{
                 UIKit_launchMinecraftSurfaceVC(self.view.window, metadata);
             }];
         } else if (continueWithLoaderInstall && completedProfile) {
@@ -1171,137 +1171,44 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         localize(@"已登记为待下载实例，请回到启动页统一下载。", nil));
 }
 
-- (void)invokeAfterJITEnabled:(void(^)(void))handler {
-    localVersionList = remoteVersionList = nil;
-    BOOL hasTrollStoreJIT = getEntitlementValue(@"jb.pmap_cs.custom_trust");
-    BOOL isLiveContainer = getenv("LC_HOME_PATH") != NULL;
+- (void)invokeAfterJITEnabled:(dispatch_block_t)handler {
+    [self invokeAfterJITEnabledForGame:NO handler:handler];
+}
 
-    if (isJITEnabled(false)) {
+- (void)invokeAfterJITEnabledForGame:(BOOL)launchingGame handler:(dispatch_block_t)handler {
+    localVersionList = remoteVersionList = nil;
+    PocketJJITMethod method = StikDebugViewController.resolvedJITMethod;
+    if (isJITEnabled(method == PocketJJITMethodJailbreak) ||
+        (launchingGame && StikDebugViewController.isJailbreakLaunchForced)) {
         self.deferGameLaunchAfterJITEnable = NO;
         [ALTServerManager.sharedManager stopDiscovering];
         handler();
         return;
-    } else if (@available(iOS 26.0, *)) {
-        if (StikDebugEngine.sharedEngine.hasPairingFile) {
-            self.jitEnabling = YES;
-            self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
-            self.launchTaskPhase = localize(@"正在开启 JIT…", nil);
-            self.progressText.text = localize(@"正在开启内置 JIT…", nil);
-            [self postTaskActive:YES];
-            [StikDebugViewController enableEmbeddedJITWithCompletion:
-                ^(BOOL success, NSString *message) {
-                    if (success || isJITEnabled(false)) {
-                        if (self.deferGameLaunchAfterJITEnable) {
-                            [self showJITReadyFeedbackThen:handler];
-                        } else {
-                            self.jitEnabling = NO;
-                            self.activeDownloadIdentifier = nil;
-                            [self postTaskActive:NO];
-                            handler();
-                        }
-                    } else {
-                        self.jitEnabling = NO;
-                        self.launchTaskPhase = nil;
-                        self.activeDownloadIdentifier = nil;
-                        [self postTaskActive:NO];
-                        self.deferGameLaunchAfterJITEnable = NO;
-                        NSString *detail = message.length ? message : localize(@"未知错误", nil);
-                        if ([detail localizedCaseInsensitiveContainsString:@"Timed out connecting"] ||
-                            [detail localizedCaseInsensitiveContainsString:@"not ready for JIT"]) {
-                            detail = [detail stringByAppendingFormat:@"\n\n%@",
-                                localize(@"请确保 LocalDevVPN 已开启后重试。", nil)];
-                        }
-                        showDialog(localize(@"无法开启 JIT", nil), detail);
-                    }
-                }];
-            return;
-        }
-        ModernRootTabBarController *root =
-            [self.tabBarController isKindOfClass:ModernRootTabBarController.class]
-                ? (ModernRootTabBarController *)self.tabBarController : nil;
-        if (root) {
-            [root openJITSettingsWithConfigurationPrompt:YES];
-        } else {
-            [self pushViewController:[StikDebugViewController new] animated:YES];
-            showDialog(localize(@"JIT 等待配置", nil),
-                localize(@"开始游戏前，请先导入本机配对文件并开启 LocalDevVPN。", nil));
-        }
-        return;
-    } else if (hasTrollStoreJIT) {
-        NSURL *jitURL = [NSURL URLWithString:[NSString stringWithFormat:@"apple-magnifier://enable-jit?bundle-id=%@", NSBundle.mainBundle.bundleIdentifier]];
-        [UIApplication.sharedApplication openURL:jitURL options:@{} completionHandler:nil];
-        // Do not return, wait for TrollStore to enable JIT and jump back
-    } else if (getPrefBool(@"debug.debug_skip_wait_jit")) {
-        NSLog(@"Debug option skipped waiting for JIT. Java might not work.");
-        handler();
-        return;
-    } else if (@available(iOS 17.4, *)) {
-        NSURLComponents *components = [[NSURLComponents alloc] init];
-        components.scheme = @"stikjit";
-        components.host = @"enable-jit";
-        NSMutableArray<NSURLQueryItem *> *queryItems = [NSMutableArray arrayWithObject:
-            [NSURLQueryItem queryItemWithName:@"bundle-id"
-                                        value:NSBundle.mainBundle.bundleIdentifier]];
-        [queryItems addObject:[NSURLQueryItem queryItemWithName:@"pid"
-                                                          value:[NSString stringWithFormat:@"%d", getpid()]]];
-        if(DeviceHasJITFlags(JIT_FLAG_FORCE_MIRRORED | JIT_FLAG_HAS_TXM)) {
-            NSData *scriptData = [NSData dataWithContentsOfFile:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"UniversalJIT26.js"]];
-            if (scriptData.length > 0) {
-                [queryItems addObject:[NSURLQueryItem queryItemWithName:@"script-data"
-                                                                value:[scriptData base64EncodedStringWithOptions:0]]];
-                [queryItems addObject:[NSURLQueryItem queryItemWithName:@"script-name"
-                                                                value:@"UniversalJIT26.js"]];
-            }
-        }
-        components.queryItems = queryItems;
-        NSURL *jitURL = components.URL;
-        if (jitURL) {
-            // Attach to the existing process. Asking StikDebug to launch an app
-            // that is already running can terminate this process and start a new
-            // one, losing the in-flight launch request and producing a flash/crash.
-            [UIApplication.sharedApplication openURL:jitURL options:@{} completionHandler:^(BOOL success) {
-                NSLog(@"StikDebug JIT request %@: %@", success ? @"opened" : @"failed", jitURL.absoluteString);
-            }];
-        }
-    } else {
-        // Assuming 16.7-17.3.1. SideStore still lacks this URL scheme at the time of writing, so it only jumps to SideStore.
-        [UIApplication.sharedApplication openURL:[NSURL URLWithString:[NSString stringWithFormat:@"sidestore://sidejit-enable?pid=%d", getpid()]] options:@{} completionHandler:nil];
     }
 
-    self.progressText.text = localize(@"launcher.wait_jit.title", nil);
+    if (self.jitEnabling) return;
     self.jitEnabling = YES;
     self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
+    self.launchTaskPhase = localize(@"正在开启 JIT…", nil);
+    self.progressText.text = self.launchTaskPhase;
     [self postTaskActive:YES];
-
-    UIAlertController* alert = [UIAlertController alertControllerWithTitle:localize(@"launcher.wait_jit.title", nil)
-        message:hasTrollStoreJIT ? localize(@"launcher.wait_jit_trollstore.message", nil) : localize(@"launcher.wait_jit.message", nil)
-        preferredStyle:UIAlertControllerStyleAlert];
-/* TODO:
-    UIAlertAction *cancel = [UIAlertAction actionWithTitle:localize(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^{
-        
-    }];
-    [alert addAction:cancel];
-*/
-    [self presentViewController:alert animated:YES completion:nil];
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        while (!isJITEnabled(false)) {
-            // Perform check for every 200ms
-            usleep(1000*200);
+    [StikDebugViewController requestJITFrom:self completion:^(BOOL success, NSString *message) {
+        if (success && launchingGame && self.deferGameLaunchAfterJITEnable) {
+            [self showJITReadyFeedbackThen:handler];
+            return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [alert dismissViewControllerAnimated:YES completion:^{
-                if (self.deferGameLaunchAfterJITEnable) {
-                    [self showJITReadyFeedbackThen:handler];
-                } else {
-                    self.jitEnabling = NO;
-                    self.activeDownloadIdentifier = nil;
-                    [self postTaskActive:NO];
-                    handler();
-                }
-            }];
-        });
-    });
+        self.jitEnabling = NO;
+        self.launchTaskPhase = nil;
+        self.activeDownloadIdentifier = nil;
+        self.deferGameLaunchAfterJITEnable = NO;
+        [self postTaskActive:NO];
+        if (success) {
+            [ALTServerManager.sharedManager stopDiscovering];
+            handler();
+        } else if (message.length) {
+            showDialog(localize(@"无法开启 JIT", nil), message);
+        }
+    }];
 }
 
 #pragma mark - UIPopoverPresentationControllerDelegate

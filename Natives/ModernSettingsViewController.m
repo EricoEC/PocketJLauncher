@@ -337,7 +337,6 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
             @"footer": localize(@"仅在排查启动或兼容问题时修改。", nil),
             @"items": @[
                 [self item:@"debug_always_attached_jit" section:@"debug" type:ModernSettingTypeSwitch icon:@"app.connected.to.app.below.fill"],
-                [self item:@"debug_skip_wait_jit" section:@"debug" type:ModernSettingTypeSwitch icon:@"forward"],
                 [self item:@"debug_hide_home_indicator" section:@"debug" type:ModernSettingTypeSwitch icon:@"iphone.and.arrow.forward"],
                 [self item:@"debug_ipad_ui" section:@"debug" type:ModernSettingTypeSwitch icon:@"ipad"],
                 [self item:@"debug_wide_ui" section:@"debug" type:ModernSettingTypeSwitch icon:@"rectangle.expand.vertical"],

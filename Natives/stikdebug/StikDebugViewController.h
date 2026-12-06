@@ -7,9 +7,20 @@ typedef NS_ENUM(NSInteger, PocketJJITSetupState) {
     PocketJJITSetupStateEnabled,
 };
 
+typedef NS_ENUM(NSInteger, PocketJJITMethod) {
+    PocketJJITMethodAutomatic,
+    PocketJJITMethodBuiltIn,
+    PocketJJITMethodExternal,
+    PocketJJITMethodJailbreak,
+};
+
 @interface StikDebugViewController : UITableViewController
     <UIDocumentPickerDelegate>
 + (PocketJJITSetupState)setupState;
-+ (void)enableEmbeddedJITWithCompletion:
-    (void (^)(BOOL success, NSString *message))completion;
++ (PocketJJITMethod)selectedJITMethod;
++ (PocketJJITMethod)resolvedJITMethod;
++ (BOOL)isJailbreakLaunchForced;
++ (NSString *)signingPreflightIssue;
++ (void)requestJITFrom:(UIViewController *)presenter
+           completion:(void (^)(BOOL success, NSString *message))completion;
 @end

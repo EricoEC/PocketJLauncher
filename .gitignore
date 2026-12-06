@@ -28,3 +28,6 @@ entitlements.codesign.xml
 # Build leftovers that must never be committed
 /PocketJLauncher.app/
 /Natives/resources/Frameworks 2/
+
+# xcodegen collisions
+/PocketJLauncher [0-9].xcodeproj/

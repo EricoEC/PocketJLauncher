@@ -117,6 +117,8 @@
 		<string>santander</string>
 		<string>shareddocuments</string>
 		<string>localdevvpn</string>
+		<string>stikdebug</string>
+		<string>stikjit</string>
 		<string>mqqapi</string>
 	</array>
 	<key>LSRequiresIPhoneOS</key>

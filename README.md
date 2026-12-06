@@ -20,9 +20,9 @@
 
 > **PocketJ Launcher v1.7**
 >
-> v1.7 在启动前补齐必需的游戏文件，关闭完整性检查时仍会检查缺失项。JIT 页面会校验配对文件，并显示开发者磁盘映像的下载及挂载状态。首页交流群点叉后会提示设置入口，三秒后自动隐藏。
+> v1.7 在启动前补齐必需的游戏文件，关闭完整性检查时仍会检查缺失项。开发者磁盘映像可提前下载、导入并校验，挂载状态与缓存分开显示。JIT 支持自动、内置 Helper、外部 StikDebug 与越狱模式。首页交流群点叉后会提示设置入口，三秒后自动隐藏。
 >
-> v1.7 fills in missing required game files before launch, including when integrity checking is off. The JIT page validates pairing files and shows developer disk image download and mount status. Closing the Home community entry shows where to find it in Settings and hides it after three seconds.
+> v1.7 fills in missing required game files before launch, including when integrity checking is off. The Developer Disk Image can be downloaded or imported ahead of time and verified before use; mount and cache state are reported separately. JIT offers Automatic, Built-in Helper, External StikDebug, and Jailbreak modes. Closing the Home community entry shows where to find it in Settings and hides it after three seconds.
 >
 > [v1.7 更新说明 / Release Notes](RELEASE_NOTES.md)
 
@@ -81,8 +81,8 @@
 - 电脑配对工具、已有文件导入、导出和删除均保留，集中在「配对文件」页面。
 - 配对文件须通过 RemotePairing 格式校验。导入无效文件时，已有的有效配对会保留。
 - JIT 页面在前台可见时每秒检测一次连接，返回应用立即刷新；点击 LocalDevVPN 优先打开 App，未安装时转到 App Store。
-- iOS 26 及以上使用随包的独立 JIT Helper；17.4–25 的现有入口交给独立 StikDebug，14–17.3 需使用其他受支持的 JIT 方式。
-- 需要开发者磁盘映像时，主程序会下载和缓存。JIT 页会显示当前阶段，并报告下载、挂载或隧道连接错误。
+- 首页按「设置 → JIT → 启动方式」选择内置 Helper、外部 StikDebug 或越狱模式。自动优先使用已配对的内置 Helper，缺少本机配对时尝试已安装的 StikDebug。
+- 内置方式分别显示设备挂载和本地缓存。iOS 26.4 及以上使用五文件 Cryptex 映像，已挂载时可直接复用。调试器启动前检查当前签名的 `get-task-allow`，失败时保留原始错误。
 - 配对成功不等于 JIT 已开启；完成配对后连接 LocalDevVPN，再点击「开启 JIT」。
 - JIT、扩展虚拟地址空间和更高内存限制是不同能力，最终可用性取决于系统、签名和 entitlement。
 
@@ -275,8 +275,8 @@ Visit the [screenshot gallery](Example/README.md) to browse iOS 27, iPadOS 18, i
 - Computer pairing, existing-file import, export, and deletion remain available under Pairing File.
 - Pairing files must pass RemotePairing format validation. A failed import preserves the existing valid pairing.
 - While the JIT page is visible in the foreground, connections are checked every second and immediately on returning to the app. The LocalDevVPN row opens its app first and falls back to the App Store.
-- iOS 26 and later use the bundled independent JIT Helper. The existing iOS 17.4–25 entry hands off to independent StikDebug; iOS 14–17.3 needs another supported JIT method.
-- PocketJ downloads and caches the developer disk image when required. The JIT page shows the current stage and reports download, mount, or tunnel connection errors.
+- Home follows the JIT method chosen in Settings: built-in Helper, external StikDebug, or jailbreak mode. Automatic prefers a configured built-in Helper and tries an installed StikDebug when PocketJ has no local pairing.
+- Built-in JIT shows the device mount and the local cache separately. iOS 26.4 and later use the five-file Cryptex image. A mounted image is reused. PocketJ checks the installed signature for `get-task-allow` before requesting a debugger and preserves the original error when a request fails.
 - Pairing completion does not mean JIT is enabled: connect LocalDevVPN, then tap Enable JIT.
 - JIT, extended virtual address space, and increased memory limits are separate capabilities and depend on the OS, signature, and entitlements.
 

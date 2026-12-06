@@ -10,8 +10,9 @@ struct PocketJJITMessageHandler: XPCPeerHandler {
             guard let bytes = xpc_dictionary_get_data(dictionary, "pairingData", &count), count > 0 else { return nil }
             return Data(bytes: bytes, count: count)
         }
-        guard let targetPID = message["targetPID", as: Int32.self], targetPID > 0,
-              let pairingData else {
+        let probeOnly = message["probeDDI", as: Bool.self] == true
+        let targetPID = message["targetPID", as: Int32.self] ?? 0
+        guard (probeOnly || targetPID > 0), let pairingData else {
             return PocketJJITXPC.response(success: false, message: "Invalid JIT Helper request.")
         }
 
@@ -30,6 +31,11 @@ struct PocketJJITMessageHandler: XPCPeerHandler {
 
             stage = "DDI mount check"
             let mounted = try StikJIT.isDDIMounted(pairingFile: pairingURL)
+            if probeOnly {
+                var response = PocketJJITXPC.response(success: true, message: "")
+                response["ddiMounted"] = mounted
+                return response
+            }
             if !mounted {
                 guard message["hasDDI", as: Bool.self] == true else {
                     return PocketJJITXPC.response(success: false, message: "", needsDDI: true)
@@ -48,18 +54,16 @@ struct PocketJJITMessageHandler: XPCPeerHandler {
                 progress: { NSLog("[PocketJJIT] %@", $0) })
             return PocketJJITXPC.response(success: true, message: "JIT enabled by the built-in PocketJ Helper.")
         } catch {
-            let failure = error as NSError
-            return PocketJJITXPC.response(success: false,
-                message: "JIT Helper \(stage): \(failure.localizedDescription) [\(failure.domain):\(failure.code)]")
+            return PocketJJITXPC.response(success: false, message: PocketJJITXPC.errorMessage(error, stage: stage))
         }
     }
 
     private func receiveDDI(_ message: XPCDictionary, paths: DDIPaths) throws {
-        let destinations = [paths.imagePath, paths.trustcachePath, paths.manifestPath]
         let manager = FileManager.default
-        try manager.createDirectory(atPath: (paths.imagePath as NSString).deletingLastPathComponent,
-                                    withIntermediateDirectories: true)
-        for (name, path) in zip(PocketJJITXPC.ddiFiles, destinations) {
+        let directory = URL(fileURLWithPath: paths.imagePath).deletingLastPathComponent()
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        for name in PocketJJITXPC.ddiFiles {
+            let path = directory.appendingPathComponent(name).path
             let descriptor = message.withUnsafeUnderlyingDictionary { xpc_dictionary_dup_fd($0, name) }
             var information = stat()
             guard descriptor >= 0 else {

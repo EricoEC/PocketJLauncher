@@ -23,6 +23,8 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>localdevvpn</string>
+		<string>stikdebug</string>
+		<string>stikjit</string>
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>

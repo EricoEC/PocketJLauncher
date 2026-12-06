@@ -190,6 +190,7 @@ add_executable(PocketJLauncher
   PocketJSymbols.m
   PocketJMotion.m
   PocketJCommunity.m
+  PocketJDiskImageManager.m
   PocketJUpdateChecker.m
   PocketJUpdatePrompt.m
   PocketJBackgroundManager.m

@@ -36,6 +36,32 @@ final class DDISession {
         let tunnel = try makeTunnel()
         defer { tunnel.free() }
 
+        if DDIMountMethod.current == .personalized {
+            return try isLegacyDDIMounted(over: tunnel)
+        }
+
+        var installed: UnsafeMutablePointer<InstalledCryptexC>?
+        let cryptexError = cryptexd_installed_ddi(tunnel.adapter, tunnel.handshake, &installed)
+        defer { cryptexd_free_installed_cryptex(installed) }
+        let cryptexQuerySucceeded = cryptexError == nil
+        let queryError = cryptexError.map {
+            IdeviceFFI.consume($0, fallback: "failed to query installed DDI cryptex")
+        }
+        if cryptexQuerySucceeded, installed != nil {
+            return true
+        }
+
+        do {
+            if try isLegacyDDIMounted(over: tunnel) { return true }
+        } catch {
+            if let queryError { throw queryError }
+            if !cryptexQuerySucceeded { throw error }
+        }
+        if let queryError { throw queryError }
+        return false
+    }
+
+    private func isLegacyDDIMounted(over tunnel: Tunnel) throws -> Bool {
         var client: OpaquePointer?
         try IdeviceFFI.check("failed to connect to image mounter") {
             image_mounter_connect_rsd(tunnel.adapter, tunnel.handshake, &client)
@@ -48,19 +74,55 @@ final class DDISession {
         try IdeviceFFI.check("failed to fetch mounted devices") {
             image_mounter_copy_devices(client, &devices, &deviceCount)
         }
-        if let devices {
+        guard let devices else { return false }
+        defer {
             for index in 0..<deviceCount { plist_free(devices[index]) }
             idevice_data_free(
                 UnsafeMutableRawPointer(devices).assumingMemoryBound(to: UInt8.self),
                 UInt(deviceCount * MemoryLayout<plist_t?>.stride))
         }
-        return deviceCount > 0
+        return (0..<deviceCount).contains { index in
+            guard let entry = devices[index],
+                  let path = plist_dict_get_item(entry, "MountPath"),
+                  let name = plist_get_string_ptr(path, nil) else { return false }
+            let mountPath = String(cString: name)
+            return mountPath == "/System/Developer" || mountPath == "/Developer"
+        }
     }
 
-    func mountDDI(imagePath: String, trustcachePath: String, manifestPath: String, progress: @escaping (Double) -> Void) throws {
-        let imageData = try mappedFileData(atPath: imagePath, description: "developer disk image")
-        let trustcacheData = try mappedFileData(atPath: trustcachePath, description: "developer disk image trust cache")
-        let manifestData = try mappedFileData(atPath: manifestPath, description: "developer disk image manifest")
+    func mountDDI(paths: DDIPaths, progress: @escaping (Double) -> Void) throws {
+        switch DDIMountMethod.current {
+        case .cryptex:
+            try installCryptexDDI(from: URL(fileURLWithPath: paths.manifestPath).deletingLastPathComponent().path, progress: progress)
+        case .personalized:
+            try mountPersonalizedDDI(paths: paths, progress: progress)
+        }
+    }
+
+    private func installCryptexDDI(from directoryPath: String, progress: @escaping (Double) -> Void) throws {
+        progress(0)
+        var assets: OpaquePointer?
+        try IdeviceFFI.check("failed to load DDI cryptex assets") {
+            directoryPath.withCString { cryptex1_assets_load($0, &assets) }
+        }
+        guard let assets else {
+            throw StikJITError.ddiFilesMissing("DDI cryptex assets could not be loaded from \(directoryPath)")
+        }
+        defer { cryptex1_assets_free(assets) }
+
+        let tunnel = try makeTunnel()
+        defer { tunnel.free() }
+
+        try IdeviceFFI.check("failed to install DDI cryptex") {
+            cryptexd_install_ddi(tunnel.adapter, tunnel.handshake, assets, nil)
+        }
+        progress(1)
+    }
+
+    private func mountPersonalizedDDI(paths: DDIPaths, progress: @escaping (Double) -> Void) throws {
+        let imageData = try mappedFileData(atPath: paths.imagePath, description: "developer disk image")
+        let trustcacheData = try mappedFileData(atPath: paths.trustcachePath, description: "developer disk image trust cache")
+        let manifestData = try mappedFileData(atPath: paths.manifestPath, description: "developer disk image manifest")
 
         let tunnel = try makeTunnel()
         defer { tunnel.free() }
@@ -78,9 +140,9 @@ final class DDISession {
         let context = Unmanaged.passUnretained(progressBox).toOpaque()
 
         try IdeviceFFI.check("failed to mount personalized developer disk image") {
-            imageData.withUnsafeBytes { imageBuffer -> UnsafeMutablePointer<IdeviceFfiError>? in
-                trustcacheData.withUnsafeBytes { trustcacheBuffer -> UnsafeMutablePointer<IdeviceFfiError>? in
-                    manifestData.withUnsafeBytes { manifestBuffer -> UnsafeMutablePointer<IdeviceFfiError>? in
+            imageData.withUnsafeBytes { imageBuffer in
+                trustcacheData.withUnsafeBytes { trustcacheBuffer in
+                    manifestData.withUnsafeBytes { manifestBuffer in
                         image_mounter_mount_personalized_with_callback_rsd(
                             client,
                             tunnel.adapter,
@@ -131,6 +193,9 @@ final class DDISession {
 
         var value: UInt64 = 0
         plist_get_uint_val(uniqueChipIDPlist, &value)
+        guard value != 0 else {
+            throw StikJITError.device(code: -1, subCode: 0, message: "Failed to decode UniqueChipID")
+        }
         return value
     }
 
@@ -153,20 +218,31 @@ final class DDISession {
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = configuration.rsdPort.bigEndian
-        _ = configuration.deviceAddress.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
+        guard configuration.deviceAddress.withCString({ inet_pton(AF_INET, $0, &address.sin_addr) }) == 1 else {
+            throw StikJITError.device(code: -1, subCode: 0, message: "Failed to parse device IP address")
+        }
 
         var tunnel = Tunnel()
-        try IdeviceFFI.check("failed to create RSD tunnel") {
-            "StikJIT".withCString { hostname in
-                withUnsafePointer(to: &address) { pointer in
-                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        tunnel_create_rppairing(
-                            sa, socklen_t(MemoryLayout<sockaddr_in>.stride),
-                            hostname, pairing, nil, nil,
-                            &tunnel.adapter, &tunnel.handshake)
+        do {
+            try IdeviceFFI.check("failed to create RSD tunnel") {
+                "StikJIT".withCString { hostname in
+                    withUnsafePointer(to: &address) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            tunnel_create_rppairing(
+                                sa, socklen_t(MemoryLayout<sockaddr_in>.stride),
+                                hostname, pairing, nil, nil,
+                                &tunnel.adapter, &tunnel.handshake)
+                        }
                     }
                 }
             }
+        } catch {
+            tunnel.free()
+            throw error
+        }
+        guard tunnel.adapter != nil, tunnel.handshake != nil else {
+            tunnel.free()
+            throw StikJITError.device(code: -1, subCode: 0, message: "RSD tunnel was created without valid handles")
         }
         return tunnel
     }

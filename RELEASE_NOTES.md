@@ -2,6 +2,15 @@
 
 ## 简体中文
 
+### 2026-12-06
+
+- 首页和设置使用同一个 JIT 启动方式。选择外部 StikDebug 后，首页会打开 StikDebug，返回 PocketJ 确认 JIT 就绪后继续启动。内置准备项只在使用内置 Helper 时显示。选择越狱后可单独确认是否跳过 JIT 检查。
+- 开发者磁盘映像分别显示设备挂载与本地缓存。系统已挂载时，即使 LocalDevVPN 未连接也能显示。映像名称和状态分行显示。挂载成功时显示绿色状态，缓存信息可在详情查看。iOS 26.4 及以上使用 Cryptex 映像，从下载或导入到 Helper 挂载使用相同的文件格式。
+- 开发者磁盘映像支持多个下载源，应用启动后测速并按实测吞吐排序，也可从文件夹导入。文件固定到指定提交下载，写入缓存前校验 SHA-256，不匹配即拒绝。
+- 扩展点标识改为构建期常量。经由第三方工具重签名、应用 Bundle ID 被改写后，仍与系统已注册的扩展匹配，不再因此报 `Failed to add observer`。
+- 实例压缩包导入接受 `./` 前缀并忽略 `__MACOSX`。拒绝时按路径越界、符号链接、加密、超过 4 GB、重复条目分别说明。
+- 请求调试器前检查已安装应用的 `get-task-allow` 权限。在「设置 → JIT → 帮助 → 签名诊断」可查看应用签名和内嵌描述文件的检查结果。Helper 和 XPC 错误保留原始报错、阶段、错误域和错误码。
+
 ### 2026-12-04
 
 - 首页交流群可打开 QQ 与 Telegram 群二维码。点叉后原卡片显示「稍后可在设置中的最底部查看」，静默等待三秒后淡出。设置底部可直接打开两个群，也可重新打开「在首页显示交流群入口」开关。
@@ -20,6 +29,15 @@
 - 制作者头像改为本地缓存：先显示上次保存的图片，再用 ETag / Last-Modified 条件请求判断是否需要更新，网络慢或被拦截时也不会出现空白图标。
 
 ## English
+
+### 2026-12-06
+
+- Home and Settings use the same JIT method. The external option opens StikDebug from Home and continues launch after PocketJ confirms JIT on return. Built-in preparation appears only when using the Helper. Jailbreak mode offers a separate confirmation before skipping the JIT check.
+- Developer Disk Image status distinguishes the device mount from the local cache. An existing system mount can be shown even while LocalDevVPN is disconnected. A mounted image has a green status. Cache details are available separately. On iOS 26.4 and later, download, import, and Helper mounting use the Cryptex image format.
+- Developer Disk Image downloads support multiple sources; a launch-time probe ranks them by measured throughput, and a folder import is available. Files are fetched from a pinned commit and verified against SHA-256 before they replace the cache.
+- The extension point identifier is a build-time constant, so it keeps matching the registered extension after a signing tool rewrites the app bundle identifier. That mismatch no longer produces `Failed to add observer`.
+- Instance archive import accepts `./` prefixes and ignores `__MACOSX`; rejections now name the cause: path escape, symbolic link, encryption, size over 4 GB, or duplicate entries.
+- PocketJ checks the installed app’s `get-task-allow` before requesting a debugger. JIT Settings → Help → Signing Diagnostics shows the installed app entitlement and embedded profile result. Helper and XPC failures retain the original error, stage, domain, and code.
 
 ### 2026-12-04
 

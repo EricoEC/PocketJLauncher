@@ -35,3 +35,7 @@ Third-party components and their licenses are listed in `README.md` and in the l
 On-device pairing uses the MIT-licensed `jkcoxson/idevice` library with PocketJ-owned native and Rust glue. The module reuses the workspace pairing-tool source through the shared dependency directory; no AirBeep or StikPair implementation was copied. The binary includes `PocketJPairing-THIRD-PARTY-NOTICES.txt` for its dependency notices.
 
 The bundled Chinese mod-name/alias subset and its CC BY-SA 4.0 attribution are documented in `Natives/resources/POCKETJ_MOD_ALIASES_NOTICE.md`, also included in the app. This data subset is distinct from the launcher code license.
+
+## v1.7 Cryptex DDI
+
+The iOS StikJIT target uses Cryptex DDI code and idevice FFI from [StikJIT 2.0.1](https://github.com/StikDebug/StikJIT/tree/2.0.1). StikJIT is covered by [its MPL-2.0 license](Vendor/StikJIT/LICENSE). The idevice FFI is from [jkcoxson/idevice](https://github.com/jkcoxson/idevice) and is MIT licensed.

@@ -8,10 +8,20 @@ public struct DDIPaths: Sendable {
 
     public var manifestPath: String
 
-    public init(imagePath: String, trustcachePath: String, manifestPath: String) {
+    public var cryptexInfoPath: String
+
+    public var rootHashPath: String
+
+    public init(imagePath: String,
+                trustcachePath: String,
+                manifestPath: String,
+                cryptexInfoPath: String? = nil,
+                rootHashPath: String? = nil) {
         self.imagePath = imagePath
         self.trustcachePath = trustcachePath
         self.manifestPath = manifestPath
+        self.cryptexInfoPath = cryptexInfoPath ?? "\(imagePath).cryptex_info"
+        self.rootHashPath = rootHashPath ?? "\(imagePath).root_hash"
     }
 
     public static func `default`(in directory: URL) -> DDIPaths {
@@ -23,7 +33,8 @@ public struct DDIPaths: Sendable {
 
     var allFilesUsable: Bool {
         let fileManager = FileManager.default
-        return allPaths.allSatisfy { path in
+        let requiredPaths = DDIMountMethod.current == .cryptex ? allPaths : personalizedPaths
+        let requiredFilesUsable = requiredPaths.allSatisfy { path in
             guard fileManager.isReadableFile(atPath: path),
                   let attributes = try? fileManager.attributesOfItem(atPath: path),
                   attributes[.type] as? FileAttributeType == .typeRegular,
@@ -32,10 +43,22 @@ public struct DDIPaths: Sendable {
             }
             return size.int64Value > 0
         }
+        if DDIMountMethod.current == .personalized {
+            return requiredFilesUsable && cryptexOnlyPaths.allSatisfy { !fileManager.fileExists(atPath: $0) }
+        }
+        return requiredFilesUsable
     }
 
     var allPaths: [String] {
+        personalizedPaths + cryptexOnlyPaths
+    }
+
+    var personalizedPaths: [String] {
         [imagePath, trustcachePath, manifestPath]
+    }
+
+    var cryptexOnlyPaths: [String] {
+        [cryptexInfoPath, rootHashPath]
     }
 
     func removeCachedFiles() throws {
@@ -43,6 +66,25 @@ public struct DDIPaths: Sendable {
         for path in Set(allPaths) where fileManager.fileExists(atPath: path) {
             try fileManager.removeItem(atPath: path)
         }
+    }
+
+    func removeCryptexOnlyFiles() throws {
+        let fileManager = FileManager.default
+        for path in Set(cryptexOnlyPaths) where fileManager.fileExists(atPath: path) {
+            try fileManager.removeItem(atPath: path)
+        }
+    }
+}
+
+enum DDIMountMethod: String {
+    case cryptex
+    case personalized
+
+    static var current: DDIMountMethod {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return version.majorVersion > 26 || (version.majorVersion == 26 && version.minorVersion >= 4)
+            ? .cryptex
+            : .personalized
     }
 }
 
@@ -53,26 +95,31 @@ struct DDIDownloadItem {
 }
 
 enum DDIDownloadCatalog {
-    private static let baseURL = URL(string: "https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages/Xcode_iOS_DDI_Personalized")!
-
     static func items(for paths: DDIPaths) -> [DDIDownloadItem] {
-        [
+#if os(tvOS)
+        let platform = "tvOS"
+#else
+        let platform = "iOS"
+#endif
+        let directory = DDIMountMethod.current == .cryptex ? "Xcode_\(platform)_DDI_Cryptex" : "Xcode_\(platform)_DDI_Personalized"
+        let baseURL = URL(string: "https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages/\(directory)")!
+        var items = [
             DDIDownloadItem(name: "BuildManifest.plist", destinationPath: paths.manifestPath, url: baseURL.appendingPathComponent("BuildManifest.plist")),
             DDIDownloadItem(name: "Image.dmg", destinationPath: paths.imagePath, url: baseURL.appendingPathComponent("Image.dmg")),
             DDIDownloadItem(name: "Image.dmg.trustcache", destinationPath: paths.trustcachePath, url: baseURL.appendingPathComponent("Image.dmg.trustcache")),
         ]
+        if DDIMountMethod.current == .cryptex {
+            items.append(DDIDownloadItem(name: "Image.dmg.cryptex_info", destinationPath: paths.cryptexInfoPath, url: baseURL.appendingPathComponent("Image.dmg.cryptex_info")))
+            items.append(DDIDownloadItem(name: "Image.dmg.root_hash", destinationPath: paths.rootHashPath, url: baseURL.appendingPathComponent("Image.dmg.root_hash")))
+        }
+        return items
     }
 }
 
-@available(iOS 17.4, *)
+@available(iOS 17.4, tvOS 17.4, *)
 public actor DeveloperDiskImageService {
 
-    private static let sharedInstance: DeveloperDiskImageService = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 45
-        configuration.timeoutIntervalForResource = 600
-        return DeveloperDiskImageService(session: URLSession(configuration: configuration))
-    }()
+    private static let sharedInstance = DeveloperDiskImageService()
 
     public static var shared: DeveloperDiskImageService { sharedInstance }
 
@@ -83,57 +130,26 @@ public actor DeveloperDiskImageService {
     }
 
     public func downloadIfNeeded(to paths: DDIPaths, progress: @escaping (Double, String) -> Void = { _, _ in }) async throws {
-        if paths.allFilesUsable, Self.hasValidManifest(at: paths.manifestPath) { return }
+        guard !paths.allFilesUsable else { return }
         try await download(to: paths, progress: progress)
     }
 
     public func download(to paths: DDIPaths, progress: @escaping (Double, String) -> Void = { _, _ in }) async throws {
         let items = DDIDownloadCatalog.items(for: paths)
-        let manager = FileManager.default
-        let directory = URL(fileURLWithPath: paths.imagePath).deletingLastPathComponent()
-        let staging = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try manager.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: staging) }
 
         let total = Double(items.count)
         for (index, item) in items.enumerated() {
             progress(Double(index) / total, "Downloading \(item.name)...")
-            let destination = staging.appendingPathComponent(item.name)
-            do {
-                try await downloadFile(from: item.url, to: destination)
-            } catch {
-                let cause = error as NSError
-                throw StikJITError.ddiDownload("\(item.name): \(cause.localizedDescription) [\(cause.domain):\(cause.code)]")
-            }
+            try await downloadFile(from: item.url, to: URL(fileURLWithPath: item.destinationPath))
             progress(Double(index + 1) / total, "\(item.name) ready")
         }
-        guard Self.hasValidManifest(at: staging.appendingPathComponent("BuildManifest.plist").path) else {
-            throw StikJITError.ddiFilesMissing("Invalid BuildManifest.plist")
+        if DDIMountMethod.current == .personalized {
+            try paths.removeCryptexOnlyFiles()
         }
-        for item in items {
-            let source = staging.appendingPathComponent(item.name)
-            let destination = URL(fileURLWithPath: item.destinationPath)
-            try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if manager.fileExists(atPath: destination.path) {
-                _ = try manager.replaceItemAt(destination, withItemAt: source)
-            } else {
-                try manager.moveItem(at: source, to: destination)
-            }
-        }
-    }
-
-    private static func hasValidManifest(at path: String) -> Bool {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let dictionary = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let identities = dictionary["BuildIdentities"] as? [Any] else { return false }
-        return !identities.isEmpty
     }
 
     private func downloadFile(from url: URL, to destinationURL: URL) async throws {
-        var request = URLRequest(url: url)
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let (temporaryURL, response) = try await session.download(for: request)
-        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        let (temporaryURL, response) = try await session.download(from: url)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw StikJITError.ddiDownload("invalid response for \(url.absoluteString)")
         }
@@ -141,12 +157,11 @@ public actor DeveloperDiskImageService {
             throw StikJITError.ddiDownload("HTTP \(httpResponse.statusCode) for \(url.absoluteString)")
         }
 
-        let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
-        let length = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-        guard length > 0, response.expectedContentLength <= 0 || length == response.expectedContentLength,
-              response.mimeType?.lowercased() != "text/html" else {
-            throw StikJITError.ddiFilesMissing("Incomplete or unexpected response for \(url.lastPathComponent)")
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            try fileManager.removeItem(at: destinationURL)
         }
-        try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+        try fileManager.moveItem(at: temporaryURL, to: destinationURL)
     }
 }

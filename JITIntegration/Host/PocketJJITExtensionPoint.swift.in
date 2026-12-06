@@ -1,0 +1,22 @@
+import ExtensionFoundation
+
+@available(iOS 26.0, *)
+extension AppExtensionPoint {
+    /// Declares the point so the host still generates its `.appexpt`.
+    @Definition
+    static var pocketJJITHelper: AppExtensionPoint {
+        Name("PocketJJITHelper")
+    }
+
+    /// The installer-facing definition resolves against the *running* bundle
+    /// identifier, which changes when a signing tool rewrites it. This literal
+    /// is baked at build time and therefore keeps matching the value stored in
+    /// the installed `.appexpt` and the helper's Info.plist.
+    static var pocketJJITHelperForCurrentInstall: AppExtensionPoint {
+        if let baked = try? AppExtensionPoint(
+            identifier: "__POCKETJ_HOST_BUNDLE_ID__.PocketJJITHelper") {
+            return baked
+        }
+        return .pocketJJITHelper
+    }
+}

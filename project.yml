@@ -24,7 +24,20 @@ targets:
           - build_pocketj.sh
           - Info.plist
           - PocketJLauncher.entitlements
-      - path: JITIntegration/Host/PocketJJITExtensionPoint.swift
+      - path: JITIntegration/Host/PocketJJITExtensionPoint.swift.in
+        buildPhase: sources
+    buildRules:
+      - name: Generate JIT host extension point
+        filePattern: "*.swift.in"
+        runOncePerArchitecture: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/PocketJJITExtensionPoint.swift
+        script: |
+          set -eu
+          case "$POCKETJ_HOST_BUNDLE_ID" in
+            ''|*[!A-Za-z0-9.-]*) echo "error: Invalid PocketJ host bundle identifier"; exit 1 ;;
+          esac
+          /usr/bin/sed "s/__POCKETJ_HOST_BUNDLE_ID__/$POCKETJ_HOST_BUNDLE_ID/g" "$INPUT_FILE_PATH" > "$SCRIPT_OUTPUT_FILE_0"
     dependencies:
       - target: PocketJJITCoordinator
         embed: false
@@ -54,10 +67,23 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: JITIntegration/Shared
-      - path: JITIntegration/Host/PocketJJITExtensionPoint.swift
+      - path: JITIntegration/Host/PocketJJITExtensionPoint.swift.in
+        buildPhase: sources
       - path: JITIntegration/Host/PocketJJITCoordinator.swift
       - path: Vendor/StikJIT/Sources/DeveloperDiskImageService.swift
       - path: Vendor/StikJIT/Sources/StikJITError.swift
+    buildRules:
+      - name: Generate JIT host extension point
+        filePattern: "*.swift.in"
+        runOncePerArchitecture: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/PocketJJITExtensionPoint.swift
+        script: |
+          set -eu
+          case "$POCKETJ_HOST_BUNDLE_ID" in
+            ''|*[!A-Za-z0-9.-]*) echo "error: Invalid PocketJ host bundle identifier"; exit 1 ;;
+          esac
+          /usr/bin/sed "s/__POCKETJ_HOST_BUNDLE_ID__/$POCKETJ_HOST_BUNDLE_ID/g" "$INPUT_FILE_PATH" > "$SCRIPT_OUTPUT_FILE_0"
     dependencies:
       - sdk: ExtensionFoundation.framework
     settings:
@@ -96,10 +122,10 @@ targets:
         DEFINES_MODULE: YES
         BUILD_LIBRARY_FOR_DISTRIBUTION: YES
         SKIP_INSTALL: NO
-        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Vendor/StikJIT/idevice $(SRCROOT)/Vendor/StikJIT/iokit"
-        HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/StikJIT/idevice $(SRCROOT)/Vendor/StikJIT/iokit"
-        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Vendor/StikJIT/idevice"
-        OTHER_LDFLAGS: "-force_load $(SRCROOT)/Vendor/StikJIT/idevice/libidevice_ffi.a"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Vendor/StikJIT/idevice-ios-ddi $(SRCROOT)/Vendor/StikJIT/iokit"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/StikJIT/idevice-ios-ddi $(SRCROOT)/Vendor/StikJIT/iokit"
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Vendor/StikJIT/idevice-ios-ddi"
+        OTHER_LDFLAGS: "-force_load $(SRCROOT)/Vendor/StikJIT/idevice-ios-ddi/libidevice_ffi.a"
 
   PocketJJITHelper:
     type: extensionkit-extension
