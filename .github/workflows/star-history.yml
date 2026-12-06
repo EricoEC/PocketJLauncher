@@ -1,0 +1,134 @@
+name: Star History
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/star-history.yml']
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: pocketj-star-history
+  cancel-in-progress: false
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Generate light and dark SVGs from GitHub star timestamps
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, math
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from collections import Counter
+          from xml.sax.saxutils import escape
+
+          owner, name = os.environ["GH_REPO"].split("/", 1)
+          token = os.environ["GH_TOKEN"]
+          query = """
+          query($owner: String!, $name: String!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              createdAt
+              stargazers(first: 100, after: $cursor, orderBy: {field: STARRED_AT, direction: ASC}) {
+                totalCount
+                edges { starredAt }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }
+          """
+          def api(payload):
+              request = urllib.request.Request(
+                  "https://api.github.com/graphql",
+                  data=json.dumps(payload).encode(),
+                  headers={"Authorization": "Bearer " + token,
+                           "Content-Type": "application/json",
+                           "User-Agent": "PocketJ-Star-History"})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  result = json.load(response)
+              if result.get("errors"):
+                  raise RuntimeError("GitHub GraphQL could not retrieve star history")
+              return result["data"]["repository"]
+
+          cursor = None
+          dates = []
+          while True:
+              result = api({"query": query, "variables": {
+                  "owner": owner, "name": name, "cursor": cursor}})
+              stars = result["stargazers"]
+              dates.extend(e["starredAt"] for e in stars["edges"])
+              page = stars["pageInfo"]
+              if not page["hasNextPage"]:
+                  break
+              cursor = page["endCursor"]
+          if len(dates) != stars["totalCount"]:
+              raise RuntimeError("Incomplete or changing star data; retry on next run")
+          parse = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+          start = parse(result["createdAt"])
+          end = datetime.now(timezone.utc).date()
+          days = max(1, (end - start).days)
+          counts = Counter(parse(d) for d in dates)
+          points = [(start, 0)]
+          total = 0
+          for day in sorted(counts):
+              total += counts[day]
+              points.append((day, total))
+          points.append((end, total))
+
+          width, height = 760, 390
+          left, right, top, bottom = 76, 716, 92, 308
+          unit = max(1, 10 ** int(math.floor(math.log10(max(1, total / 5)))))
+          step = min(v * unit for v in (1, 2, 5, 10) if v * unit >= max(1, total / 5))
+          ceiling = max(step, math.ceil(total / step) * step)
+          x = lambda day: left + (day - start).days / days * (right - left)
+          y = lambda n: bottom - n / ceiling * (bottom - top)
+          coords = " ".join(f"{x(day):.2f},{y(n):.2f}" for day, n in points)
+          folder = Path("assets")
+          folder.mkdir(exist_ok=True)
+
+          def chart(dark):
+              bg, fg, muted, grid, accent = (
+                  ("#0d1117", "#e6edf3", "#8d96a0", "#30363d", "#e3b341") if dark
+                  else ("#ffffff", "#1f2328", "#656d76", "#d8dee4", "#b7791f"))
+              parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" aria-label="PocketJ Launcher star history">',
+                       f'<rect x="1" y="1" width="{width-2}" height="{height-2}" rx="15" fill="{bg}" stroke="{grid}"/>',
+                       f'<g font-family="system-ui, sans-serif" fill="{fg}">',
+                       '<text x="34" y="40" font-size="24" font-weight="700">Star History</text>',
+                       f'<text x="34" y="64" font-size="13" fill="{muted}">{escape(owner + "/" + name)}</text>',
+                       f'<text x="716" y="43" text-anchor="end" font-size="26" font-weight="700" fill="{accent}">{total} ★</text>']
+              for n in range(0, ceiling + 1, step):
+                  yy = y(n)
+                  parts.append(f'<path d="M {left} {yy:.2f} H {right}" stroke="{grid}" stroke-dasharray="4 4"/>')
+                  parts.append(f'<text x="{left-13}" y="{yy+4:.2f}" text-anchor="end" font-size="12" fill="{muted}">{n}</text>')
+              for i in range(5):
+                  day = start.fromordinal(start.toordinal() + round(days * i / 4))
+                  xx = x(day)
+                  parts.append(f'<text x="{xx:.2f}" y="{bottom+25}" text-anchor="middle" font-size="11" fill="{muted}">{day:%Y-%m-%d}</text>')
+              area = f"{left},{bottom} {coords} {x(end):.2f},{bottom}"
+              parts.extend([f'<polygon points="{area}" fill="{accent}" opacity=".09"/>',
+                            f'<polyline points="{coords}" fill="none" stroke="{accent}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>',
+                            f'<circle cx="{x(end):.2f}" cy="{y(total):.2f}" r="4.5" fill="{accent}"/>',
+                            f'<text x="34" y="366" font-size="11" fill="{muted}">GitHub data · cumulative timestamps of current stars · UTC</text>',
+                            '</g></svg>'])
+              return "\n".join(parts) + "\n"
+
+          for suffix, dark in (("", False), ("-dark", True)):
+              (folder / f"star-history{suffix}.svg").write_text(chart(dark), encoding="utf-8")
+          PY
+      - name: Publish charts
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/star-history.svg assets/star-history-dark.svg
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "docs: refresh star history charts"
+          git pull --rebase origin main
+          git push origin HEAD:main
