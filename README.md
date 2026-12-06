@@ -11,6 +11,7 @@
   ![Platform](https://img.shields.io/badge/iOS%20%7C%20iPadOS-14--27-111111?style=for-the-badge&logo=apple&logoColor=white)
   [![License](https://img.shields.io/badge/license-GPL--3.0-7c5cff?style=for-the-badge)](LICENSE)
   ![Languages](https://img.shields.io/badge/UI-简体中文%20%7C%20English-28a8ea?style=for-the-badge)
+  [![GitHub Stars](https://img.shields.io/github/stars/EricoEC/PocketJLauncher?style=for-the-badge&logo=github&color=E6B450)](../../stargazers)
 
   [简体中文](#-简体中文) · [English](#-english) · [下载 Releases](../../releases) · [反馈问题](../../issues/new/choose)
   
@@ -416,6 +417,19 @@ Thanks to the PojavLauncher upstream project. Copyright, license, and required a
 Copyright © 2026 Erico.
 
 <p align="right"><a href="#pocketj-launcher">⬆️ Back to top</a></p>
+
+---
+
+## ⭐ Star History / 星标历史
+
+<div align="center">
+
+If you enjoy PocketJ, consider giving it a Star.  
+如果你喜欢 PocketJ，欢迎为项目点亮一颗 Star！
+
+[View Star History / 查看星标历史](https://www.star-history.com/?repos=EricoEC%2FPocketJLauncher&type=date) · [GitHub Stargazers](../../stargazers)
+
+</div>
 
 [pairing-tool-release]: ../../releases/tag/pairing-tool-v1.0
 [pairing-tool-releases]: ../../releases
