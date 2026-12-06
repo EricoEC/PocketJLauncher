@@ -435,8 +435,6 @@ If you enjoy PocketJ, consider giving it a Star.
   />
 </a>
 
-[GitHub Stargazers / 查看 Star 用户](../../stargazers)
-
 </div>
 
 [pairing-tool-release]: ../../releases/tag/pairing-tool-v1.0
