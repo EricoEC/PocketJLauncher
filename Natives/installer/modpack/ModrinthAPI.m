@@ -3,6 +3,7 @@
 #import "ModrinthAPI.h"
 #import "PLProfiles.h"
 #import "PocketJArchiveService.h"
+#import "PocketJInstanceVerifier.h"
 
 @implementation ModrinthAPI
 
@@ -154,40 +155,64 @@
 
     // Finish the profile that was registered before the homepage download.
     NSString *tmpIconPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"icon.png"];
-    NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
-    if ([profile isKindOfClass:NSMutableDictionary.class]) {
-        NSDictionary *dependencies = indexDict[@"dependencies"];
-        NSString *minecraftVersion = dependencies[@"minecraft"] ?: @"";
-        NSString *loader = @"vanilla";
-        NSString *loaderVersion = @"";
-        BOOL loaderPending = NO;
-        if ([dependencies[@"forge"] length]) {
-            loader = @"forge";
-            loaderVersion = dependencies[@"forge"];
+    NSDictionary *dependencies = [indexDict[@"dependencies"] isKindOfClass:NSDictionary.class]
+        ? indexDict[@"dependencies"] : @{};
+    NSString *minecraftVersion = [dependencies[@"minecraft"] isKindOfClass:NSString.class]
+        ? dependencies[@"minecraft"] : @"";
+    NSString *loader = @"vanilla";
+    NSString *loaderVersion = @"";
+    BOOL loaderPending = NO;
+    if ([dependencies[@"forge"] length]) {
+        loader = @"forge";
+        loaderVersion = dependencies[@"forge"];
+        loaderPending = YES;
+    } else if ([dependencies[@"neoforge"] length]) {
+        loader = @"neoforge";
+        loaderVersion = dependencies[@"neoforge"];
+        loaderPending = YES;
+    } else if ([dependencies[@"fabric-loader"] length]) {
+        loader = @"fabric";
+        loaderVersion = dependencies[@"fabric-loader"];
+    } else if ([dependencies[@"quilt-loader"] length]) {
+        loader = @"quilt";
+        loaderVersion = dependencies[@"quilt-loader"];
+    }
+    if (!loaderPending && !loaderVersion.length) {
+        // The pack does not name its loader. The version folders of the
+        // instance do, for example 1.20.1-forge-47.4.20.
+        NSString *versionsRoot = [destPath stringByAppendingPathComponent:@"versions"];
+        NSDictionary *detected = [PocketJInstanceVerifier
+            detectComponentsFromVersionsRoot:versionsRoot];
+        NSString *detectedLoader = detected[@"loader"];
+        if ([detectedLoader length] &&
+            ![detectedLoader isEqualToString:@"vanilla"] &&
+            [detected[@"loaderVersion"] length]) {
+            loader = detectedLoader;
+            loaderVersion = detected[@"loaderVersion"];
             loaderPending = YES;
-        } else if ([dependencies[@"neoforge"] length]) {
-            loader = @"neoforge";
-            loaderVersion = dependencies[@"neoforge"];
-            loaderPending = YES;
-        } else if ([dependencies[@"fabric-loader"] length]) {
-            loader = @"fabric";
-            loaderVersion = dependencies[@"fabric-loader"];
-        } else if ([dependencies[@"quilt-loader"] length]) {
-            loader = @"quilt";
-            loaderVersion = dependencies[@"quilt-loader"];
+            if (!minecraftVersion.length) {
+                minecraftVersion = detected[@"minecraftVersion"] ?: @"";
+            }
+            NSLog(@"[Modpack] Loader detected from the instance folders: %@ %@",
+                loader, loaderVersion);
         }
-        profile[@"lastVersionId"] = loaderPending
-            ? minecraftVersion : (depInfo[@"id"] ?: minecraftVersion);
-        profile[@"pocketjMinecraftVersion"] = minecraftVersion;
-        profile[@"pocketjLoader"] = loader;
-        profile[@"pocketjLoaderVersion"] = loaderVersion;
-        profile[@"pocketjLoaderInstallPending"] = @(loaderPending);
-        NSData *iconData = [NSData dataWithContentsOfFile:tmpIconPath];
-        if (iconData.length) {
-            profile[@"icon"] = [NSString stringWithFormat:@"data:image/png;base64,%@",
-                [iconData base64EncodedStringWithOptions:0]];
-        }
-        [PLProfiles.current save];
+    }
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    values[@"lastVersionId"] = loaderPending
+        ? minecraftVersion : (depInfo[@"id"] ?: minecraftVersion);
+    values[@"pocketjMinecraftVersion"] = minecraftVersion;
+    values[@"pocketjLoader"] = loader;
+    values[@"pocketjLoaderVersion"] = loaderVersion;
+    values[@"pocketjLoaderInstallPending"] = @(loaderPending);
+    NSData *iconData = [NSData dataWithContentsOfFile:tmpIconPath];
+    if (iconData.length) {
+        values[@"icon"] = [NSString stringWithFormat:@"data:image/png;base64,%@",
+            [iconData base64EncodedStringWithOptions:0]];
+    }
+    // The profile of a fresh instance comes from the bootstrap defaults and was
+    // immutable, so this write was dropped and the instance stayed vanilla.
+    if (![PLProfiles.current updateSelectedProfileWithValues:values]) {
+        NSLog(@"[Modpack] Could not store the modpack components in the profile.");
     }
 }
 

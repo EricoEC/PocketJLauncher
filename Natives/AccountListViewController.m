@@ -4,6 +4,7 @@
 
 #import "authenticator/BaseAuthenticator.h"
 #import "PocketJSymbols.h"
+#import "authenticator/PocketJTokenStore.h"
 #import "authenticator/YggdrasilAuthenticator.h"
 #import "AccountListViewController.h"
 #import "AFNetworking.h"
@@ -13,10 +14,41 @@
 #import "ios_uikit_bridge.h"
 #import "utils.h"
 
+/// The state of the sign-in token of an account.
+typedef NS_ENUM(NSInteger, PJAccountTokenState) {
+    PJAccountTokenStateOffline = 0,
+    PJAccountTokenStateValid,
+    PJAccountTokenStateExpiringSoon,
+    PJAccountTokenStateExpired,
+    PJAccountTokenStateNeedsRelogin,
+};
+
+static NSString *const PJAccountTokenStateKey = @"_tokenState";
+static NSString *const PJAccountTokenDetailKey = @"_tokenDetail";
+
 @interface AccountListViewController()<ASWebAuthenticationPresentationContextProviding>
 
 @property(nonatomic, strong) NSMutableArray *accountList;
 @property(nonatomic) ASWebAuthenticationSession *authVC;
+/// Accounts whose token is being refreshed right now.
+@property(nonatomic) NSMutableSet<NSString *> *refreshingKeys;
+@property(nonatomic) UIRefreshControl *refreshControl;
+/// The profile the account had before a re-sign-in, so a different profile is
+/// never accepted silently.
+@property(nonatomic, copy) NSString *reloginProfileID;
+
+- (void)refreshTokenStates;
+- (NSArray<NSDictionary *> *)refreshableAccounts;
+- (PJAccountTokenState)tokenStateForAccount:(NSDictionary *)account;
+- (NSString *)detailForTokenState:(PJAccountTokenState)state;
+- (UIColor *)colorForTokenState:(PJAccountTokenState)state;
+- (void)refreshAccount:(NSString *)key;
+- (void)refreshAccount:(NSString *)key notify:(BOOL)notify;
+- (void)selectAccount:(NSDictionary *)account;
+- (void)deleteAccountAtIndexPath:(NSIndexPath *)indexPath;
+- (void)reloginAccount:(NSDictionary *)account;
+- (NSMutableDictionary *)accountForKey:(NSString *)key;
+- (void)saveAccountDictionary:(NSDictionary *)account key:(NSString *)key;
 
 @end
 
@@ -177,6 +209,16 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     return nil;
 }
 
+/// YES when the cached avatar of an account is younger than six hours.
++ (BOOL)avatarCacheIsFreshForAccount:(NSDictionary *)account {
+    NSString *path = [self avatarCachePathForAccount:account];
+    NSDictionary *attributes = [NSFileManager.defaultManager
+        attributesOfItemAtPath:path error:NULL];
+    NSDate *modified = attributes[NSFileModificationDate];
+    if (!modified) return NO;
+    return [NSDate.date timeIntervalSinceDate:modified] < 6 * 60 * 60;
+}
+
 + (void)cacheAvatar:(UIImage *)image forAccount:(NSDictionary *)account {
     image = [self normalizedAvatar:image];
     NSData *png = image ? UIImagePNGRepresentation(image) : nil;
@@ -249,6 +291,9 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     if (cached && completion) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(cached); });
     }
+    // A fresh cache is good enough. Refreshing the avatar on every cell made
+    // the list fire two requests per online account on every reload.
+    if (cached && [self avatarCacheIsFreshForAccount:account]) return;
     void (^deliver)(UIImage *) = ^(UIImage *image) {
         if (!image) return;
         image = [self normalizedAvatar:image];
@@ -489,10 +534,101 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
         }
     }
 
+    if (self.refreshingKeys == nil) {
+        self.refreshingKeys = [NSMutableSet set];
+    }
+    [self refreshTokenStates];
+
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     self.title = localize(@"账户", nil);
     [ModernUITheme styleController:self];
     [ModernUITheme styleTableView:self.tableView];
+
+    self.refreshControl = [UIRefreshControl new];
+    [self.refreshControl addTarget:self
+                            action:@selector(refreshAllAccounts:)
+                  forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = self.refreshControl;
+}
+
+#pragma mark - Token state
+
+/// The token state of an account, computed from its saved expiry and the
+/// keychain. The state is shown next to the account so the user can tell a
+/// working account from one that has to be signed in again.
+- (PJAccountTokenState)tokenStateForAccount:(NSDictionary *)account {
+    NSString *kind = account[@"accountType"];
+    if (![kind isEqual:@"microsoft"] && ![kind isEqual:@"yggdrasil"]) {
+        return PJAccountTokenStateOffline;
+    }
+    if ([account[@"pjNeedsRelogin"] boolValue]) {
+        return PJAccountTokenStateNeedsRelogin;
+    }
+    NSDictionary *tokens = [BaseAuthenticator
+        tokenDataOfProfile:[self accountKey:account]];
+    if (![tokens[@"accessToken"] length]) {
+        return [[PocketJTokenStore lastFailureReason] isEqualToString:@"locked"]
+            ? PJAccountTokenStateValid
+            : PJAccountTokenStateNeedsRelogin;
+    }
+    long long expiresAt = [account[@"expiresAt"] longLongValue];
+    if (expiresAt <= 0) {
+        // A third party account does not publish an expiry; the token is
+        // valid until the server rejects it.
+        return PJAccountTokenStateValid;
+    }
+    NSTimeInterval remaining = (NSTimeInterval)expiresAt - NSDate.date.timeIntervalSince1970;
+    if (remaining <= 0) return PJAccountTokenStateExpired;
+    if (remaining < 3600) return PJAccountTokenStateExpiringSoon;
+    return PJAccountTokenStateValid;
+}
+
+- (NSString *)detailForTokenState:(PJAccountTokenState)state {
+    switch (state) {
+        case PJAccountTokenStateValid: return localize(@"令牌有效", nil);
+        case PJAccountTokenStateExpiringSoon: return localize(@"即将过期", nil);
+        case PJAccountTokenStateExpired: return localize(@"已过期", nil);
+        case PJAccountTokenStateNeedsRelogin: return localize(@"需重新登录", nil);
+        case PJAccountTokenStateOffline:
+        default: break;
+    }
+    return localize(@"离线", nil);
+}
+
+- (UIColor *)colorForTokenState:(PJAccountTokenState)state {
+    switch (state) {
+        case PJAccountTokenStateValid: return UIColor.systemGreenColor;
+        case PJAccountTokenStateExpiringSoon: return UIColor.systemOrangeColor;
+        case PJAccountTokenStateExpired: return UIColor.systemOrangeColor;
+        case PJAccountTokenStateNeedsRelogin: return UIColor.systemRedColor;
+        case PJAccountTokenStateOffline:
+        default: break;
+    }
+    return UIColor.secondaryLabelColor;
+}
+
+/// Recompute the token state of every account.
+- (void)refreshTokenStates {
+    for (NSUInteger index = 0; index < self.accountList.count; index++) {
+        NSMutableDictionary *account = [self.accountList[index] mutableCopy];
+        PJAccountTokenState state = [self tokenStateForAccount:account];
+        account[PJAccountTokenStateKey] = @(state);
+        account[PJAccountTokenDetailKey] = [self detailForTokenState:state];
+        self.accountList[index] = account;
+    }
+}
+
+/// The accounts that can be refreshed automatically.
+- (NSArray<NSDictionary *> *)refreshableAccounts {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *account in self.accountList) {
+        PJAccountTokenState state = [account[PJAccountTokenStateKey] integerValue];
+        if (state == PJAccountTokenStateExpired ||
+            state == PJAccountTokenStateExpiringSoon) {
+            [result addObject:account];
+        }
+    }
+    return result;
 }
 
 - (NSString *)accountKey:(NSDictionary *)account {
@@ -609,6 +745,10 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     NSDictionary *selected = self.accountList[indexPath.row];
     // By default, display the saved username
     cell.textLabel.text = selected[@"username"];
+    // The row keeps its original look. The token state is not drawn here; it
+    // decides when to refresh and it is reported by the native swipe action
+    // and the context menu.
+    cell.detailTextLabel.attributedText = nil;
     if ([selected[@"username"] hasPrefix:@"Demo."]) {
         // Remove the prefix "Demo."
         cell.textLabel.text = [selected[@"username"] substringFromIndex:5];
@@ -649,10 +789,20 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     }
 
     NSString *selectedKey = getPrefObject(@"internal.selected_account");
-    BOOL isCurrent =
-        [[self accountKey:selected] isEqualToString:selectedKey] ||
+    NSString *key = [self accountKey:selected];
+    BOOL isCurrent = [key isEqualToString:selectedKey] ||
         [selected[@"username"] isEqualToString:selectedKey];
-    cell.accessoryType = isCurrent ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    if ([self.refreshingKeys containsObject:key]) {
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        [spinner startAnimating];
+        cell.accessoryView = spinner;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    } else {
+        cell.accessoryView = nil;
+        cell.accessoryType = isCurrent ? UITableViewCellAccessoryCheckmark
+                                       : UITableViewCellAccessoryNone;
+    }
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     [ModernUITheme styleCell:cell destructive:NO];
 
@@ -676,53 +826,320 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
         return;
     }
 
-    self.modalInPresentation = YES;
-    self.tableView.userInteractionEnabled = NO;
-    [self addActivityIndicatorTo:cell];
+    // Selecting an account used to block the table, spend the token and pop an
+    // error dialog. Selecting is now instant: the token refresh runs in the
+    // background and only updates the row.
+    [self selectAccount:self.accountList[indexPath.row]];
+}
 
-    id callback = ^(id status, BOOL success) {
-        dispatch_async(dispatch_get_main_queue(), ^(){
-            [self callbackMicrosoftAuth:status success:success forCell:cell];
+/// Refresh one account in the background. A silent refresh only changes the
+/// row; a refresh the user asked for reports a failure.
+- (void)refreshAccount:(NSString *)key {
+    [self refreshAccount:key notify:NO];
+}
+
+- (void)refreshAccount:(NSString *)key notify:(BOOL)notify {
+    if (!key.length) return;
+    @synchronized (self) {
+        if ([self.refreshingKeys containsObject:key]) return;
+        [self.refreshingKeys addObject:key];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.tableView reloadData];
+    });
+    BaseAuthenticator *auth = [BaseAuthenticator loadSavedName:key];
+    if (!auth) {
+        @synchronized (self) { [self.refreshingKeys removeObject:key]; }
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [auth refreshTokenWithCallback:^(id status, BOOL success) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            @synchronized (strongSelf) { [strongSelf.refreshingKeys removeObject:key]; }
+            if (!success && [status isKindOfClass:NSError.class]) {
+                NSError *error = status;
+                if (error.userInfo[PocketJAuthCredentialExpiredKey]) {
+                    NSMutableDictionary *updated = [strongSelf accountForKey:key];
+                    if (updated) {
+                        updated[@"pjNeedsRelogin"] = @YES;
+                        [strongSelf saveAccountDictionary:updated key:key];
+                    }
+                    NSLog(@"[Account] %@ has to be signed in again.", key);
+                    if (notify) {
+                        showDialog(localize(@"需要重新登录", nil),
+                            localize(@"该账户的登录已失效，长按账户选择「重新登录」。", nil));
+                    }
+                } else {
+                    NSLog(@"[Account] Refresh of %@ failed: %@", key,
+                        error.localizedDescription);
+                    if (notify) {
+                        showDialog(localize(@"刷新失败", nil),
+                            error.localizedDescription ?: localize(@"请检查网络后重试。", nil));
+                    }
+                }
+            } else if (success && notify) {
+                // The refresh worked, there is nothing to report.
+            }
+            [strongSelf refreshTokenStates];
+            [strongSelf.tableView reloadData];
         });
-    };
-    [[BaseAuthenticator
-        loadSavedName:[self accountKey:self.accountList[indexPath.row]]]
-        refreshTokenWithCallback:callback];
+    }];
+}
+
+/// Refresh every account whose token is expired or about to expire.
+- (void)refreshAllAccounts:(UIRefreshControl *)sender {
+    [self refreshTokenStates];
+    NSArray<NSDictionary *> *targets = [self refreshableAccounts];
+    if (!targets.count) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [sender endRefreshing];
+        });
+        return;
+    }
+    __block NSUInteger remaining = targets.count;
+    for (NSDictionary *account in targets) {
+        NSString *key = [self accountKey:account];
+        BaseAuthenticator *auth = [BaseAuthenticator loadSavedName:key];
+        if (!auth) {
+            if (--remaining == 0) [sender endRefreshing];
+            continue;
+        }
+        @synchronized (self) { [self.refreshingKeys addObject:key]; }
+        [auth refreshTokenWithCallback:^(id status, BOOL success) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @synchronized (self) { [self.refreshingKeys removeObject:key]; }
+                if (--remaining == 0) {
+                    [self refreshTokenStates];
+                    [self.tableView reloadData];
+                    [sender endRefreshing];
+                }
+            });
+        }];
+    }
+    [self.tableView reloadData];
+}
+
+/// The stored dictionary of an account, mutable.
+- (NSMutableDictionary *)accountForKey:(NSString *)key {
+    for (NSUInteger index = 0; index < self.accountList.count; index++) {
+        NSDictionary *account = self.accountList[index];
+        if (![[self accountKey:account] isEqualToString:key]) continue;
+        NSMutableDictionary *copy = [account mutableCopy];
+        self.accountList[index] = copy;
+        return copy;
+    }
+    return nil;
+}
+
+/// Write an account back to its file.
+- (void)saveAccountDictionary:(NSDictionary *)account key:(NSString *)key {
+    NSMutableDictionary *persisted = [account mutableCopy];
+    [persisted removeObjectForKey:@"_sourceFile"];
+    [persisted removeObjectForKey:PJAccountTokenStateKey];
+    [persisted removeObjectForKey:PJAccountTokenDetailKey];
+    NSString *path = [NSString stringWithFormat:@"%s/accounts/%@.json",
+        PocketJGetEnv("POCKETJ_HOME"), key];
+    NSError *error = saveJSONToFile(persisted, path);
+    if (error) {
+        NSLog(@"[Account] Could not save %@: %@", key, error.localizedDescription);
+    }
 }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (editingStyle == UITableViewCellEditingStyleDelete && indexPath.section == 0 && self.accountList.count > 0) {
-        // TODO: invalidate token
+    if (editingStyle != UITableViewCellEditingStyleDelete) return;
+    if (indexPath.section != 0 || indexPath.row >= self.accountList.count) return;
+    [self deleteAccountAtIndexPath:indexPath];
+}
 
-        NSDictionary *account = self.accountList[indexPath.row];
-        NSString *storageKey = [self accountKey:account];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (self.whenDelete != nil) {
-            self.whenDelete(storageKey);
-        }
-        NSString *xuid = account[@"xuid"];
-        if (xuid) {
-            if ([account[@"accountType"] isEqual:@"yggdrasil"]) [YggdrasilAuthenticator clearTokenDataOfProfile:xuid];
-            else [MicrosoftAuthenticator clearTokenDataOfProfile:xuid];
-        }
-        NSString *accountsPath =
-            [NSString stringWithFormat:@"%s/accounts", PocketJGetEnv("POCKETJ_HOME")];
-        for (NSString *file in
-                [fm contentsOfDirectoryAtPath:accountsPath error:nil]) {
-            if (![file hasSuffix:@".json"]) {
-                continue;
-            }
-            NSString *path =
-                [accountsPath stringByAppendingPathComponent:file];
-            NSDictionary *saved = parseJSONFromFile(path);
-            if ([[BaseAuthenticator storageKeyForAuthData:saved]
-                    isEqualToString:storageKey]) {
-                [fm removeItemAtPath:path error:nil];
-            }
-        }
-        [self.accountList removeObjectAtIndex:indexPath.row];
-        [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationFade];
+/// Delete an account and its tokens.
+///
+/// The old code removed the entry and then asked the table to delete the row.
+/// When the list changed between the two steps the table threw an
+/// inconsistency exception. The reload keeps the two in step.
+- (void)deleteAccountAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.row >= self.accountList.count) return;
+    [self refreshTokenStates];
+    NSDictionary *account = self.accountList[indexPath.row];
+    NSString *storageKey = [self accountKey:account];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (self.whenDelete != nil) {
+        self.whenDelete(storageKey);
     }
+    [MicrosoftAuthenticator clearTokenDataOfProfile:storageKey];
+    [YggdrasilAuthenticator clearTokenDataOfProfile:storageKey];
+    NSString *accountsPath =
+        [NSString stringWithFormat:@"%s/accounts", PocketJGetEnv("POCKETJ_HOME")];
+    for (NSString *file in
+            [fm contentsOfDirectoryAtPath:accountsPath error:nil]) {
+        if (![file hasSuffix:@".json"]) {
+            continue;
+        }
+        NSString *path =
+            [accountsPath stringByAppendingPathComponent:file];
+        NSDictionary *saved = parseJSONFromFile(path);
+        if ([[BaseAuthenticator storageKeyForAuthData:saved]
+                isEqualToString:storageKey]) {
+            [fm removeItemAtPath:path error:nil];
+        }
+    }
+    // The deleted account may have been the selected one.
+    if ([getPrefObject(@"internal.selected_account") isEqual:storageKey]) {
+        setPrefObject(@"internal.selected_account", @"");
+    }
+    [self.accountList removeObjectAtIndex:indexPath.row];
+    [self refreshTokenStates];
+    [self.tableView reloadData];
+}
+
+/// Swipe from the trailing edge: refresh and delete.
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != 0 || indexPath.row >= self.accountList.count) return nil;
+    NSDictionary *account = self.accountList[indexPath.row];
+    NSString *key = [self accountKey:account];
+    PJAccountTokenState state = [account[PJAccountTokenStateKey] integerValue];
+    BOOL canRefresh = state != PJAccountTokenStateOffline;
+
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *refresh = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+        title:localize(@"刷新令牌", nil)
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completionHandler)(BOOL)) {
+            [weakSelf refreshAccount:key notify:YES];
+            completionHandler(YES);
+        }];
+    refresh.backgroundColor = UIColor.systemBlueColor;
+    refresh.image = [UIImage pj_symbolNamed:@"arrow.clockwise"];
+
+    UIContextualAction *delete = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+        title:localize(@"删除", nil)
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completionHandler)(BOOL)) {
+            [weakSelf deleteAccountAtIndexPath:indexPath];
+            completionHandler(YES);
+        }];
+    delete.image = [UIImage pj_symbolNamed:@"trash"];
+
+    UISwipeActionsConfiguration *configuration = [UISwipeActionsConfiguration
+        configurationWithActions:canRefresh ? @[delete, refresh] : @[delete]];
+    configuration.performsFirstActionWithFullSwipe = NO;
+    return configuration;
+}
+
+/// Swipe from the leading edge: make this account the current one.
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section != 0 || indexPath.row >= self.accountList.count) return nil;
+    NSDictionary *account = self.accountList[indexPath.row];
+    NSString *key = [self accountKey:account];
+    if ([key isEqualToString:getPrefObject(@"internal.selected_account")]) return nil;
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *select = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+        title:localize(@"设为当前", nil)
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completionHandler)(BOOL)) {
+            [weakSelf selectAccount:account];
+            completionHandler(YES);
+        }];
+    select.backgroundColor = UIColor.systemGreenColor;
+    select.image = [UIImage pj_symbolNamed:@"checkmark.circle"];
+    UISwipeActionsConfiguration *configuration =
+        [UISwipeActionsConfiguration configurationWithActions:@[select]];
+    configuration.performsFirstActionWithFullSwipe = YES;
+    return configuration;
+}
+
+/// Make an account the current one without refreshing it.
+- (void)selectAccount:(NSDictionary *)account {
+    NSString *key = [self accountKey:account];
+    BaseAuthenticator *auth = [BaseAuthenticator loadSavedName:key];
+    if (!auth) return;
+    [BaseAuthenticator setCurrent:auth];
+    setPrefObject(@"internal.selected_account", key);
+    if (self.whenItemSelected) self.whenItemSelected();
+    [self refreshTokenStates];
+    [self.tableView reloadData];
+    PJAccountTokenState state = [account[PJAccountTokenStateKey] integerValue];
+    if (state == PJAccountTokenStateExpired ||
+        state == PJAccountTokenStateExpiringSoon) {
+        [self refreshAccount:key];
+    }
+}
+
+/// Long press: the same actions plus the identity details.
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                        point:(CGPoint)point {
+    if (indexPath.section != 0 || indexPath.row >= self.accountList.count) return nil;
+    NSDictionary *account = self.accountList[indexPath.row];
+    NSString *key = [self accountKey:account];
+    PJAccountTokenState state = [account[PJAccountTokenStateKey] integerValue];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:key
+        previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+            NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+            if (state != PJAccountTokenStateOffline) {
+                UIAction *refresh = [UIAction actionWithTitle:localize(@"刷新令牌", nil)
+                    image:[UIImage pj_symbolNamed:@"arrow.clockwise"]
+                    identifier:nil handler:^(__unused UIAction *action) {
+                        [weakSelf refreshAccount:key notify:YES];
+                    }];
+                [actions addObject:refresh];
+                UIAction *relogin = [UIAction actionWithTitle:localize(@"重新登录", nil)
+                    image:[UIImage pj_symbolNamed:@"person.badge.key"]
+                    identifier:nil handler:^(__unused UIAction *action) {
+                        [weakSelf reloginAccount:account];
+                    }];
+                [actions addObject:relogin];
+            }
+            NSString *profileId = account[@"profileId"];
+            if ([profileId isKindOfClass:NSString.class] && profileId.length) {
+                [actions addObject:[UIAction actionWithTitle:localize(@"复制 UUID", nil)
+                    image:[UIImage pj_symbolNamed:@"doc.on.doc"]
+                    identifier:nil handler:^(__unused UIAction *action) {
+                        UIPasteboard.generalPasteboard.string = profileId;
+                    }]];
+            }
+            NSString *skin = [AccountListViewController secureSkinURL:account[@"skinTextureURL"]];
+            if (skin.length) {
+                [actions addObject:[UIAction actionWithTitle:localize(@"复制皮肤链接", nil)
+                    image:[UIImage pj_symbolNamed:@"link"]
+                    identifier:nil handler:^(__unused UIAction *action) {
+                        UIPasteboard.generalPasteboard.string = skin;
+                    }]];
+            }
+            UIAction *remove = [UIAction actionWithTitle:localize(@"删除", nil)
+                image:[UIImage pj_symbolNamed:@"trash"]
+                identifier:nil handler:^(__unused UIAction *action) {
+                    [weakSelf deleteAccountAtIndexPath:indexPath];
+                }];
+            remove.attributes = UIMenuElementAttributesDestructive;
+            [actions addObject:remove];
+            return [UIMenu menuWithTitle:account[@"username"] ?: @"" children:actions];
+        }];
+}
+
+/// Sign in again with the same account, then check that the profile did not
+/// change.
+- (void)reloginAccount:(NSDictionary *)account {
+    NSString *expectedProfile = account[@"profileId"];
+    NSString *expectedKey = [self accountKey:account];
+    if ([account[@"accountType"] isEqual:@"yggdrasil"]) {
+        [self actionLoginYggdrasil:self.tableView];
+        return;
+    }
+    NSLog(@"[Account] Re-signing in %@", expectedKey);
+    // The browser flow fills BaseAuthenticator.current; the profile check runs
+    // after the session returns, in callbackMicrosoftAuth.
+    self.reloginProfileID = expectedProfile;
+    [self actionLoginMicrosoft:self.tableView];
 }
 
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -916,6 +1333,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
         if (success) {
             cell.detailTextLabel.text = status;
         } else {
+            self.reloginProfileID = nil;
             self.modalInPresentation = NO;
             self.tableView.userInteractionEnabled = YES;
             [self removeActivityIndicatorFrom:cell];
@@ -926,10 +1344,27 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
             showDialog(localize(@"Error", nil), errorStr ?: [status localizedDescription]);
         }
     } else if (success) {
+        // A re-sign-in must return the same Minecraft profile. Accepting a
+        // different one would silently switch the account.
+        NSString *expectedProfile = self.reloginProfileID;
+        NSString *actualProfile = BaseAuthenticator.current.authData[@"profileId"];
+        if (expectedProfile.length && actualProfile.length &&
+            ![expectedProfile isEqualToString:actualProfile]) {
+            self.reloginProfileID = nil;
+            self.modalInPresentation = NO;
+            self.tableView.userInteractionEnabled = YES;
+            [self removeActivityIndicatorFrom:cell];
+            showDialog(localize(@"账户不匹配", nil),
+                localize(@"登录返回的是另一个 Minecraft 账户，已取消。请选择原来的账户登录。", nil));
+            return;
+        }
+        self.reloginProfileID = nil;
         if (self.whenItemSelected) self.whenItemSelected();
         NSString *storageKey = [BaseAuthenticator
             storageKeyForAuthData:BaseAuthenticator.current.authData];
         setPrefObject(@"internal.selected_account", storageKey);
+        BaseAuthenticator.current.authData[@"pjNeedsRelogin"] = @NO;
+        [BaseAuthenticator.current saveChanges];
         [self removeActivityIndicatorFrom:cell];
         self.modalInPresentation = NO;
         self.tableView.userInteractionEnabled = YES;
@@ -954,6 +1389,12 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [ModernUITheme playIconEntranceInTableView:self.tableView];
+    // Refresh the accounts whose token is about to expire. The refresh runs in
+    // the background and only updates the rows.
+    [self refreshTokenStates];
+    for (NSDictionary *account in [self refreshableAccounts]) {
+        [self refreshAccount:[self accountKey:account]];
+    }
 }
 
 @end

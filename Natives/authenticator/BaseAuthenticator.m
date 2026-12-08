@@ -6,6 +6,10 @@
 #import "../utils.h"
 #import "YggdrasilAuthenticator.h"
 #import "PocketJAccountIdentity.h"
+#import "PocketJTokenStore.h"
+
+NSString *const PocketJAuthCredentialExpiredKey = @"pjCredentialExpired";
+NSString *const PocketJAuthKeychainLockedKey = @"pjKeychainLocked";
 
 @implementation BaseAuthenticator
 
@@ -22,7 +26,8 @@ static BaseAuthenticator *current = nil;
     current = auth;
 }
 + (NSDictionary *)tokenDataOfProfile:(NSString *)profile {
-    return [profile hasPrefix:@"yggdrasil__"] ? [YggdrasilAuthenticator tokenDataOfProfile:profile]:[MicrosoftAuthenticator tokenDataOfProfile:profile];
+    // Every account keeps its tokens under its stable storage key.
+    return [PocketJTokenStore tokensForStorageKey:profile];
 }
 
 + (NSString *)storageKeyForAuthData:(NSDictionary *)authData {

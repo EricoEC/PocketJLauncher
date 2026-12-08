@@ -119,6 +119,7 @@ add_executable(PocketJLauncher
   authenticator/MicrosoftAuthenticator.m
   authenticator/YggdrasilAuthenticator.m
   authenticator/PocketJAccountIdentity.m
+  authenticator/PocketJTokenStore.m
 
   ctxbridges/gl_bridge.m
   ctxbridges/osm_bridge.m

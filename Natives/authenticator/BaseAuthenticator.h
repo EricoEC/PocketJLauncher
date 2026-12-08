@@ -2,6 +2,13 @@
 
 typedef void(^Callback)(id status, BOOL success);
 
+/// Set on an error when the stored refresh token is no longer valid and the
+/// account has to be signed in again in the browser.
+extern NSString *const PocketJAuthCredentialExpiredKey;
+/// Set on an error when the keychain could not be read because the device has
+/// not been unlocked since the last restart.
+extern NSString *const PocketJAuthKeychainLockedKey;
+
 @interface BaseAuthenticator : NSObject
 
 @property(class) BaseAuthenticator *current;

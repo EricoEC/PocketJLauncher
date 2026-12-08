@@ -2,6 +2,7 @@
 #import "BaseAuthenticator.h"
 #import "../ios_uikit_bridge.h"
 #import "../utils.h"
+#import "PocketJTokenStore.h"
 #include "jni.h"
 
 typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
@@ -28,9 +29,26 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
             // The account token is expired and offline
             self.authData[@"accessToken"] = @"offline";
             callback(nil, YES);
-        } else {
-            callback(error, NO);
+            return;
         }
+        // The server answered with an OAuth error. The refresh token is
+        // spent, so the account has to be signed in again. A transport
+        // failure is only temporary and must not throw the token away.
+        BOOL credentialExpired = NO;
+        NSData *body = error.userInfo[AFNetworkingOperationFailingURLResponseDataErrorKey];
+        if (body.length) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+            if ([parsed isKindOfClass:NSDictionary.class] && [parsed[@"error"] length]) {
+                credentialExpired = YES;
+            }
+        }
+        if (credentialExpired) {
+            NSMutableDictionary *info = [error.userInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+            info[PocketJAuthCredentialExpiredKey] = @YES;
+            callback([NSError errorWithDomain:error.domain code:error.code userInfo:info], NO);
+            return;
+        }
+        callback(error, NO);
     }];
 }
 
@@ -189,7 +207,11 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
 }
 
 - (void)checkMCProfile:(NSString *)mcAccessToken callback:(Callback)callback {
-    self.authData[@"expiresAt"] = @((long)[NSDate.date timeIntervalSince1970] + 86400);
+    // The Minecraft access token is a JWT and carries its own expiry. The
+    // previous fixed 24 hours were wrong: the token lives about an hour, so
+    // the launcher believed it was still valid long after it had expired.
+    long long expiry = [PocketJTokenStore expiryForAccessToken:mcAccessToken fallback:3600];
+    self.authData[@"expiresAt"] = @(expiry);
 
     callback(localize(@"login.msa.progress.checkMCProfile", nil), YES);
 
@@ -247,24 +269,81 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
 }
 
 - (void)refreshTokenWithCallback:(Callback)callback {
-    // Move tokens to keychain if we haven't
-    if (!self.tokenData) {
+    NSDictionary *tokens = self.tokenData;
+    if (!tokens.count) {
+        // Either the account never stored a token, or the keychain cannot be
+        // read because the device has not been unlocked since the restart.
+        // A locked keychain is not a failure of the account, so it must not
+        // raise an error dialog.
+        NSString *reason = [PocketJTokenStore lastFailureReason];
+        BOOL locked = [reason isEqualToString:@"locked"];
+        if (locked) {
+            NSLog(@"[MicrosoftAuthenticator] The keychain is locked, the refresh is postponed.");
+            callback(nil, YES);
+            return;
+        }
+        self.authData[@"pjNeedsRelogin"] = @YES;
+        [super saveChanges];
         showDialog(localize(@"Error", nil), localize(@"localization.error.keychain_load", nil));
         callback(nil, YES);
         return;
     }
+    self.authData[@"pjNeedsRelogin"] = @NO;
 
-    if ([NSDate.date timeIntervalSince1970] > [self.authData[@"expiresAt"] longValue]) {
-        [self acquireAccessToken:self.tokenData[@"refreshToken"] refresh:YES callback:callback];
-    } else if ([self.authData[@"skinTextureURL"] length] == 0) {
-        // Upgrade older saved accounts by fetching the official Minecraft skin
-        // texture even when their access token has not expired yet.
-        self.authData[@"accessToken"] = self.tokenData[@"accessToken"];
-        self.authData[@"msaRefreshToken"] = self.tokenData[@"refreshToken"];
-        [self checkMCProfile:self.tokenData[@"accessToken"] callback:callback];
-    } else {
-        callback(nil, YES);
+    NSString *accessToken = tokens[@"accessToken"];
+    NSString *refreshToken = tokens[@"refreshToken"];
+    long long expiresAt = [PocketJTokenStore expiryForAccessToken:accessToken
+        fallback:[self.authData[@"expiresAt"] longValue]];
+    self.authData[@"expiresAt"] = @(expiresAt);
+    BOOL expired = [NSDate.date timeIntervalSince1970] >= (NSTimeInterval)expiresAt;
+
+    if (!expired) {
+        // The access token may still work. Microsoft rotates the refresh
+        // token, so spending it while the old token is alive can invalidate
+        // the account. Check the token before it is thrown away.
+        [self validateAccessToken:accessToken completion:^(BOOL valid) {
+            if (valid) {
+                self.authData[@"accessToken"] = accessToken;
+                self.authData[@"msaRefreshToken"] = refreshToken;
+                if ([self.authData[@"skinTextureURL"] length] == 0) {
+                    // Upgrade older saved accounts by fetching the official
+                    // Minecraft skin texture.
+                    [self checkMCProfile:accessToken callback:callback];
+                    return;
+                }
+                [self saveChanges];
+                callback(nil, YES);
+                return;
+            }
+            [self acquireAccessToken:refreshToken refresh:YES callback:callback];
+        }];
+        return;
     }
+    [self acquireAccessToken:refreshToken refresh:YES callback:callback];
+}
+
+/// Ask Minecraft whether the access token still works. A token that is not
+/// expired can be rejected earlier, for example after a password change.
+- (void)validateAccessToken:(NSString *)accessToken completion:(void (^)(BOOL valid))completion {
+    if (!accessToken.length) {
+        completion(NO);
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://api.minecraftservices.com/minecraft/profile"]];
+    [request setValue:[NSString stringWithFormat:@"Bearer %@", accessToken]
+        forHTTPHeaderField:@"Authorization"];
+    request.timeoutInterval = 15;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+                ? [(NSHTTPURLResponse *)response statusCode] : 0;
+            BOOL valid = !error && status == 200;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(valid);
+            });
+        }];
+    [task resume];
 }
 
 - (BOOL)saveChanges {
@@ -277,47 +356,26 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
     return [super saveChanges];
 }
 
-#pragma mark Keychain
-
-+ (NSDictionary *)keychainQueryForKey:(NSString *)profile extraInfo:(NSDictionary *)extra {
-    NSMutableDictionary *dict = @{
-        (id)kSecClass: (id)kSecClassGenericPassword,
-        (id)kSecAttrService: @"AccountToken",
-        (id)kSecAttrAccount: profile,
-    }.mutableCopy;
-    if (extra) {
-        [dict addEntriesFromDictionary:extra];
-    }
-    return dict;
-}
+#pragma mark Token store
 
 + (NSDictionary *)tokenDataOfProfile:(NSString *)profile {
-    NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:profile extraInfo:@{
-        (id)kSecMatchLimit: (id)kSecMatchLimitOne,
-        (id)kSecReturnData: (id)kCFBooleanTrue
-    }];
-    CFTypeRef resultData = nil;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)dict, &resultData);
-    if (status == errSecSuccess) {
-        NSError *error = nil;
-        NSSet<Class> *classes = [NSSet setWithObjects:
-            NSDictionary.class, NSString.class, nil];
-        NSDictionary *result = [NSKeyedUnarchiver
-            unarchivedObjectOfClasses:classes
-            fromData:(__bridge NSData *)resultData
-            error:&error];
-        if (error) {
-            NSDebugLog(@"[MicrosoftAuthenticator] Failed to unarchive token data: %@", error);
+    // The tokens are stored under the stable storage key. Accounts that were
+    // saved before the key was unified still use the raw Xbox user id.
+    NSDictionary *tokens = [PocketJTokenStore tokensForStorageKey:profile];
+    if (tokens.count) return tokens;
+    if ([profile hasPrefix:@"microsoft__"]) {
+        NSString *legacy = [profile substringFromIndex:@"microsoft__".length];
+        if ([PocketJTokenStore migrateTokensFromKey:legacy
+                                        serviceName:@"AccountToken"
+                                      toStorageKey:profile]) {
+            return [PocketJTokenStore tokensForStorageKey:profile];
         }
-        return result;
-    } else {
-        return nil;
     }
+    return nil;
 }
 
 + (void)clearTokenDataOfProfile:(NSString *)profile {
-    NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:profile extraInfo:nil];
-    SecItemDelete((__bridge CFDictionaryRef)dict);
+    [PocketJTokenStore removeTokensForStorageKey:profile];
 }
 
 - (BOOL)setAccessToken:(NSString *)accessToken refreshToken:(NSString *)refreshToken {
@@ -325,21 +383,25 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
         NSDebugLog(@"[MicrosoftAuthenticator] BUG: nil accessToken:%d, refreshToken:%d", !accessToken, !refreshToken);
         return NO;
     }
-    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:@{
-        @"accessToken": accessToken,
-        @"refreshToken": refreshToken,
-    } requiringSecureCoding:YES error:nil];
-    NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:self.authData[@"xuid"] extraInfo:@{
-        (id)kSecAttrAccessible: (id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        (id)kSecValueData: data
-    }];
-    SecItemDelete((__bridge CFDictionaryRef)dict);
-    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)dict, NULL);
-    return status == errSecSuccess;
+    NSString *storageKey = [BaseAuthenticator storageKeyForAuthData:self.authData];
+    return [PocketJTokenStore storeTokens:@{@"accessToken": accessToken,
+                                            @"refreshToken": refreshToken}
+                            forStorageKey:storageKey];
 }
 
 - (NSDictionary *)tokenData {
-    return [MicrosoftAuthenticator tokenDataOfProfile:self.authData[@"xuid"]];
+    NSString *storageKey = [BaseAuthenticator storageKeyForAuthData:self.authData];
+    NSDictionary *tokens = [PocketJTokenStore tokensForStorageKey:storageKey];
+    if (tokens.count) return tokens;
+    // Move the tokens of an account that was saved before the key was
+    // unified.
+    NSString *legacy = self.authData[@"xuid"];
+    if (legacy.length && [PocketJTokenStore migrateTokensFromKey:legacy
+                                                       serviceName:@"AccountToken"
+                                                     toStorageKey:storageKey]) {
+        return [PocketJTokenStore tokensForStorageKey:storageKey];
+    }
+    return nil;
 }
 
 @end

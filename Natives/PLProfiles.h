@@ -14,9 +14,27 @@
 - (id)initWithCurrentInstance;
 - (NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSString *> *> *)profiles;
 
+/// The selected profile.
+///
+/// The returned dictionary is always mutable and is stored back, so a caller
+/// may write into it and save the file. The bootstrap profiles are literal
+/// dictionaries and were immutable, which silently dropped every write that
+/// happened before the instance was saved once.
 - (NSMutableDictionary<NSString *, NSString *> *)selectedProfile;
 - (NSString *)selectedProfileName;
 - (void)setSelectedProfileName:(NSString *)name;
+
+/// Write values into the selected profile and save the file.
+///
+/// This is the only supported way to change the profile. It replaces the
+/// nested profile with a mutable copy first, so it also works for a profile
+/// that still comes from the bootstrap defaults.
+/// Returns NO when there is no selected profile.
+- (BOOL)updateSelectedProfileWithValues:(NSDictionary *)values;
+
+/// Write values into the named profile and save the file.
+- (BOOL)updateProfileNamed:(NSString *)name values:(NSDictionary *)values;
+
 - (void)save;
 
 @end

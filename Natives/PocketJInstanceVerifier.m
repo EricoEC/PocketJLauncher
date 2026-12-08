@@ -245,6 +245,95 @@
 }
 
 
+#pragma mark - Loader detection
+
++ (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot {
+    if (!versionsRoot.length) return nil;
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSArray<NSString *> *entries = [manager contentsOfDirectoryAtPath:versionsRoot error:NULL];
+    NSDictionary *best = nil;
+    for (NSString *entry in entries) {
+        NSDictionary *components = [self componentsFromVersionIdentifier:entry];
+        if (!components) continue;
+        // A folder with a loader is more specific than a plain version.
+        if (!best) best = components;
+        else if ([components[@"loaderVersion"] length] &&
+                 ![best[@"loaderVersion"] length]) {
+            best = components;
+        }
+    }
+    return best;
+}
+
+/// Split a version folder name into the Minecraft version and the loader.
+///
+/// The names follow the loader itself: `1.20.1-forge-47.4.20`,
+/// `1.20.1-fabric-loader-0.16.9`, `fabric-loader-1.20.1-0.16.9` or a plain
+/// `1.20.1` for vanilla.
++ (nullable NSDictionary *)componentsFromVersionIdentifier:(NSString *)identifier {
+    if (!identifier.length) return nil;
+    NSString *lower = identifier.lowercaseString;
+    // The loader names these markers in its own folder name.
+    NSDictionary *loaders = @{
+        @"neoforge": @"neoforge",
+        @"forge": @"forge",
+        @"fabric-loader": @"fabric",
+        @"fabric": @"fabric",
+        @"quilt-loader": @"quilt",
+        @"quilt": @"quilt",
+        @"optifine": @"optifine",
+    };
+    // "fabric" has to be checked after "fabric-loader" so the longer marker
+    // wins.
+    NSArray<NSString *> *markers = @[@"neoforge", @"fabric-loader", @"quilt-loader",
+                                     @"forge", @"fabric", @"quilt", @"optifine"];
+    NSString *marker = nil;
+    for (NSString *candidate in markers) {
+        if ([lower rangeOfString:candidate].location != NSNotFound) {
+            marker = candidate;
+            break;
+        }
+    }
+    if (!marker) {
+        // A plain Minecraft version folder.
+        if ([identifier hasPrefix:@"1."] || [identifier hasPrefix:@"2."]) {
+            return @{
+                @"minecraftVersion": identifier,
+                @"loader": @"vanilla",
+                @"loaderVersion": @"",
+                @"versionID": identifier,
+            };
+        }
+        return nil;
+    }
+
+    NSArray<NSString *> *parts = [identifier componentsSeparatedByString:@"-"];
+    // The loader version is the last component; the Minecraft version is the
+    // first component that looks like one. The two loaders write their folders
+    // in opposite orders, so neither position can be assumed.
+    NSString *loaderVersion = parts.lastObject ?: @"";
+    NSString *minecraftVersion = @"";
+    for (NSString *part in parts) {
+        if (part == parts.lastObject) continue;
+        if (!part.length) continue;
+        unichar first = [part characterAtIndex:0];
+        if (first < '0' || first > '9') continue;
+        if (![part containsString:@"."]) continue;
+        minecraftVersion = part;
+        break;
+    }
+    if (!minecraftVersion.length) {
+        // "fabric-loader-0.16.9" without a Minecraft version.
+        minecraftVersion = @"";
+    }
+    return @{
+        @"minecraftVersion": minecraftVersion,
+        @"loader": loaders[marker] ?: @"vanilla",
+        @"loaderVersion": loaderVersion,
+        @"versionID": identifier,
+    };
+}
+
 #pragma mark - Instance verification
 
 static NSString *const PocketJVerificationCacheKey = @"pocketj.verification.cache";

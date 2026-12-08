@@ -11,6 +11,8 @@ public class MinecraftAccount
     public String username = "Steve";
     public String xuid;
     public String accountType;
+    // Stable storage key of the account. The tokens are kept under it.
+    public String storageKey;
     
     public String save(String outPath) throws IOException {
         Tools.write(outPath, Tools.GLOBAL_GSON.toJson(this));
@@ -23,9 +25,12 @@ public class MinecraftAccount
     
     public static MinecraftAccount parse(String content) throws JsonSyntaxException {
         MinecraftAccount account = Tools.GLOBAL_GSON.fromJson(content, MinecraftAccount.class);
-        // Read access token from keychain
-        if (account.xuid != null) {
-            account.accessToken = getAccessTokenFromKeychain(account.xuid);
+        // Read access token from keychain. The tokens are stored under the
+        // stable storage key; an account saved by an older build only carries
+        // its raw Xbox user id.
+        String key = account.storageKey != null ? account.storageKey : account.xuid;
+        if (key != null) {
+            account.accessToken = getAccessTokenFromKeychain(key);
         }
         // The Yggdrasil keychain identity is not an Xbox user ID and must not
         // be forwarded to Minecraft's --xuid argument.

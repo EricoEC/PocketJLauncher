@@ -3,6 +3,7 @@
 #import "AFNetworking.h"
 #import "PocketJAddonService.h"
 #import "PocketJArchiveService.h"
+#import "PocketJInstanceVerifier.h"
 #import "MinecraftResourceDownloadTask.h"
 #import "PLProfiles.h"
 #import "utils.h"
@@ -121,22 +122,48 @@
         [ModpackUtils archive:archive extractDirectory:overrides toPath:path error:&overrideError];
         if (overrideError) { [downloader finishDownloadWithErrorString:overrideError.localizedDescription]; }
     };
-    NSMutableDictionary *profile=PLProfiles.current.selectedProfile; NSString *mc=manifest[@"minecraft"][@"version"];
-    profile[@"lastVersionId"]=mc; profile[@"pocketjMinecraftVersion"]=mc; profile[@"pocketjLoader"]=@"vanilla";
+    NSString *mc=manifest[@"minecraft"][@"version"];
+    NSString *loader=@"vanilla"; NSString *loaderVersion=@"";
+    for (NSDictionary *entry in manifest[@"minecraft"][@"modLoaders"] ?: @[]) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        if (![entry[@"primary"] boolValue]) continue;
+        NSString *identifier=[entry[@"id"] isKindOfClass:NSString.class] ? entry[@"id"] : @"";
+        for (NSString *kind in @[@"neoforge",@"forge",@"fabric",@"quilt"]) {
+            NSString *prefix=[kind stringByAppendingString:@"-"];
+            if (![identifier hasPrefix:prefix]) continue;
+            loader=kind; loaderVersion=[identifier substringFromIndex:prefix.length]; break;
+        }
+        if (![loader isEqualToString:@"vanilla"]) break;
+    }
+    if ([loader isEqualToString:@"vanilla"]) {
+        // The manifest does not name a loader. The version folders of the
+        // instance do, for example 1.20.1-forge-47.4.20.
+        NSDictionary *detected=[PocketJInstanceVerifier detectComponentsFromVersionsRoot:
+            [path stringByAppendingPathComponent:@"versions"]];
+        NSString *detectedLoader=detected[@"loader"];
+        if ([detectedLoader length] && ![detectedLoader isEqualToString:@"vanilla"] &&
+            [detected[@"loaderVersion"] length]) {
+            loader=detectedLoader; loaderVersion=detected[@"loaderVersion"];
+            if (!mc.length) mc=detected[@"minecraftVersion"] ?: @"";
+            NSLog(@"[Modpack] Loader detected from the instance folders: %@ %@",loader,loaderVersion);
+        }
+    }
+    NSMutableDictionary *values=[NSMutableDictionary dictionary];
+    values[@"lastVersionId"]=mc; values[@"pocketjMinecraftVersion"]=mc;
+    values[@"pocketjLoader"]=loader; values[@"pocketjLoaderVersion"]=loaderVersion;
+    values[@"pocketjLoaderInstallPending"]=@(!([loader isEqualToString:@"vanilla"] && loaderVersion.length==0));
+    values[@"pocketjResourcesVerified"]=@NO;
+    [values removeObjectForKey:@"pocketjPendingModpack"];
     if (manualImports.count) {
         // Record the files the user has to install by hand so the instance
         // screen can list them instead of failing silently.
-        profile[@"pocketjManualImports"]=manualImports;
-        profile[@"pocketjManualImportsCount"]=@(manualImports.count);
+        values[@"pocketjManualImports"]=manualImports;
+        values[@"pocketjManualImportsCount"]=@(manualImports.count);
     }
-    for (NSDictionary *loader in manifest[@"minecraft"][@"modLoaders"]) {
-        if (![loader[@"primary"] boolValue]) continue;
-        NSString *identifier=loader[@"id"];
-        for (NSString *kind in @[@"neoforge",@"forge",@"fabric",@"quilt"]) {
-            NSString *prefix=[kind stringByAppendingString:@"-"];
-            if ([identifier hasPrefix:prefix]) { profile[@"pocketjLoader"]=kind; profile[@"pocketjLoaderVersion"]=[identifier substringFromIndex:prefix.length]; profile[@"pocketjLoaderInstallPending"]=@YES; break; }
-        }
+    // The profile of a fresh instance comes from the bootstrap defaults and was
+    // immutable, so writing into it either did nothing or crashed.
+    if (![PLProfiles.current updateSelectedProfileWithValues:values]) {
+        NSLog(@"[Modpack] Could not store the modpack components in the profile.");
     }
-    [profile removeObjectForKey:@"pocketjPendingModpack"]; profile[@"pocketjResourcesVerified"]=@NO; [PLProfiles.current save];
 }
 @end

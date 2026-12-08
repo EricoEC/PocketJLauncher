@@ -85,14 +85,45 @@ static PLProfiles* current;
 
 - (id)profiles {
     id profiles = self.profileDict[@"profiles"];
-    return [profiles isKindOfClass:NSDictionary.class] ? profiles : @{};
+    if (![profiles isKindOfClass:NSDictionary.class]) {
+        profiles = @{};
+    }
+    if (![profiles isKindOfClass:NSMutableDictionary.class]) {
+        // The bootstrap profiles are literal dictionaries. Replace them with a
+        // mutable copy so a caller can add or change an entry.
+        profiles = [profiles mutableCopy];
+        self.profileDict[@"profiles"] = profiles;
+    }
+    return profiles;
 }
 
 - (id)selectedProfile {
     NSString *name = self.selectedProfileName;
     if (name.length == 0) return nil;
     id profile = self.profiles[name];
-    return [profile isKindOfClass:NSDictionary.class] ? profile : nil;
+    if (![profile isKindOfClass:NSDictionary.class]) return nil;
+    if (![profile isKindOfClass:NSMutableDictionary.class]) {
+        // Keep the mutable copy, so an in-place write is not thrown away.
+        profile = [profile mutableCopy];
+        self.profiles[name] = profile;
+    }
+    return profile;
+}
+
+- (BOOL)updateSelectedProfileWithValues:(NSDictionary *)values {
+    return [self updateProfileNamed:self.selectedProfileName values:values];
+}
+
+- (BOOL)updateProfileNamed:(NSString *)name values:(NSDictionary *)values {
+    if (!name.length || ![values isKindOfClass:NSDictionary.class] || !values.count) {
+        return NO;
+    }
+    NSMutableDictionary *profile = [self.profiles[name] isKindOfClass:NSDictionary.class]
+        ? [self.profiles[name] mutableCopy] : [NSMutableDictionary dictionary];
+    [profile addEntriesFromDictionary:values];
+    self.profiles[name] = profile;
+    [self save];
+    return YES;
 }
 
 - (NSString *)selectedProfileName {

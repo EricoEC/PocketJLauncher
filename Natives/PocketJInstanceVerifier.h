@@ -51,6 +51,19 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)manifestForVersion:(NSString *)versionID
                                        versionsRoot:(NSString *)versionsRoot;
 
+/// Detect the Minecraft version and the loader from the version folders of an
+/// instance.
+///
+/// A pack without a manifest still names its loader in the folder, for
+/// example `1.20.1-forge-47.4.20`. The result has the keys
+/// `minecraftVersion`, `loader`, `loaderVersion` and `versionID`.
++ (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot;
+
+/// Split one version folder name into the Minecraft version and the loader.
+/// `1.20.1-forge-47.4.20`, `fabric-loader-1.20.1-0.16.9` and a plain `1.20.1`
+/// are all understood. Returns nil when the name is not a version folder.
++ (nullable NSDictionary *)componentsFromVersionIdentifier:(NSString *)identifier;
+
 /// Check an instance the way its own layout describes it.
 ///
 /// A pack with a manifest is checked against the files the manifest declares,

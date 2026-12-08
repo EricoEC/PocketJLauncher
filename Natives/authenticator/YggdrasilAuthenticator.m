@@ -1,5 +1,6 @@
 #include "PocketJEnvironment.h"
 #import "YggdrasilAuthenticator.h"
+#import "PocketJTokenStore.h"
 #import "PocketJAccountIdentity.h"
 #import "../PocketJDownloadClient.h"
 #import "../utils.h"
@@ -69,27 +70,29 @@ static NSError *PJAuthError(NSString *message) { return [NSError errorWithDomain
         });
     }] resume];
 }
-+ (NSMutableDictionary *)query:(NSString *)profile {
-    return [@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,(__bridge id)kSecAttrService:@"PocketJ.Yggdrasil",(__bridge id)kSecAttrAccount:profile} mutableCopy];
-}
+/// The tokens live in the shared token store under the stable storage key, so
+/// the third party accounts and the Microsoft accounts use the same keychain
+/// layout and the same accessibility class.
 + (NSDictionary *)tokenDataOfProfile:(NSString *)profile {
-    NSMutableDictionary *query=[self query:profile]; query[(__bridge id)kSecReturnData]=@YES; query[(__bridge id)kSecMatchLimit]=(__bridge id)kSecMatchLimitOne;
-    CFTypeRef result=NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)query,&result)!=errSecSuccess) return nil;
-    NSData *data=CFBridgingRelease(result); id tokens=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    return [tokens isKindOfClass:NSDictionary.class] ? tokens:nil;
+    NSDictionary *tokens=[PocketJTokenStore tokensForStorageKey:profile];
+    if (tokens.count) return tokens;
+    // Accounts that were saved before the key was unified used the same
+    // account name in a dedicated service.
+    if ([PocketJTokenStore migrateTokensFromKey:profile
+                                    serviceName:@"PocketJ.Yggdrasil"
+                                  toStorageKey:profile]) {
+        return [PocketJTokenStore tokensForStorageKey:profile];
+    }
+    return nil;
 }
-+ (void)clearTokenDataOfProfile:(NSString *)profile { SecItemDelete((__bridge CFDictionaryRef)[self query:profile]); }
++ (void)clearTokenDataOfProfile:(NSString *)profile {
+    [PocketJTokenStore removeTokensForStorageKey:profile];
+}
 - (BOOL)saveChanges {
     NSString *key=[BaseAuthenticator storageKeyForAuthData:self.authData]; self.authData[@"xuid"]=key;
     NSDictionary *tokens=@{@"accessToken":self.authData[@"accessToken"] ?: @"",@"clientToken":self.authData[@"clientToken"] ?: @""};
     if (![tokens[@"accessToken"] length]) return NO;
-    NSData *data=[NSJSONSerialization dataWithJSONObject:tokens options:0 error:nil];
-    NSMutableDictionary *query=[YggdrasilAuthenticator query:key];
-    NSDictionary *values=@{(__bridge id)kSecValueData:data,(__bridge id)kSecAttrAccessible:(__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
-    OSStatus status=SecItemUpdate((__bridge CFDictionaryRef)query,(__bridge CFDictionaryRef)values);
-    if (status==errSecItemNotFound) { [query addEntriesFromDictionary:values]; status=SecItemAdd((__bridge CFDictionaryRef)query,NULL); }
-    if (status!=errSecSuccess) return NO;
+    if (![PocketJTokenStore storeTokens:tokens forStorageKey:key]) return NO;
     [self.authData removeObjectsForKeys:@[@"accessToken",@"clientToken",@"password",@"availableProfiles",@"boundProfileID"]];
     return [super saveChanges];
 }
@@ -119,8 +122,17 @@ static NSError *PJAuthError(NSString *message) { return [NSError errorWithDomain
     }];
 }
 - (void)refreshTokenWithCallback:(Callback)callback {
-    NSDictionary *tokens=[YggdrasilAuthenticator tokenDataOfProfile:self.authData[@"xuid"]];
-    if (![tokens[@"accessToken"] length]) { callback(PJAuthError(localize(@"登录已失效，请重新登录第三方账户。",nil)),NO); return; }
+    NSString *storageKey=[BaseAuthenticator storageKeyForAuthData:self.authData];
+    NSDictionary *tokens=[YggdrasilAuthenticator tokenDataOfProfile:storageKey];
+    if (![tokens[@"accessToken"] length]) {
+        // A locked keychain is not a dead credential.
+        if ([[PocketJTokenStore lastFailureReason] isEqualToString:@"locked"]) { callback(nil,YES); return; }
+        NSMutableDictionary *info=[@{NSLocalizedDescriptionKey:
+            localize(@"登录已失效，请重新登录第三方账户。",nil)} mutableCopy];
+        info[PocketJAuthCredentialExpiredKey]=@YES;
+        callback([NSError errorWithDomain:@"PocketJ.Auth" code:401 userInfo:info],NO);
+        return;
+    }
     [YggdrasilAuthenticator request:self.authData[@"authServer"] endpoint:@"authserver/refresh" body:@{@"accessToken":tokens[@"accessToken"],@"clientToken":tokens[@"clientToken"] ?: @"",@"requestUser":@YES} completion:^(NSDictionary *json,NSError *error) {
         if (error) {
             // A transport failure must not destroy a still-cached single-player

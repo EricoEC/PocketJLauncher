@@ -535,6 +535,58 @@ $ cmake --build Natives/build --config Release
 
 ---
 
+## 九、追补：整合包显示 Vanilla 与账户界面（2026-12-08）
+
+### 9.1 整合包显示 Vanilla 而不是 Forge
+
+**根因**：识别没有问题，写入被静默丢弃。
+
+- `Natives/PLProfiles.m` 的引导配置 `defaultProfiles` 用的是字面量字典，新建实例时 `selectedProfile` 是不可变的。
+- `Natives/installer/modpack/ModrinthAPI.m` 写 loader 之前判断了 `isKindOfClass:NSMutableDictionary.class`，于是整段写入被跳过 → 实例永远是 vanilla。
+- `Natives/installer/modpack/CurseForgeAPI.m` 没有这个判断，直接对不可变字典赋值 → 新实例装 CurseForge 包会抛 `NSInternalInconsistencyException`。
+- `Natives/SurfaceViewController+Navigation.m` 写 `defaultTouchCtrl` 也是同样的坑。
+
+**修复**：
+
+- `PLProfiles` 新增唯一写入口 `- updateSelectedProfileWithValues:` / `- updateProfileNamed:values:`，内部把嵌套 profile 换成可变副本再写并保存。
+- `selectedProfile` 与 `profiles` 取用时都会把不可变容器换成可变副本并存回去，原地写入不再丢失。
+- Modrinth、CurseForge 与手柄配置三处全部改走新入口。
+- 新增 `+ (NSDictionary *)componentsFromVersionIdentifier:` 与 `+ detectComponentsFromVersionsRoot:`：清单没声明 loader 时，从 `1.20.1-forge-47.4.20` 这类版本目录反查。
+
+验收：`node Tests/v18-account-tests.mjs` 覆盖 forge / neoforge / fabric / quilt / optifine / vanilla 六种目录名，以及"带 loader 的目录优先"的选择规则。
+
+### 9.2 账户界面与令牌生命周期
+
+| 编号 | 问题 | 修复 |
+| --- | --- | --- |
+| A-01 | `getAccessTokenFromKeychain` 第二次调用直接 `abort()`（`Natives/authenticator/MinecraftAccountJNI.m`） | 改为幂等；账户页要读每个账户的令牌，第二次读取是正常操作 |
+| A-02 | 令牌有效期写死 `now + 86400` | 从访问令牌的 JWT `exp` 取，兜底 3600 秒 |
+| A-03 | 刷新前不校验现成令牌 | 先打 `minecraft/profile` 确认有效再决定是否消耗 refresh token |
+| A-04 | 刷新失败只有一种错误 | 区分「refresh token 已失效（需重新登录）」与「网络失败（可重试）」 |
+| A-05 | 刷新后不校验账户身份 | profile id 变了就拒绝，避免刷新串号 |
+| A-06 | Microsoft 用 `WhenUnlockedThisDeviceOnly`，Yggdrasil 用 `AfterFirstUnlock` | 统一到共享的 `PocketJTokenStore`，`AfterFirstUnlockThisDeviceOnly`，锁屏可读 |
+| A-07 | 写入用 delete + add，中间有读不到的窗口 | 改 `SecItemUpdate`，不存在才 `SecItemAdd` |
+| A-08 | 钥匙串键：Microsoft 用 xuid，Yggdrasil 用 storageKey | 统一用 storageKey，并迁移旧的 xuid 键 |
+| A-09 | 点账户行 = 选中 + 阻塞刷新 + 失败弹框 | 点按只选中；刷新在后台，手动刷新才报告失败 |
+| A-10 | 表格删除与数据源不同步 | 改为删数据后整体 reload |
+| A-11 | 每个 cell 都联网取头像 | 缓存 6 小时内不再请求 |
+| A-12 | 启动时刷新会锁住启动页 | 改静默后台刷新，失败只写日志 |
+
+**交互**：全部用苹果原生控件，没有改列表外观。
+
+- 从右往左滑动：`刷新令牌` + `删除`
+- 从左往右滑动：`设为当前`（已选中的账户不显示）
+- 长按：原生 context menu（刷新令牌 / 重新登录 / 复制 UUID / 复制皮肤链接 / 删除）
+- 下拉：刷新所有临期账户
+- 进入账户页时自动刷新临期账户，只更新行，不弹窗
+
+验收：`node Tests/v18-account-tests.mjs` 覆盖加载器识别、版本目录、JWT 过期时间，并断言
+`abort()` 已移除、令牌走共享存储、刷新前会校验、不再写死 24 小时、钥匙串可读性、
+以及原生滑动与长按菜单都在位。
+
+
+---
+
 ## 附录 A：Forge 无界面安装实测
 
 ```

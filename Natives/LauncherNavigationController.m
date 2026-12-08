@@ -428,15 +428,22 @@ static NSString *const LauncherVerifiedCompletesKey =
         object:nil];
 
     if ([BaseAuthenticator.current isKindOfClass:MicrosoftAuthenticator.class]) {
-        // Perform token refreshment on startup
-        [self setInteractionEnabled:NO forDownloading:NO];
+        // Refresh the token in the background. It used to lock the whole
+        // launch page and pop an error dialog, which also happened when the
+        // keychain was simply locked. A failure now only marks the account,
+        // the account page shows the state.
         id callback = ^(id status, BOOL success) {
-            status = [status description];
-            self.progressText.text = status;
-            if (status == nil) {
-                [self setInteractionEnabled:YES forDownloading:NO];
-            } else if (!success) {
-                showDialog(localize(@"Error", nil), status);
+            if (success && [status isKindOfClass:NSString.class]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.progressText.text = status;
+                });
+                return;
+            }
+            if (!success) {
+                NSLog(@"[Account] Startup token refresh failed: %@",
+                    [status isKindOfClass:NSError.class]
+                        ? ((NSError *)status).localizedDescription
+                        : [status description]);
             }
         };
         [BaseAuthenticator.current refreshTokenWithCallback:callback];

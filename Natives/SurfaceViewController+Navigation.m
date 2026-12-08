@@ -134,8 +134,10 @@ static CGPoint lastCenterPoint;
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.setDefaultCtrl = ^(NSString *name){
         if (PLProfiles.current.selectedProfile[@"defaultTouchCtrl"]) {
-            // Save default to current profile
-            PLProfiles.current.selectedProfile[@"defaultTouchCtrl"] = name;
+            // Save default to current profile. The profile of a fresh instance
+            // comes from the bootstrap defaults and was immutable, so the
+            // write has to go through the profile API.
+            [PLProfiles.current updateSelectedProfileWithValues:@{@"defaultTouchCtrl": name}];
         } else {
             // Save default to preferences
             setPrefObject(@"control.default_ctrl", name);
