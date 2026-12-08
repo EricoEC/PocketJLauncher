@@ -10,6 +10,7 @@
 #import "LauncherMenuViewController.h"
 #import "LauncherNavigationController.h"
 #import "PocketJInstanceLayout.h"
+#import "ModernLaunchViewController.h"
 #import "PocketJInstanceVerifier.h"
 #import "PocketJSharedResources.h"
 #import "LauncherPreferences.h"
@@ -513,7 +514,7 @@ static NSString *const LauncherVerifiedCompletesKey =
     [PLProfiles updateCurrent];
     [self.versionPickerView reloadAllComponents];
     // Reload selected profile info
-    NSArray *profileNames = PLProfiles.current.profiles.allKeys;
+    NSArray *profileNames = [PLProfiles.current sortedProfileNames];
     NSString *selectedName = PLProfiles.current.selectedProfileName;
     if (selectedName.length == 0 || profileNames.count == 0) {
         self.profileSelectedAt = -1;
@@ -1070,6 +1071,15 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
     dispatch_async(dispatch_get_main_queue(), ^{
         self.progressText.text = progress.localizedAdditionalDescription;
+        // Keep the home tab in step, otherwise the download looks like it runs
+        // somewhere in the background.
+        for (UIViewController *child in self.viewControllers) {
+            if (![child isKindOfClass:ModernLaunchViewController.class]) continue;
+            [(ModernLaunchViewController *)child
+                updateDownloadProgress:progress.fractionCompleted
+                                 text:progress.localizedAdditionalDescription];
+            break;
+        }
 
         if (self.currentTaskPaused) {
             self.launchTaskPhase = localize(@"下载已暂停", nil);
@@ -1255,11 +1265,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 #pragma mark - UIPickerView stuff
 - (void)pickerView:(PLPickerView *)pickerView didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
+    NSArray<NSString *> *names = [PLProfiles.current sortedProfileNames];
+    if (row < 0 || row >= (NSInteger)names.count) return;
     self.profileSelectedAt = row;
-    //((UIImageView *)self.versionTextField.leftView).image = [pickerView imageAtRow:row column:component];
+    NSString *name = names[row];
     ((UIImageView *)self.versionTextField.leftView).image = [pickerView imageAtRow:row column:component];
-    self.versionTextField.text = [self pickerView:pickerView titleForRow:row forComponent:component];
-    PLProfiles.current.selectedProfileName = self.versionTextField.text;
+    self.versionTextField.text = name;
+    // A reload must never move the user to another instance: only a real
+    // change is written.
+    if (![PLProfiles.current.selectedProfileName isEqualToString:name]) {
+        PLProfiles.current.selectedProfileName = name;
+    }
 }
 
 - (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pickerView {
@@ -1271,12 +1287,19 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (NSString *)pickerView:(UIPickerView *)pickerView titleForRow:(NSInteger)row forComponent:(NSInteger)component {
-    return PLProfiles.current.profiles.allValues[row][@"name"];
+    NSArray<NSString *> *names = [PLProfiles.current sortedProfileNames];
+    if (row < 0 || row >= (NSInteger)names.count) return @"";
+    return PLProfiles.current.profiles[names[row]][@"name"] ?: names[row];
 }
 
 - (void)pickerView:(UIPickerView *)pickerView enumerateImageView:(UIImageView *)imageView forRow:(NSInteger)row forComponent:(NSInteger)component {
     UIImage *fallbackImage = [[UIImage imageNamed:@"DefaultProfile"] _imageWithSize:CGSizeMake(40, 40)];
-    NSString *urlString = PLProfiles.current.profiles.allValues[row][@"icon"];
+    NSArray<NSString *> *names = [PLProfiles.current sortedProfileNames];
+    if (row < 0 || row >= (NSInteger)names.count) {
+        [imageView setImage:fallbackImage];
+        return;
+    }
+    NSString *urlString = PLProfiles.current.profiles[names[row]][@"icon"];
     [imageView setImageWithURL:[NSURL URLWithString:urlString] placeholderImage:fallbackImage];
 }
 

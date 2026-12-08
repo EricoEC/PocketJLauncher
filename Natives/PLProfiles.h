@@ -21,6 +21,13 @@
 /// dictionaries and were immutable, which silently dropped every write that
 /// happened before the instance was saved once.
 - (NSMutableDictionary<NSString *, NSString *> *)selectedProfile;
+/// Profile names in a stable order.
+///
+/// `NSDictionary.allKeys` has no defined order and can change between two
+/// calls, so a picker that computes a row from `allKeys` and reads the name
+/// from `allValues` jumps to another profile. That switched the selected
+/// instance on its own.
+- (NSArray<NSString *> *)sortedProfileNames;
 - (NSString *)selectedProfileName;
 - (void)setSelectedProfileName:(NSString *)name;
 

@@ -21,6 +21,55 @@ static NSString *const PocketJSourceRankDateKey = @"pocketj.source.rankDate";
 static const NSTimeInterval PocketJSourceRankLifetime = 6 * 60 * 60;
 static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
 
+/// One ranged probe.
+///
+/// A delegate is used instead of a completion handler because the time to the
+/// first byte is the latency, and the completion handler only reports the end
+/// of the transfer.
+@interface PJProbe : NSObject <NSURLSessionDataDelegate>
+@property(nonatomic, copy) void (^completion)(double latency, double bytesPerSecond);
+@property(nonatomic, strong) NSMutableData *data;
+@property(nonatomic) NSTimeInterval start;
+@property(nonatomic) NSTimeInterval firstByte;
+@property(nonatomic, strong) NSURLSession *session;
+@end
+
+@implementation PJProbe
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    if (self.firstByte <= 0) {
+        self.firstByte = [NSDate date].timeIntervalSince1970 - self.start;
+    }
+    [self.data appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    NSTimeInterval elapsed = MAX(0.01, [NSDate date].timeIntervalSince1970 - self.start);
+    NSInteger status = [task.response isKindOfClass:NSHTTPURLResponse.class]
+        ? [(NSHTTPURLResponse *)task.response statusCode] : 0;
+    void (^done)(double, double) = self.completion;
+    self.completion = nil;
+    [session finishTasksAndInvalidate];
+    if (error || self.data.length == 0 || (status != 200 && status != 206)) {
+        if (done) done(0, 0);
+        return;
+    }
+    if (done) done(self.firstByte, self.data.length / elapsed);
+}
+
+@end
+
 @interface PJSourceEndpoint ()
 - (instancetype)initWithIdentifier:(NSString *)identifier
                         displayName:(NSString *)displayName
@@ -66,6 +115,10 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
 @property(nonatomic, copy) NSDictionary<NSString *, NSArray<NSString *> *> *ranking;
 /// identifier -> base -> bytes per second.
 @property(nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *throughput;
+/// identifier -> base -> time to the first byte, in seconds.
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSNumber *> *> *latency;
+/// Probes that are running, so their session is not deallocated.
+@property(nonatomic, strong) NSMutableSet<PJProbe *> *probes;
 @property(nonatomic) BOOL probing;
 @end
 
@@ -82,6 +135,8 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
     if ((self = [super init])) {
         _ranking = @{};
         _throughput = @{};
+        _latency = [NSMutableDictionary dictionary];
+        _probes = [NSMutableSet set];
         [self loadCachedRanking];
     }
     return self;
@@ -270,6 +325,14 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
     return [self.throughput[identifier][base] doubleValue];
 }
 
+- (double)measuredLatencyForBase:(NSString *)base identifier:(NSString *)identifier {
+    return [self.latency[identifier][base] doubleValue];
+}
+
+- (BOOL)didRespondForBase:(NSString *)base identifier:(NSString *)identifier {
+    return self.latency[identifier][base] != nil;
+}
+
 - (NSString *)identifierForURL:(NSURL *)url {
     if (!url) return @"";
     NSString *host = url.host.lowercaseString ?: @"";
@@ -364,11 +427,14 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
     dispatch_group_t outer = dispatch_group_create();
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *ranking = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *speed = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSNumber *> *> *latency =
+        [NSMutableDictionary dictionary];
 
     for (PJSourceEndpoint *endpoint in self.endpoints) {
         dispatch_group_enter(outer);
         dispatch_group_t group = dispatch_group_create();
         NSMutableDictionary<NSString *, NSNumber *> *endpointSpeed = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSNumber *> *endpointLatency = [NSMutableDictionary dictionary];
         NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
         NSLock *lock = [NSLock new];
         for (NSString *base in endpoint.allBases) {
@@ -376,13 +442,14 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
             [self probeBase:base
                         path:endpoint.probePath
                      headers:endpoint.probeHeaders
-                  completion:^(double bytesPerSecond) {
+                  completion:^(double firstByte, double bytesPerSecond) {
+                [lock lock];
+                [endpointLatency setObject:@(firstByte) forKey:base];
                 if (bytesPerSecond > 0) {
-                    [lock lock];
                     [endpointSpeed setObject:@(bytesPerSecond) forKey:base];
                     [results addObject:@{@"base": base, @"score": @(bytesPerSecond)}];
-                    [lock unlock];
                 }
+                [lock unlock];
                 dispatch_group_leave(group);
             }];
         }
@@ -398,6 +465,7 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
             }
             ranking[endpoint.identifier] = ordered;
             speed[endpoint.identifier] = endpointSpeed;
+            latency[endpoint.identifier] = endpointLatency;
             dispatch_group_leave(outer);
         });
     }
@@ -405,6 +473,8 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
     dispatch_group_notify(outer, dispatch_get_main_queue(), ^{
         self.ranking = ranking;
         self.throughput = speed;
+        [self.latency removeAllObjects];
+        [self.latency addEntriesFromDictionary:latency];
         self.probing = NO;
         [self saveRanking];
         NSLog(@"[PocketJ Source] Probe finished for %lu endpoints.", (unsigned long)ranking.count);
@@ -415,11 +485,11 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
 - (void)probeBase:(NSString *)base
               path:(NSString *)path
            headers:(NSDictionary<NSString *, NSString *> *)headers
-        completion:(void (^)(double))completion {
+        completion:(void (^)(double latency, double bytesPerSecond))completion {
     NSString *joined = [NSString stringWithFormat:@"%@/%@", base, path];
     NSURL *url = [NSURL URLWithString:joined];
     if (!url) {
-        completion(0);
+        completion(0, 0);
         return;
     }
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
@@ -430,21 +500,30 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
     [headers enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
         [request setValue:value forHTTPHeaderField:key];
     }];
-    NSTimeInterval start = [NSDate date].timeIntervalSince1970;
-    [[NSURLSession.sharedSession dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
-                ? [(NSHTTPURLResponse *)response statusCode] : 0;
-            if (error || !data.length || (status != 200 && status != 206)) {
-                completion(0);
-                return;
-            }
-            double elapsed = MAX(0.01, [NSDate date].timeIntervalSince1970 - start);
-            completion(data.length / elapsed);
-        }] resume];
+
+    PJProbe *probe = [PJProbe new];
+    probe.data = [NSMutableData data];
+    probe.start = [NSDate date].timeIntervalSince1970;
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = PocketJSourceProbeTimeout;
+    configuration.timeoutIntervalForResource = PocketJSourceProbeTimeout * 2;
+    probe.session = [NSURLSession sessionWithConfiguration:configuration
+                                                  delegate:probe
+                                             delegateQueue:nil];
+    [self.probes addObject:probe];
+    __weak typeof(self) weakSelf = self;
+    __weak typeof(probe) weakProbe = probe;
+    probe.completion = ^(double latency, double bytesPerSecond) {
+        typeof(self) strongSelf = weakSelf;
+        typeof(probe) strongProbe = weakProbe;
+        if (strongSelf && strongProbe) [strongSelf.probes removeObject:strongProbe];
+        completion(latency, bytesPerSecond);
+    };
+    [[probe.session dataTaskWithRequest:request] resume];
 }
 
-#pragma mark - Summary
+#pragma mark - Summary#pragma mark - Summary
 
 - (NSString *)summary {
     switch (self.mode) {

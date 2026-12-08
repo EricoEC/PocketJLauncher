@@ -766,7 +766,16 @@
     NSDictionary *values = [PocketJInstanceVerifier
         repairedProfileValuesForProfile:PLProfiles.current.selectedProfile
                            instancePath:instancePath];
-    if (!values.count) return;
+    if (!values.count) {
+        if (getPrefBool(@"general.debug_logging")) {
+            NSString *versionsRoot = [instancePath stringByAppendingPathComponent:@"versions"];
+            NSArray *folders = [NSFileManager.defaultManager
+                contentsOfDirectoryAtPath:versionsRoot error:NULL];
+            NSLog(@"[Home] Components of %@ are unchanged (versions: %@)",
+                instancePath.lastPathComponent, folders ?: @[]);
+        }
+        return;
+    }
     NSLog(@"[Home] Repaired the components of %@ from its version folders: %@ %@",
         instancePath.lastPathComponent, values[@"pocketjLoader"],
         values[@"pocketjLoaderVersion"] ?: @"");
@@ -1001,6 +1010,16 @@
         self.progressView.progress = 0;
         [self reloadContent];
     }
+}
+
+- (void)updateDownloadProgress:(double)fraction text:(NSString *)text {
+    if (!self.progressView.hidden && self.progressView.progress + 0.001 >= fraction) {
+        // Nothing new, keep the bar where it is.
+    }
+    self.progressView.hidden = NO;
+    [self.progressView setProgress:MAX(0.01, MIN(1.0, fraction)) animated:YES];
+    if (text.length) self.statusLabel.text = text;
+    [self updateStatusIcon];
 }
 
 - (void)setLaunchRunning:(BOOL)running {

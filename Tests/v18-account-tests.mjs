@@ -221,6 +221,29 @@ assert.ok(/customVerifier = \^BOOL\(NSString \*verifiedPath\) \{\s*return verify
 assert.ok(/BOOL \(\^verifyFile\)\(NSString \*\)/.test(task),
     'the verifier takes the path as an argument');
 
+/* Saving another instance must not make it the current one. */
+const editor = readFileSync(join(root, 'Natives/LauncherProfileEditorViewController.m'), 'utf8');
+assert.ok(editor.includes('wasSelectedProfile'),
+    'the profile editor has to remember whether the instance was current');
+assert.ok(/savedProfileName\.length > 0 && wasSelectedProfile/.test(editor),
+    'only a new or current instance may become selected on save');
+
+/* The picker computed a row from allKeys and read the name from allValues,
+   which do not share an order: a reload jumped to another instance. */
+const launcher = readFileSync(join(root, 'Natives/LauncherNavigationController.m'), 'utf8');
+assert.ok(!launcher.includes('profiles.allValues['),
+    'the picker must not read allValues');
+assert.ok(!launcher.includes('profiles.allKeys'),
+    'the picker must not read allKeys');
+assert.ok(launcher.includes('sortedProfileNames'),
+    'the picker uses the stable name order');
+
+const registry = readFileSync(join(root, 'Natives/PocketJSourceRegistry.m'), 'utf8');
+assert.ok(registry.includes('measuredLatencyForBase:'),
+    'the source list shows the measured latency');
+assert.ok(registry.includes('didRespondForBase:'),
+    'the source list shows a source that timed out');
+
 const manager = readFileSync(join(root, 'Natives/PocketJDownloadManager.m'), 'utf8');
 assert.ok(manager.includes('didReceiveData:'),
     'the download is written as it arrives, so the progress moves');

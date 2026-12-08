@@ -97,6 +97,12 @@ static PLProfiles* current;
     return profiles;
 }
 
+- (NSArray<NSString *> *)sortedProfileNames {
+    NSArray<NSString *> *names = [self.profiles.allKeys
+        sortedArrayUsingSelector:@selector(compare:)];
+    return names ?: @[];
+}
+
 - (id)selectedProfile {
     NSString *name = self.selectedProfileName;
     if (name.length == 0) return nil;

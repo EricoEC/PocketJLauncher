@@ -601,6 +601,11 @@
             PLProfiles.current.profiles.mutableCopy;
     }
 
+    // Editing an instance must not make it the current one. Only a new
+    // instance, or the one that was already current, becomes selected.
+    BOOL wasSelectedProfile = self.oldName.length == 0 ||
+        [PLProfiles.current.selectedProfileName isEqualToString:self.oldName];
+
     if ([self.oldName isEqualToString:self.profile[@"name"]]) {
         // Not a rename, directly create/replace
         PLProfiles.current.profiles[self.oldName] = self.profile;
@@ -621,11 +626,12 @@
         return;
     }
 
-    // The newly-created Fabric/Vanilla profile must become the selected
-    // profile immediately. Otherwise the UI keeps reading the bootstrap
-    // `(Default)` profile, whose version is `latest-release`.
+    // A newly-created profile must become the selected profile immediately,
+    // otherwise the UI keeps reading the bootstrap `(Default)` profile, whose
+    // version is `latest-release`. Editing another instance leaves the
+    // selection alone, because switching it under the user is wrong.
     NSString *savedProfileName = self.profile[@"name"];
-    if (savedProfileName.length > 0) {
+    if (savedProfileName.length > 0 && wasSelectedProfile) {
         NSMutableDictionary *profileRoot =
             (NSMutableDictionary *)PLProfiles.current.profileDict;
         profileRoot[@"selectedProfile"] = savedProfileName;

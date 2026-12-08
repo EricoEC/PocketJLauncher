@@ -75,6 +75,15 @@ typedef NS_ENUM(NSInteger, PJSourceMode) {
 /// Measured speed of one candidate, in bytes per second. 0 when unknown.
 - (double)measuredThroughputForBase:(NSString *)base identifier:(NSString *)identifier;
 
+/// Time to the first byte of the last probe, in seconds. 0 when unknown.
+- (double)measuredLatencyForBase:(NSString *)base identifier:(NSString *)identifier;
+
+/// YES when the last probe got an answer from this candidate.
+- (BOOL)didRespondForBase:(NSString *)base identifier:(NSString *)identifier;
+
+/// YES while a probe is running.
+@property(nonatomic, readonly) BOOL probing;
+
 /// One-line summary for the settings row.
 - (NSString *)summary;
 

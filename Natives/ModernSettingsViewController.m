@@ -11,6 +11,7 @@
 #import "ModernUITheme.h"
 #import "PocketJCommunity.h"
 #import "PocketJSourceRegistry.h"
+#import "PocketJSourceListViewController.h"
 #import "PocketJUpdateChecker.h"
 #import "PocketJUpdatePrompt.h"
 #import "PocketJBackgroundSettingsViewController.h"
@@ -271,7 +272,7 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
                 type:ModernSettingTypePicker
                 icon:@"arrow.up.arrow.down.circle"] mutableCopy];
     downloadSource[@"title"] = localize(@"下载源", nil);
-    downloadSource[@"detail"] = localize(@"自动模式会实测各镜像的延迟与速度并排序，官方模式只走官方地址。", nil);
+    downloadSource[@"detail"] = localize(@"自动模式实测后选最快。", nil);
     downloadSource[@"values"] = @[@"automatic", @"official", @"mirror"];
     downloadSource[@"labels"] = @[
         localize(@"自动（测速选择）", nil),
@@ -284,8 +285,8 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
              section:@"network"
                 type:ModernSettingTypeAction
                 icon:@"speedometer"] mutableCopy];
-    retestSource[@"title"] = localize(@"重新测速", nil);
-    retestSource[@"action"] = @"retestSource";
+    retestSource[@"title"] = localize(@"全部源与测速", nil);
+    retestSource[@"action"] = @"openSourceList";
 
     self.sections = @[
         @{
@@ -299,7 +300,7 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
         },
         @{
             @"title": localize(@"网络", nil),
-            @"footer": localize(@"内置源集合经过实测校验，不会使用任意外链地址。", nil),
+            @"footer": localize(@"内置源，不接受任意外链地址。", nil),
             @"items": @[
                 downloadSource,
                 retestSource,
@@ -435,9 +436,7 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
     // The source row reports the measured result, so it must not use the
     // static description.
     if ([key isEqualToString:@"source"] && [item[@"section"] isEqualToString:@"network"]) {
-        return [NSString stringWithFormat:@"%@ · %@",
-            localize(@"自动模式会实测各镜像的延迟与速度并排序，官方模式只走官方地址。", nil),
-            PocketJSourceRegistry.shared.summary];
+        return PocketJSourceRegistry.shared.summary;
     }
     NSString *explicitDetail = item[@"detail"];
     if (explicitDetail.length) return explicitDetail;
@@ -1186,6 +1185,20 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
                 showDialog(localize(@"检查更新", nil), localize(@"已是最新版本", nil));
             }
         }];
+        return;
+    }
+
+    if ([action isEqualToString:@"openSourceList"]) {
+        PocketJSourceListViewController *vc = [PocketJSourceListViewController new];
+        UINavigationController *navigation = self.navigationController;
+        if (navigation) {
+            [navigation pushViewController:vc animated:YES];
+        } else {
+            UINavigationController *wrapper =
+                [[UINavigationController alloc] initWithRootViewController:vc];
+            wrapper.modalPresentationStyle = UIModalPresentationPageSheet;
+            [self presentViewController:wrapper animated:YES completion:nil];
+        }
         return;
     }
 

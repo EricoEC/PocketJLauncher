@@ -664,13 +664,59 @@ PASS: source candidates, hashes, real download, rejected hash, missing file, res
 `verified` 这条断言的正是这次的根因：校验器拿到的路径必须以 `.part` 结尾，
 并且下载结束后最终文件必须存在。
 
-### 9.6 下载详情 sheet 拉不长
+### 9.6 实例被自动切换（三个来源）
+
+**用户原话**：没有手动切换过，它凭什么切。
+
+| 编号 | 位置 | 问题 | 修复 |
+| --- | --- | --- | --- |
+| S-01 | `LauncherNavigationController` 选择器 | 行号来自 `profiles.allKeys`，名字却取自 `profiles.allValues[row]`。`NSDictionary` **不保证这两个数组同序**，刷新一次就跳到另一个实例 | 新增 `PLProfiles.sortedProfileNames`，行号与名字来自同一个数组 |
+| S-02 | 同上 `didSelectRow` | 每次重载都无条件写 `selectedProfileName` | 只有值真的变化时才写 |
+| S-03 | `LauncherProfileEditorViewController` 保存 | 保存**任意**实例都把 `selectedProfile` 设成它 | 只有新建实例、或本来就是当前实例时才切换 |
+
+S-03 就是「配完模组回到首页，实例变了」的直接原因。
+
+### 9.7 下载详情 sheet 拉不长
 
 `UISheetPresentationController.detents` 只有 `.mediumDetent`，且
 `prefersScrollingExpandsWhenScrolledToEdge = NO`，所以拖不上去。
 现在给 `.medium` + `.large` 两档，允许滚动展开，并开 `prefersEdgeAttachedInCompactHeight`。
 
-### 9.7 主页的「运行 .jar 文件」
+### 9.8 下载源独立界面
+
+原来只有一行「下载源」选择器，看不到任何实测数据，用户无法判断到底是源挂了还是软件挂了。
+
+现在「设置 → 网络 → 全部源与测速」是一个独立界面：
+
+- 每行一个候选：主机名 + `官方`/`镜像` + 首字延迟（`320 ms`）。
+- 右侧显示实测吞吐（`12.4 MB/s`），绿色 ≥ 3 MB/s，橙色更低，红色表示超时。
+- 顶部三档模式：自动 / 仅官方 / 仅镜像。
+- 右上角转圈表示正在测速，进页面自动测一次。
+
+延迟是真的首字时间：探针改成 delegate 实现，在 `didReceiveData` 第一次回调时记时间戳，
+不再用「整个 64 KB 传完」冒充延迟。
+
+文案一并精简：原来那两句「自动模式会实测各镜像的延迟与速度并排序，官方模式只走官方地址。」
+「内置源集合经过实测校验，不会使用任意外链地址。」删掉，只留一行必要说明。
+
+### 9.9 下载进度看起来像在后台
+
+`ModernLaunchViewController` 的进度条只在点「开始游戏」时设成 5%，之后从不更新，
+所以下载看着像没在跑。现在观察者把 `fractionCompleted` 推给首页，
+状态行显示「已下载 xx%」，进度条实时走。
+
+### 9.10 为什么这个实例显示 Vanilla（设备实测）
+
+```
+[Home] Components of Zombie Invade 100 Days are unchanged (versions: ( ))
+```
+
+**这个实例的 `versions/` 目录是空的**。也就是说加载器从来没装进去，不是识别错。
+根因就是 9.5 的校验器路径 bug：整合包那一步 30 MB 下载全部失败，Forge 自然没落盘。
+
+重新下载一次后，`versions/1.20.1-forge-47.4.20` 出现，9.3 的修复会自动把组件补进 profile。
+
+### 9.11 主页的「运行 .jar 文件」
 
 这个按钮和实例无关，但在实例还没下载完时一起出现会让人以为它在给实例装东西。
 现在实例处于「待下载／下载已中断／没有配置版本」时隐藏，实例装好后恢复。
