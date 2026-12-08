@@ -811,6 +811,43 @@ Prism 的 `launcher/ui/pages/instance/LogPage` 把日志当结构化数据：按
 
 ---
 
+## 十一、签名与发布产物
+
+### 11.1 证书
+
+| 用途 | 身份 | 有效期 |
+| --- | --- | --- |
+| 真机调试 / sideload | `Apple Development: Fei Chen (T8WRXVGJF9)`，SHA-1 `A5550ACF13AE21ACEBE80FBC93066C78D939B1AA` | 2027-09-15 |
+| App Store / Ad Hoc | `Apple Distribution: Fei Chen (Q42CQ5VP5A)` | 2027-11-12 |
+
+Team：`Q42CQ5VP5A`。证书源：`/Volumes/苹果开发密钥/开发证书/Apple Development.p12`（密码见该卷 `密码说明.txt`）。
+
+### 11.2 描述文件
+
+两个开发描述文件用 App Store Connect API（Key ID `56F7872F9B`，Admin）重新生成，
+**包含门户上全部 8 台 iOS 设备**：
+
+| Bundle ID | 资源 ID | Profile UUID | 到期 |
+| --- | --- | --- | --- |
+| `com.Erico.PocketJLauncher` | `XL4H8YU7F4` | `a2c3718b-49a2-415a-9bae-bbeef758938f` | 2027-12-08 |
+| `com.Erico.PocketJLauncher.JITHelper` | `477MFNFKFX` | `50466afc-6488-4f0f-98d2-0fc1986eba08` | 2027-12-08 |
+
+`get-task-allow = true`，entitlements 只取描述文件授予的那一份
+（`extended-virtual-addressing`、`increased-memory-limit`、`increased-debugging-memory-limit`、
+`keychain-access-groups`）。私有 entitlements（`no-sandbox`、`memorystatus`）属于 TrollStore 构建，
+开发签名一旦带上就会装不上。
+
+### 11.3 产物
+
+| 文件 | 签名 | 用途 |
+| --- | --- | --- |
+| `PocketJLauncher-v1.8-iOS-Development.ipa` | Apple Development + 开发描述文件 | 真机安装、内测 |
+| `PocketJLauncher-v1.8-iOS-unsigned.ipa` | 无 | QQ 群 / GitHub 发布，由用户自行签名 |
+| `PocketJLauncher-v1.8-iOS-TrollStore.tipa` | `ldid` + `entitlements.trollstore.xml` | TrollStore 安装 |
+
+校验：`codesign --verify --deep --strict` 通过，`Authority=Apple Development: Fei Chen (T8WRXVGJF9)`，
+`TeamIdentifier=Q42CQ5VP5A`，`application-identifier=Q42CQ5VP5A.com.Erico.PocketJLauncher`。
+
 ## 附录 A：Forge 无界面安装实测
 
 ```
