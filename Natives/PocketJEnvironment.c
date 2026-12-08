@@ -3,14 +3,24 @@
 #include <string.h>
 #include <errno.h>
 
-typedef struct { const char *canonical, *legacy; } EnvAlias;
+/*
+ * Legacy names are kept as a read-only fallback so upstream code paths that
+ * still look them up keep working. The `writeLegacy` flag controls whether the
+ * legacy name is also exported.
+ *
+ * The renderer entry never exports its legacy name: Sodium's compatibility
+ * check treats the presence of that variable as proof that the game runs on
+ * an unsupported launcher and aborts the launch. We are not that launcher, so
+ * we must not publish the name. See PLAN_v1.8.md P0-04.
+ */
+typedef struct { const char *canonical, *legacy; int writeLegacy; } EnvAlias;
 static const EnvAlias aliases[] = {
-    {"POCKETJ_HOME", "POJAV_HOME"},
-    {"POCKETJ_GAME_DIR", "POJAV_GAME_DIR"},
-    {"POCKETJ_RENDERER", "POJAV_RENDERER"},
-    {"POCKETJ_DETECTEDINST", "POJAV_DETECTEDINST"},
-    {"POCKETJ_SKIP_JNI_GLFW", "POJAV_SKIP_JNI_GLFW"},
-    {"POCKETJ_NATIVEDIR", "POJAV_NATIVEDIR"},
+    {"POCKETJ_HOME", "POJAV_HOME", 1},
+    {"POCKETJ_GAME_DIR", "POJAV_GAME_DIR", 1},
+    {"POCKETJ_RENDERER", "POJAV_RENDERER", 0},
+    {"POCKETJ_DETECTEDINST", "POJAV_DETECTEDINST", 1},
+    {"POCKETJ_SKIP_JNI_GLFW", "POJAV_SKIP_JNI_GLFW", 1},
+    {"POCKETJ_NATIVEDIR", "POJAV_NATIVEDIR", 1},
 };
 static const EnvAlias *aliasFor(const char *name) {
     if (!name) return NULL;
@@ -38,7 +48,7 @@ int PocketJSetEnv(const char *name, const char *value, int overwrite) {
     char *chosen = strdup(!overwrite && existing ? existing : value);
     if (!chosen) return -1;
     int result = setenv(alias->canonical, chosen, 1);
-    if (result == 0) result = setenv(alias->legacy, chosen, 1);
+    if (result == 0 && alias->writeLegacy) result = setenv(alias->legacy, chosen, 1);
     free(chosen);
     return result;
 }

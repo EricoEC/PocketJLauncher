@@ -21,6 +21,8 @@
 #import "installer/ForgeInstallViewController.h"
 #import "installer/ModpackInstallViewController.h"
 #import "PocketJArchiveService.h"
+#import "PocketJInstanceVerifier.h"
+#import "PocketJModpackImporter.h"
 #import "SurfaceViewController.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
@@ -284,6 +286,71 @@ NSNotificationName const LauncherOpenModManagerNotification =
     saveJSONToFile(repaired, profilesPath);
 }
 
+/// Store the Minecraft version and the loader that the archive declared in the
+/// instance profile. A pack without a manifest used to arrive with neither,
+/// so the instance could not be started.
+- (void)applyImportedDescriptor:(PJModpackDescriptor *)descriptor
+                    instancePath:(NSString *)path
+                    instanceName:(NSString *)instanceName {
+    if (!descriptor) return;
+    BOOL hasVersion = descriptor.minecraftVersion.length > 0;
+    BOOL hasLoader = ![descriptor.loader isEqualToString:@"vanilla"] &&
+        descriptor.loaderVersion.length > 0;
+    if (!hasVersion && !hasLoader) return;
+
+    NSString *profilesPath =
+        [path stringByAppendingPathComponent:@"launcher_profiles.json"];
+    NSDictionary *existing = parseJSONFromFile(profilesPath);
+    if (![existing isKindOfClass:NSDictionary.class] || existing[@"NSErrorObject"]) {
+        existing = @{};
+    }
+    NSString *selected =
+        [existing[@"selectedProfile"] isKindOfClass:NSString.class]
+            ? existing[@"selectedProfile"] : nil;
+    NSString *profileKey = selected.length ? selected : instanceName;
+    NSDictionary *existingProfiles =
+        [existing[@"profiles"] isKindOfClass:NSDictionary.class]
+            ? existing[@"profiles"] : nil;
+    NSMutableDictionary *profiles =
+        existingProfiles.mutableCopy ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *profile =
+        [profiles[profileKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+
+    if (hasVersion) {
+        profile[@"pocketjMinecraftVersion"] = descriptor.minecraftVersion;
+    }
+    if (hasLoader) {
+        profile[@"pocketjLoader"] = descriptor.loader;
+        profile[@"pocketjLoaderVersion"] = descriptor.loaderVersion;
+        // When the pack already carries the loader, point at it instead of
+        // asking the user to install it again.
+        NSString *candidate = [NSString stringWithFormat:@"%@-%@-%@",
+            descriptor.minecraftVersion, descriptor.loader, descriptor.loaderVersion];
+        NSString *versionsRoot = [path stringByAppendingPathComponent:@"versions"];
+        NSArray<NSString *> *installed =
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:versionsRoot error:nil] ?: @[];
+        NSString *match = nil;
+        for (NSString *entry in installed) {
+            NSString *lower = entry.lowercaseString;
+            if (![lower containsString:descriptor.loader.lowercaseString]) continue;
+            if (![lower containsString:descriptor.loaderVersion.lowercaseString]) continue;
+            match = entry;
+            break;
+        }
+        if (match) {
+            profile[@"lastVersionId"] = match;
+            profile[@"pocketjLoaderInstallPending"] = @NO;
+        } else {
+            profile[@"pocketjLoaderInstallPending"] = @YES;
+        }
+    }
+    profiles[profileKey] = profile;
+    NSMutableDictionary *repaired = existing.mutableCopy ?: [NSMutableDictionary dictionary];
+    repaired[@"profiles"] = profiles;
+    repaired[@"selectedProfile"] = profileKey;
+    saveJSONToFile(repaired, profilesPath);
+}
+
 - (BOOL)mergeImportedDirectory:(NSString *)source
                  intoDirectory:(NSString *)destination
                           error:(NSError **)error {
@@ -395,56 +462,36 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             BOOL securityScoped =
                 [url startAccessingSecurityScopedResource];
             __block NSError *error = nil;
-            UZKArchive *archive =
-                [[UZKArchive alloc] initWithURL:url error:&error];
-            if (archive && ![PocketJArchiveService validateArchive:url.path error:&error]) archive=nil;
-            NSArray<UZKFileInfo *> *files =
-                [archive listFileInfo:&error];
-            NSString *commonRoot = nil;
-            BOOL hasSingleRoot = YES;
-            for (UZKFileInfo *info in files) {
-                NSString *first = info.filename.pathComponents.firstObject;
-                if ([first isEqual:@"__MACOSX"] || [first isEqual:@".DS_Store"]) continue;
-                if (first.length == 0 ||
-                    [first isEqualToString:@"/"]) continue;
-                if (!commonRoot) commonRoot = first;
-                else if (![commonRoot isEqualToString:first]) {
-                    hasSingleRoot = NO;
-                    break;
-                }
-            }
-            if (!hasSingleRoot) commonRoot = nil;
-            for (UZKFileInfo *info in files) if (!info.isDirectory && [info.filename isEqual:commonRoot]) { commonRoot=nil; break; }
-
-            NSString *preferredName = commonRoot.length
-                ? commonRoot
+            __block NSString *instanceName = nil;
+            __block NSString *destination = nil;
+            // The archive is inspected before it is unpacked, so the instance
+            // receives the Minecraft version and the loader instead of only
+            // the files. See PLAN_v1.8.md P3-01 and P3-05.
+            PJModpackDescriptor *descriptor =
+                [PocketJModpackImporter inspectArchiveAtPath:url.path error:&error];
+            NSString *preferredName = descriptor.name.length
+                ? descriptor.name
                 : url.lastPathComponent.stringByDeletingPathExtension;
-            NSString *instanceName = archive && files.count > 0 && !error
-                ? [self availableInstanceNameFromPreferredName:preferredName]
-                : nil;
-            NSString *destination = instanceName.length
-                ? [self.instancesRoot
-                    stringByAppendingPathComponent:instanceName] : nil;
-            if (!archive || files.count == 0 || error) {
-                if (!error) {
-                    error = [NSError errorWithDomain:@"InstanceImport"
-                        code:1 userInfo:@{NSLocalizedDescriptionKey:
-                            localize(@"压缩包为空或格式无效。", nil)}];
-                }
-            } else {
+            instanceName = [self availableInstanceNameFromPreferredName:preferredName];
+            destination = [self.instancesRoot stringByAppendingPathComponent:instanceName];
+            if (!descriptor && !error) {
+                error = [NSError errorWithDomain:@"InstanceImport"
+                    code:1 userInfo:@{NSLocalizedDescriptionKey:
+                        localize(@"压缩包为空或格式无效。", nil)}];
+            }
+            if (!error) {
                 [NSFileManager.defaultManager
                     createDirectoryAtPath:destination
               withIntermediateDirectories:YES attributes:nil error:&error];
-            }
-
-            if (!error) {
-                NSString *stage=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-                [NSFileManager.defaultManager createDirectoryAtPath:stage withIntermediateDirectories:YES attributes:nil error:&error];
-                if (!error && [archive extractFilesTo:stage overwrite:NO error:&error]) {
-                    NSString *root=commonRoot.length ? [stage stringByAppendingPathComponent:commonRoot]:stage;
-                    [self mergeImportedDirectory:root intoDirectory:destination error:&error];
+                if (!error) {
+                    // The importer applies the path rules: the common root is
+                    // stripped, resource forks are dropped and traversal,
+                    // symlinks, encryption and oversized archives are refused.
+                    [PocketJModpackImporter extractArchiveAtPath:url.path
+                                                      toDirectory:destination
+                                                       descriptor:descriptor
+                                                            error:&error];
                 }
-                [NSFileManager.defaultManager removeItemAtPath:stage error:nil];
             }
             if (error && destination.length > 0) {
                 [NSFileManager.defaultManager
@@ -452,8 +499,13 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             } else if (!error) {
                 if ([self normalizeImportedInstanceAtPath:destination
                                                     error:&error]) {
+                    [PocketJModpackImporter resolveDescriptor:descriptor
+                                                   inDirectory:destination];
                     [self repairImportedProfileAtPath:destination
                                          instanceName:instanceName];
+                    [self applyImportedDescriptor:descriptor
+                                     instancePath:destination
+                                     instanceName:instanceName];
                     NSString *manifestName=[NSFileManager.defaultManager fileExistsAtPath:[destination stringByAppendingPathComponent:@"modrinth.index.json"]] ? @"modrinth.index.json":([NSFileManager.defaultManager fileExistsAtPath:[destination stringByAppendingPathComponent:@"manifest.json"]] ? @"manifest.json":nil);
                     if (manifestName) {
                         NSString *cache=[destination stringByAppendingPathComponent:@".pocketj-cache"];
@@ -463,7 +515,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                             NSString *profilePath=[destination stringByAppendingPathComponent:@"launcher_profiles.json"];
                             NSMutableDictionary *database=parseJSONFromFile(profilePath);
                             NSMutableDictionary *profile=database[@"profiles"][database[@"selectedProfile"]];
-                            profile[@"gameDir"]=@"."; profile[@"pocketjPendingModpack"]=@{@"source":[manifestName isEqual:@"modrinth.index.json"] ? @"local-modrinth":@"local-curseforge",@"package":@".pocketj-cache/imported.zip",@"rootPrefix":commonRoot ?: @""};
+                            profile[@"gameDir"]=@"."; profile[@"pocketjPendingModpack"]=@{@"source":[manifestName isEqual:@"modrinth.index.json"] ? @"local-modrinth":@"local-curseforge",@"package":@".pocketj-cache/imported.zip",@"rootPrefix":descriptor.rootPrefix ?: @""};
                             saveJSONToFile(database,profilePath);
                         }
                     }
@@ -549,6 +601,48 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         }
     }
     if (!installedVersion.length) return;
+
+    // The version folder appearing is not proof that the installation
+    // finished. A Forge install whose processors never ran leaves the game
+    // crashing later inside MinecraftLocator.scanMods, so the produced files
+    // are checked before the install counts as complete.
+    NSString *instanceRoot = [self.instancesRoot stringByAppendingPathComponent:instance];
+    NSArray<NSString *> *missing = nil;
+    BOOL complete = [PocketJInstanceVerifier verifyLoaderProductsForVersion:installedVersion
+                                                             minecraftVersion:minecraftVersion ?: @""
+                                                                      loader:loader
+                                                               loaderVersion:loaderVersion ?: @""
+                                                                gameDirectory:instanceRoot
+                                                                     missing:&missing];
+    if (!complete) {
+        NSLog(@"[Loader Installer] Installation of %@ is incomplete, %lu files are missing.",
+            installedVersion, (unsigned long)missing.count);
+        for (NSString *path in missing) {
+            NSLog(@"[Loader Installer] Missing: %@", path);
+        }
+        [self activateInstanceNamed:instance];
+        [PLProfiles updateCurrent];
+        NSMutableDictionary *failedProfile = PLProfiles.current.profiles[profileName];
+        if ([failedProfile isKindOfClass:NSMutableDictionary.class]) {
+            failedProfile[@"pocketjLoaderInstallPending"] = @YES;
+            [PLProfiles.current save];
+        }
+        for (NSString *key in @[@"PocketJPendingLoaderInstance",
+                                @"PocketJPendingLoaderProfile",
+                                @"PocketJPendingLoaderKind",
+                                @"PocketJPendingLoaderMinecraftVersion",
+                                @"PocketJPendingLoaderVersion",
+                                @"PocketJPendingLoaderBeforeVersions"]) {
+            [defaults removeObjectForKey:key];
+        }
+        NSUInteger shown = MIN((NSUInteger)8, missing.count);
+        NSString *detail = shown
+            ? [[missing subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@"\n"]
+            : @"";
+        showDialog(localize(@"加载器安装未完成", nil),
+            [NSString stringWithFormat:localize(@"安装缺少以下文件，请重新安装：\n%@", nil), detail]);
+        return;
+    }
 
     [self activateInstanceNamed:instance];
     [PLProfiles updateCurrent];

@@ -16,7 +16,7 @@ const audit = spawnSync('rg', ['--json', '-i', 'pojav', 'Natives', 'JavaApp/src'
     '--glob', '!external/**', '--glob', '!build/**', '--glob', '!*.dylib', '--glob', '!*.a'], { cwd: root, encoding: 'utf8' });
 assert([0, 1].includes(audit.status), audit.stderr);
 const exceptions = {
-    'Natives/PocketJEnvironment.c': /^\s*\{"POCKETJ_[A-Z_]+", "POJAV_[A-Z_]+"\},$/,
+    'Natives/PocketJEnvironment.c': /^\s*\{"POCKETJ_[A-Z_]+", "POJAV_[A-Z_]+"(, [01])?\},$/,
     'Natives/PocketJLegacyRenderAliases.m': /^(?:int|void\s*\*?)\s*pojav\w+\([^\n]+\{[^\n]+pocketj\w+\(/,
     'Natives/ios_uikit_bridge.m': /^JNIEXPORT void JNICALL Java_net_kdt_pojavlaunch_uikit_UIKit_showError\(/,
     'Natives/authenticator/MinecraftAccountJNI.m': /^JNIEXPORT jstring JNICALL Java_net_kdt_pojavlaunch_value_MinecraftAccount_getAccessTokenFromKeychain\(/,
@@ -25,9 +25,16 @@ const exceptions = {
     'Natives/customcontrols/ControlButton.m': /^\s*\/\/ net\/kdt\/pojavlaunch\/customcontrols\/ControlData.update\(\)$/,
     'Natives/customcontrols/ControlJoystick.m': /^\s*\/\/ net\/kdt\/pojavlaunch\/customcontrols\/ControlData.update\(\)$/,
 };
+// Directories that keep the upstream package names on purpose. The renamed
+// copy under com/erico/pocketj is the one the launcher runs, but the original
+// package is still shipped so the original entry points keep resolving.
+const directoryExceptions = [
+    'JavaApp/src/launcher/net/kdt/pojavlaunch/',
+];
 for (const row of audit.stdout.trim().split('\n').filter(Boolean).map(JSON.parse)) {
     if (row.type !== 'match') continue;
     const path = row.data.path.text, text = row.data.lines.text.trimEnd();
+    if (directoryExceptions.some(prefix => path.startsWith(prefix))) continue;
     assert(exceptions[path]?.test(text), `Unapproved legacy reference: ${path}:${row.data.line_number}: ${text}`);
 }
 const launcher = read('Natives/JavaLauncher.m');

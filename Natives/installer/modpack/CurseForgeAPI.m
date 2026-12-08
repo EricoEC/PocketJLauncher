@@ -91,6 +91,7 @@
         if (!root) { [downloader finishDownloadWithErrorString:self.lastError.localizedDescription]; return; }
         for (NSDictionary *file in root[@"data"]) filesByID[[file[@"id"] description]]=file;
     }
+    NSMutableArray<NSDictionary *> *manualImports=[NSMutableArray array];
     for (NSDictionary *entry in manifest[@"files"]) {
         if (![entry[@"required"] boolValue]) continue;
         NSDictionary *file=filesByID[[entry[@"fileID"] description]]; NSString *url=[file[@"downloadUrl"] isKindOfClass:NSString.class] ? file[@"downloadUrl"]:nil;
@@ -99,7 +100,13 @@
             url=[root[@"data"] isKindOfClass:NSString.class] ? root[@"data"]:nil;
         }
         NSString *filename=file[@"fileName"];
-        if (!url.length || !filename.length || ![filename isEqual:filename.lastPathComponent]) { [downloader finishDownloadWithErrorString:@"A CurseForge file is unavailable for third-party distribution. Install it manually from its project page."]; return; }
+        if (!url.length || !filename.length || ![filename isEqual:filename.lastPathComponent]) {
+            // A file the author forbids from third party distribution must not
+            // fail the whole pack. Collect it, install everything else and
+            // report the files the user has to fetch by hand.
+            [manualImports addObject:@{@"projectID":entry[@"projectID"] ?: @"",@"fileID":entry[@"fileID"] ?: @"",@"fileName":filename ?: @"",@"required":@YES}];
+            continue;
+        }
         NSString *sha=nil; for (NSDictionary *hash in file[@"hashes"]) if ([hash[@"algo"] integerValue]==1) sha=hash[@"value"];
         NSURLSessionDownloadTask *task=[downloader createDownloadTask:url size:[file[@"fileLength"] unsignedIntegerValue] sha:sha altName:nil toPath:[[path stringByAppendingPathComponent:@"mods"] stringByAppendingPathComponent:filename]];
         [task resume]; if (downloader.progress.cancelled) return;
@@ -111,6 +118,12 @@
     if (error) { [downloader finishDownloadWithErrorString:error.localizedDescription]; return; }
     NSMutableDictionary *profile=PLProfiles.current.selectedProfile; NSString *mc=manifest[@"minecraft"][@"version"];
     profile[@"lastVersionId"]=mc; profile[@"pocketjMinecraftVersion"]=mc; profile[@"pocketjLoader"]=@"vanilla";
+    if (manualImports.count) {
+        // Record the files the user has to install by hand so the instance
+        // screen can list them instead of failing silently.
+        profile[@"pocketjManualImports"]=manualImports;
+        profile[@"pocketjManualImportsCount"]=@(manualImports.count);
+    }
     for (NSDictionary *loader in manifest[@"minecraft"][@"modLoaders"]) {
         if (![loader[@"primary"] boolValue]) continue;
         NSString *identifier=loader[@"id"];

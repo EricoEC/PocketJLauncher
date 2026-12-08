@@ -121,6 +121,7 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
 @property(nonatomic) BOOL ddiSystemMounted;
 @property(nonatomic) NSTimeInterval nextDDIProbe;
 @property(nonatomic) BOOL ddiProbing;
+@property(nonatomic) BOOL ddiMounting;
 @property(nonatomic, copy) NSString *ddiMountDetail;
 @property(nonatomic, copy) NSString *ddiMountError;
 @property(nonatomic) PocketJJITMethod displayedMethod;
@@ -130,6 +131,8 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
 @protocol PocketJJITCoordinatorAPI <NSObject>
 + (void)probeDDIWithPairingData:(NSData *)pairingData
     completion:(void (^)(NSInteger state, NSString *detail))completion;
++ (void)mountDDIWithPairingData:(NSData *)pairingData directory:(NSString *)directory
+    completion:(void (^)(BOOL success, NSString *message))completion;
 + (void)enableJITWithTargetPID:(int32_t)targetPID pairingData:(NSData *)pairingData
     prepareDDI:(void (^)(void (^)(NSString *, NSString *)))prepareDDI
     completion:(void (^)(BOOL success, NSString *message))completion;
@@ -500,6 +503,8 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
         bar.progress = (float)MAX(0.0, MIN(1.0, self.ddiFraction));
         bar.progressTintColor = ModernUITheme.accentColor;
         [labels addArrangedSubview:bar];
+    } else if (self.ddiMounting) {
+        status.text = PocketJJITLocalized(@"正在挂载开发者磁盘映像…", nil);
     } else if (self.hasMountedDDI) {
         status.text = PocketJJITLocalized(@"已挂载", nil);
         status.textColor = ModernUITheme.accentColor;
@@ -619,7 +624,7 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
             [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             [ModernUITheme styleContinuousButton:button cornerRadius:18];
         }
-        button.enabled = !self.enabling && state == PocketJJITSetupStateReady;
+        button.enabled = !self.enabling && !self.ddiProbing && !self.ddiMounting && state == PocketJJITSetupStateReady;
         [button addTarget:self action:@selector(enableJIT) forControlEvents:UIControlEventTouchUpInside];
         button.translatesAutoresizingMaskIntoConstraints = NO; [cell.contentView addSubview:button];
         [NSLayoutConstraint activateConstraints:@[
@@ -645,7 +650,7 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
 
 - (void)refreshDDIMountState {
     if (!self.visible || !self.showsBuiltInSetup || !self.vpnConnected || self.ddiSystemMounted ||
-        self.enabling || self.ddiProbing || self.ddiDownloading ||
+        self.enabling || self.ddiProbing || self.ddiDownloading || self.ddiMounting ||
         NSProcessInfo.processInfo.systemUptime < self.nextDDIProbe) return;
 
     NSData *pairingData = [StikDebugEngine.sharedEngine validatedPairingData:NULL];
@@ -685,6 +690,10 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
 
 - (void)showDDIMenu {
     PocketJDiskImageManager *manager = PocketJDiskImageManager.sharedManager;
+    if (self.ddiMounting || self.enabling) {
+        showDialog(PocketJJITLocalized(@"开发者磁盘映像", nil), PocketJJITLocalized(@"正在准备 JIT，请稍候。", nil));
+        return;
+    }
     if (self.ddiDownloading) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:PocketJJITLocalized(@"开发者磁盘映像", nil)
             message:self.ddiDetail preferredStyle:UIAlertControllerStyleAlert];
@@ -713,6 +722,12 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
     }
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title
         message:stateText preferredStyle:UIAlertControllerStyleActionSheet];
+    if (manager.isReady && !self.hasMountedDDI) {
+        UIAlertAction *mount = [UIAlertAction actionWithTitle:PocketJJITLocalized(@"挂载映像", nil)
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) { [self mountCachedDDI]; }];
+        mount.enabled = !self.ddiProbing && !self.ddiMounting && !self.enabling;
+        [sheet addAction:mount];
+    }
     [sheet addAction:[UIAlertAction actionWithTitle:manager.isReady
             ? PocketJJITLocalized(@"重新下载", nil) : PocketJJITLocalized(@"下载", nil)
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self startDDIDownloadReplacingCache:manager.isReady]; }]];
@@ -731,6 +746,41 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
     sheet.popoverPresentationController.sourceView = self.tableView;
     sheet.popoverPresentationController.sourceRect = self.tableView.bounds;
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)mountCachedDDI {
+    if (self.ddiProbing || self.ddiMounting || self.enabling) return;
+    if (!self.vpnConnected) {
+        showDialog(PocketJJITLocalized(@"无法挂载映像", nil), PocketJJITLocalized(@"请先连接 LocalDevVPN。", nil));
+        return;
+    }
+    NSError *error = nil;
+    NSData *pairing = [StikDebugEngine.sharedEngine validatedPairingData:&error];
+    if (!pairing.length) {
+        showDialog(PocketJJITLocalized(@"无法挂载映像", nil), error.localizedDescription ?: PocketJJITLocalized(@"请先导入本机配对文件。", nil));
+        return;
+    }
+    Class<PocketJJITCoordinatorAPI> coordinator = [StikDebugViewController embeddedCoordinator];
+    if (![coordinator respondsToSelector:@selector(mountDDIWithPairingData:directory:completion:)]) {
+        showDialog(PocketJJITLocalized(@"无法挂载映像", nil), PocketJJITLocalized(@"内置 JIT Helper 未就绪。", nil));
+        return;
+    }
+    self.ddiMounting = YES;
+    self.ddiMountDetail = PocketJJITLocalized(@"正在挂载开发者磁盘映像…", nil);
+    self.ddiMountError = nil;
+    [self.tableView reloadData];
+    [coordinator mountDDIWithPairingData:pairing directory:PocketJDiskImageManager.sharedManager.cacheDirectory
+        completion:^(BOOL success, NSString *message) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.ddiMounting = NO;
+            self.ddiMountState = success ? PocketJDDIMountMounted : PocketJDDIMountUnknown;
+            self.ddiMountDetail = nil;
+            self.ddiMountError = success ? nil : message;
+            self.nextDDIProbe = 0;
+            [self.tableView reloadData];
+            if (!success) showDialog(PocketJJITLocalized(@"无法挂载映像", nil), message);
+        });
+    }];
 }
 
 - (void)reprobeDDISources {
@@ -781,6 +831,9 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
             if (!success && !cancelled) {
                 showDialog(PocketJJITLocalized(@"无法准备开发者磁盘映像", nil),
                     error.localizedDescription ?: PocketJJITLocalized(@"映像下载失败。请重试或离线导入。", nil));
+            } else if (success && self.visible && self.showsBuiltInSetup && self.vpnConnected &&
+                       !self.hasMountedDDI && !self.ddiProbing && !self.enabling) {
+                [self mountCachedDDI];
             }
         });
     }];
@@ -1013,7 +1066,7 @@ static NSNumber *PocketJProfileAllowsDebugging(void) {
 }
 
 - (void)enableJIT {
-    if (self.enabling || self.jitEnabled) return;
+    if (self.enabling || self.ddiProbing || self.ddiMounting || self.jitEnabled) return;
     self.enabling = YES;
     self.lastStatus = nil;
     [self.tableView reloadData];

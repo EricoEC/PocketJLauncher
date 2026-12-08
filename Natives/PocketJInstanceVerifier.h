@@ -1,0 +1,56 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// One problem found while checking an instance.
+@interface PJVerificationIssue : NSObject
+/// Machine readable reason, for example "missing-library".
+@property(nonatomic, readonly, copy) NSString *reason;
+/// Path that is missing or wrong.
+@property(nonatomic, readonly, copy) NSString *path;
+/// Short explanation for the user.
+@property(nonatomic, readonly, copy) NSString *message;
+@end
+
+/// Checks an instance before it is launched and after a loader was installed.
+///
+/// The launcher used to treat "a version folder appeared" as a finished
+/// install, so a Forge installation whose processors never ran looked
+/// complete and the game crashed later at MinecraftLocator.scanMods.
+/// See PLAN_v1.8.md P0-01 to P0-03.
+@interface PocketJInstanceVerifier : NSObject
+
+/// Write a minimal launcher_profiles.json when the directory has none.
+/// The Forge installer refuses to run without it.
+/// Returns YES when the file exists afterwards.
++ (BOOL)ensureLauncherProfilesInDirectory:(NSString *)directory
+                                    error:(NSError **)error;
+
+/// Check the files a finished Forge or NeoForge installation must contain.
+/// `missing` receives the paths that are absent or empty.
++ (BOOL)verifyLoaderProductsForVersion:(NSString *)versionID
+                       minecraftVersion:(NSString *)minecraftVersion
+                                loader:(NSString *)loader
+                         loaderVersion:(NSString *)loaderVersion
+                          gameDirectory:(NSString *)gameDirectory
+                               missing:(NSArray<NSString *> *_Nullable *_Nullable)missing;
+
+/// Check every library, the asset index and the client jar a version
+/// manifest declares. Files without a hash are reported as unverified, not
+/// as passed.
++ (NSArray<PJVerificationIssue *> *)verifyVersionManifest:(NSDictionary *)manifest
+                                           gameDirectory:(NSString *)gameDirectory;
+
+/// Look up the version manifest of an installed version, following
+/// inheritsFrom when needed.
++ (nullable NSDictionary *)manifestForVersion:(NSString *)versionID
+                                 gameDirectory:(NSString *)gameDirectory;
+
+/// Look up the version manifest of an installed version, following
+/// inheritsFrom when needed, starting from an explicit base directory.
++ (nullable NSDictionary *)manifestForVersion:(NSString *)versionID
+                                       versionsRoot:(NSString *)versionsRoot;
+
+@end
+
+NS_ASSUME_NONNULL_END

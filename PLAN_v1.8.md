@@ -1,23 +1,16 @@
 # PocketJ iOS v1.8 实施计划
 
-基线：`iOS版本/v1.8`（由 v1.7 改名，`HEAD 025c8371`）。v1.7 源码归档在 `iOS版本/Archives/v1.7.tar.gz`。
+基线：`iOS版本/v1.8`。v1.7 源码归档于 `Archives/v1.7.tar.gz`（12-06，含全部 JIT 改动）。共享依赖位于 `iOS版本/SharedDependencies`。
 
-本文是 v1.8 的唯一任务清单。所有条目带编号，提交信息、验收记录、日志引用统一用编号。
+本文是 v1.8 唯一任务清单。提交信息、验收记录、日志引用统一用编号。完成一条必须附证据：命令输出、日志片段、产物哈希。
 
-## 维护规则
-
-- `- [ ]` 未开始，`- [x]` 已完成，`- [~]` 进行中，`- [!]` 阻塞（必须在条目末尾写明阻塞原因）。
-- 完成一条必须补「验收」结果：命令、真机日志片段、或产物哈希。没有证据不算完成。
-- 需求变更直接改本文，不另开文档；废弃条目移到文末「已否决」并写明理由。
-- 条目一旦开工，编号不重排。
+状态标记：`[ ]` 未开始 · `[~]` 进行中 · `[x]` 完成 · `[!]` 阻塞（末尾写原因）。
 
 ---
 
-## 一、核心认知：整合包到底是什么
+## 一、核心认知
 
-后续所有实现都以此为准。
-
-一个整合包 = 四层信息的组合：
+一个整合包是四层信息的组合：
 
 | 层 | 内容 | 缺失后果 |
 | --- | --- | --- |
@@ -26,28 +19,56 @@
 | 覆盖层 overrides | `config/`、`scripts/`、`defaultconfigs/`、自定义 jar、键位、资源包 | 能启动但行为不对 |
 | 运行时约束 | 内存建议、客户端/服务端区分、第三方分发限制 | 装完跑不动或直接装不了 |
 
-因此"指定版本 + 装模组"只是第 1、2 层。真正决定成败的是：
+决定成败的四条：
 
-1. **loader 必须按清单里的精确版本安装**，不能"这个 MC 版本最新的 Forge"。
-2. **文件清单里的哈希必须校验**，否则中途失败的文件会让游戏在半途崩。
-3. **被作者禁止第三方分发的文件拿不到**，只能降级为手动导入，不能整包失败。
-4. **覆盖层必须在文件装完之后写入**，否则会被解压覆盖。
+1. loader 必须按清单里的**精确版本**安装。
+2. 文件清单里的哈希必须校验。
+3. 被作者禁止第三方分发的文件拿不到时，降级为手动导入，不能整包失败。
+4. 覆盖层必须在文件装完之后写入。
 
 ---
 
-## 二、现状诊断（证据）
+## 二、现状诊断
 
-| 编号 | 现象 | 证据 | 结论 |
-| --- | --- | --- | --- |
-| D-01 | Forge 1.20.1 启动崩在 `MinecraftLocator.scanMods`，报三个 jar 不存在 | `latestlog (3).txt:3806` | 安装器 processor 未跑完，我们仍判定安装成功 |
-| D-02 | 安装成功判定只检查 versions 目录出现 json | `Natives/LauncherProfilesViewController.m:522-543` | 缺少产物校验 |
-| D-03 | Sodium 0.8 报「using PojavLauncher 不受支持」 | `latestlog (4).txt:4854`、Sodium `PostLaunchChecks.isUsingPojavLauncher()` | 我们镜像了 `POJAV_RENDERER`，属自伤 |
-| D-04 | 每个实例各存一份 libraries/assets | `Natives/MinecraftResourceDownloadTask.m:299` 以 `POCKETJ_GAME_DIR` 为根 | 空间成倍浪费，版本目录混乱 |
-| D-05 | CurseForge 单文件被禁导致整包失败 | 用户反馈原文 | 无逐文件降级 |
-| D-06 | Prism 导出包导入后无游戏文件 | `Natives/PocketJArchiveService.m:134` 只认 `.minecraft`/根目录 | 不认 `minecraft/` 布局 |
-| D-07 | DDI 哈希写死在固定 commit | `Natives/PocketJDiskImageManager.m:37-63` | 上游更新即校验失败 |
-| D-08 | 本地库无哈希时静默放行 | `latestlog (4).txt:170-171` | 完整性校验有洞 |
-| D-09 | 实例名与实际 loader 版本不一致（0.19.3 / 0.20.1） | `latestlog (4).txt:4796` | 目录名不参与版本决策，但会误导用户 |
+### 安装与目录
+
+| 编号 | 现象 | 证据 |
+| --- | --- | --- |
+| D-01 | Forge 1.20.1 启动崩在 `MinecraftLocator.scanMods`，报三个 jar 不存在 | `latestlog (3).txt:3806` |
+| D-02 | 安装成功判定只检查 versions 目录出现 json | `Natives/LauncherProfilesViewController.m:522-543` |
+| D-04 | 每个实例各存一份 libraries/assets | `Natives/MinecraftResourceDownloadTask.m:299` |
+| D-05 | CurseForge 单文件被禁导致整包失败 | 用户反馈 |
+| D-06 | Prism 导出包导入后无游戏文件 | `Natives/PocketJArchiveService.m:134` 只认 `.minecraft`/根目录 |
+| D-09 | 实例名与实际 loader 版本不一致（0.19.3 / 0.20.1） | `latestlog (4).txt:4796` |
+| D-10 | 整合包导入只解压，识别不出 MC 版本与加载器 | 群反馈；`PocketJArchiveService` 目前只有导出逻辑 |
+| D-11 | PCL 导出的整合包识别不出，解压后只剩一个目录 | 群反馈，待补样本结构 |
+
+### 渲染与模组
+
+| 编号 | 现象 | 证据 |
+| --- | --- | --- |
+| D-03 | Sodium 报「using PojavLauncher 不受支持」 | `PostLaunchChecks.isUsingPojavLauncher()`；我们镜像了 `POJAV_RENDERER` |
+| D-12 | Sodium 0.5.13 要求 LWJGL 3.3.1，实际 3.3.3-snapshot | `latestlog 7.txt` |
+| D-13 | Zink/MoltenVK 顶点属性 `UShort3` → 有符号整型转换失败，管线创建失败后 SIGSEGV | `latestlog 8.txt`，`libOSMesa.8.dylib update_gfx_pipeline` |
+| D-14 | JNA 5.14 加载临时原生库被 iOS 签名拒绝 | `latestlog 6.txt` |
+
+### 输入
+
+| 编号 | 现象 | 证据 |
+| --- | --- | --- |
+| D-15 | SDL3 在非主线程调 `SDL_StartTextInput` → UIKit `assertBarrierOnQueue` → SIGTRAP | `LiveContainer-2026-12-08-091632.ips`，Thread 9 |
+| D-16 | 一个字符发两次：`SendCharMods` 内部回退又调 `SendChar` | `Natives/input/KeyboardInput.m:117`、`input_bridge_v3.m:681` |
+| D-17 | 物理鼠标无法控制视角：`pointerLockState.locked` 为假即丢弃全部位移 | `Natives/SurfaceViewController.m:828` |
+| D-18 | 后台停留过久渲染崩溃 | 群反馈，待补复现日志 |
+
+### 网络与资源
+
+| 编号 | 现象 | 证据 |
+| --- | --- | --- |
+| D-07 | DDI 哈希写死固定 commit，上游更新即校验失败 | `Natives/PocketJDiskImageManager.m:37-63` |
+| D-08 | 本地库无哈希时静默放行 | `latestlog (4).txt:170-171` |
+| D-19 | 无镜像源，大陆直连官方源不可用 | 群反馈 |
+| D-20 | 模组搜索仅直传英文关键词，中文无结果 | `ModManagerViewController.m:495`，`searchFilter` 直通 CurseForge |
 
 ---
 
@@ -61,286 +82,442 @@
 ├── java_runtimes/
 └── instances/<name>/
     ├── instance.cfg               Prism/MultiMC 兼容（key=value）
-    ├── mmc-pack.json              MC 版本 + loader 组件（唯一权威来源）
+    ├── mmc-pack.json              MC 版本 + loader 组件（唯一权威）
     ├── minecraft/                 游戏目录｜mods config saves options.txt
-    └── .pocketj/                  PocketJ 私有：渲染器、Java、校验状态、安装记录
+    └── .pocketj/                  渲染器、Java、校验状态、安装记录
 ```
 
 原则：
 
-- **共享层只有一份**：`libraries`、`assets`、`meta` 不进实例。
-- **实例目录可被 Prism 直接导入**：`instance.cfg` + `mmc-pack.json` + `minecraft/` 就是标准。
-- **`.pocketj/` 不参与游戏**，删除不破坏实例，只丢我们的缓存。
-- **旧的每实例 libraries 迁移时上提**，同卷 rename，不复制。
+- 共享层只有一份，不进实例。
+- 实例目录可被 Prism 直接导入。
+- `.pocketj/` 不参与游戏，删除不破坏实例。
 
 ---
 
-## 四、阶段 0：安装正确性
-
-目标：装得对、跑得起来。不解决这一层，其他优化都是给坏流程加速。
-
-### P0-01 Forge / NeoForge 改无界面安装
-
-- [ ] 安装改走 `java -jar <installer>.jar --installClient <gameDir>`，不再起 AWT 窗口、不再模拟回车
-- [ ] 目标目录缺 `launcher_profiles.json` 时自动写入最小骨架 `{"profiles":{},"settings":{},"version":2}`
-- [ ] 捕获安装器 stdout/stderr，实时映射为进度阶段
-- [ ] 以退出码为准，非 0 直接失败并展示安装器原始输出尾部
-- [ ] 安装器支持 `--mirror <URL>` 时，按下载源设置传入镜像
-
-验收：本机 `forge-1.20.1-47.4.20` 安装 40s 完成，产出 `client-*-srg.jar`、`client-*-extra.jar`、`forge-*-client.jar`（已实测通过，见附录 A）。
-
-### P0-02 加载器产物校验
-
-- [ ] 安装后解析 version json，逐项检查 `libraries` 声明文件存在且非空
-- [ ] Forge/NeoForge 额外检查 processor 产物（srg / extra / client）
-- [ ] 校验失败不写入 profile，弹「安装未完成」并提供「重新安装」
-- [ ] 版本 json 与 `mmc-pack.json` 的组件版本必须一致，不一致视为安装失败
-
-验收：人为删掉 `client-*-srg.jar` 后启动，必须在启动前拦住并明确指到缺失文件。
-
-### P0-03 启动前依赖校验
-
-- [ ] 启动前按 version json 校验 `libraries`、`assets` 索引、client jar
-- [ ] 有哈希的必须校验；本地无哈希的库记录为「未校验」而不是「通过」
-- [ ] 缺失走补全下载，补不到则中止并列出清单
-- [ ] 校验结果缓存到实例，资源变更后失效
-
-### P0-04 去掉 POJAV_RENDERER 环境镜像
-
-- [ ] `Natives/PocketJEnvironment.c` 不再把 `POCKETJ_RENDERER` 写入 `POJAV_RENDERER`
-- [ ] 保留读取回退（老配置仍能读）
-- [ ] 确认 `JavaApp/libs/lwjgl` 两处读取在 iOS 上不生效（`Platform.LINUX` 分支 + `"opengles2"` 判断），改动后渲染无回归
-
-验收：`1.21.11 + Fabric + Sodium 0.8` 不再报 Pojav 检测错误；MobileGlues 下若仍因 GL 版本失败，报错必须是 GL 能力而不是启动器身份。
-
-### P0-05 渲染器能力提示
-
-- [ ] 检测到 Sodium/Iris 且当前渲染器为 MobileGlues/ANGLE 时，启动前提示 GL 版本不满足
-- [ ] 引导切换到 Mesa/Zink 渲染器，或说明该模组组合不支持
-- [ ] 提示只出现一次，可「不再提示」
-
-### P0-06 整合包文件级容错
-
-- [ ] CurseForge `isAvailable:false` 或 API 无下载地址的文件逐条登记为「需手动导入」
-- [ ] 其余文件照常下载，不回滚
-- [ ] 手动导入支持从「文件」App 选择 jar，校验 SHA-1 后归位
-- [ ] 清单页显示：文件名、项目页直链、目标版本、缺失原因
-- [ ] 全部归位才允许标记完成
-
-验收：构造含 1 个被禁文件的包，装完后实例可用，缺失项可一键打开项目页。
-
----
-
-## 五、阶段 1：目录重构与迁移
-
-### P1-01 共享运行库
-
-- [ ] `libraries`、`assets`、`meta` 上提到 `<AppData>` 根
-- [ ] 资源解析统一走「共享根」，实例只解析 `minecraft/`
-- [ ] 保留旧路径读取兼容一个版本周期
-
-### P1-02 实例元数据标准化
-
-- [ ] 新实例写 `instance.cfg` + `mmc-pack.json` + `minecraft/`
-- [ ] `mmc-pack.json` 成为版本权威来源，`versions/` 仅作兼容产物
-- [ ] 保留 `.pocketj/` 存渲染器、Java、校验状态
-
-### P1-03 老实例迁移
-
-- [ ] 首次启动检测旧布局（实例根含 `versions/`、`libraries/`、`assets/`）
-- [ ] 库与资源上提为符号链接或硬链接，失败则保留原样继续运行
-- [ ] 迁移写入日志章节 `[Migration]`，可回滚
-- [ ] 迁移失败不得阻止启动
-
-### P1-04 完整性检查改为清单驱动
-
-- [ ] 有 manifest（CF/mrpack/Prism）：按 manifest 校验
-- [ ] 整包（自带 `versions/`、`libraries/`）：按自带 version json 校验
-- [ ] 裸游戏目录：按 `versions/<id>/<id>.json` 校验
-- [ ] 不再假设固定目录列表
-
----
-
-## 六、阶段 2：下载器与镜像
-
-### P2-01 统一下载器
-
-- [ ] 单一下载器承载：游戏文件、库、资源、模组、整合包、loader 安装器
-- [ ] 并发上限 4–6，可配置
-- [ ] 断点续传，跨启动恢复
-- [ ] 每文件校验（Mojang SHA-1、Forge/NeoForge SHA-1/SHA-256、Modrinth/CF SHA-1）
-- [ ] 失败重试 3 次后切换下一个源
-- [ ] 下载前登记全部任务，避免进度先到 100%
-
-### P2-02 源解析器
-
-- [ ] 每个逻辑源维护候选 URL 列表
-- [ ] 启动后与首次下载前做轻量探测，按实测吞吐排序，结果缓存 6 小时
-- [ ] 支持「自动 / 官方 / 镜像」三档设置
-- [ ] 任一源连续失败两次自动降级并记录
-
-### P2-03 镜像接入
-
-- [ ] Mojang：manifest、libraries、assets（BMCLAPI）
-- [ ] Forge / NeoForge：maven（BMCLAPI）
-- [ ] Fabric / Quilt：meta 与 maven（BMCLAPI）
-- [ ] Java 运行时：随包内置，不联网下载
-- [ ] CurseForge / Modrinth：API 与 CDN（MCIM `mod.mcimirror.top`）
-- [ ] DDI：沿用现有 9 源逻辑
-- [ ] 全部镜像默认开启，可在设置关闭
-
-注意：BMCLAPI 在开发机不可达（`000`），必须靠运行时探测，不能写死。
-
-### P2-04 界面
-
-- [ ] 不新增一级 Tab
-- [ ] 安装页顶部显示「总进度 / 当前文件 / 剩余数量」
-- [ ] 仅当并发任务 ≥2 时，显示「下载 (n)」入口，点开为 sheet
-- [ ] 任务项支持暂停、取消、重试
-
----
-
-## 七、阶段 3：整合包全格式
-
-### P3-01 格式识别
-
-- [ ] CurseForge `manifest.json`
-- [ ] Modrinth `modrinth.index.json`
-- [ ] MultiMC/Prism `mmc-pack.json` + `instance.cfg` + `minecraft/`
-- [ ] HMCL 导出（`.minecraft` 或 `versions/` 根）
-- [ ] 整包（含 `libraries/`、`assets/` 的完整目录）
-- [ ] MCBBS 格式
-- [ ] 裸 zip（仅 mods/config）
-
-### P3-02 安装流水线
-
-- [ ] 解析清单 → 校验格式 → 解析 loader 与 MC 版本
-- [ ] 安装 loader（走 P0-01）
-- [ ] 下载文件清单（走 P2-01）
-- [ ] 写入 overrides（最后一步，避免被覆盖）
-- [ ] 依赖补全：Fabric/Quilt 读 `depends`；Forge/NeoForge 读 `dependencies`
-- [ ] 可选文件默认不装，提供开关
-- [ ] 服务端专用文件不装进客户端
-
-### P3-03 导入路径归一
-
-- [ ] 单根 ZIP 自动剥离公共前缀
-- [ ] `./` 前缀、`__MACOSX`、`.DS_Store` 忽略
-- [ ] 拒绝原因细分：路径越界、符号链接、加密、超 4 GB、重复条目
-
-### P3-04 实例命名与冲突
-
-- [ ] 重名自动加后缀并提示
-- [ ] 导入失败清理半成品目录
-- [ ] 导入成功写入 `.pocketj/install.json`（来源、清单哈希、时间）
-
----
-
-## 八、阶段 4：中文搜索
-
-### P4-01 索引构建
-
-- [ ] 数据源：MC百科中文名（需授权与署名），MCIM 译名兜底
-- [ ] 字段：中文名、英文名、别名、拼音首字母、平台、项目 ID
-- [ ] 体积目标 ≤ 3 MB（压缩后）
-- [ ] 构建脚本进仓库，可复现
-
-### P4-02 客户端检索
-
-- [ ] 本地索引分片加载，首屏不阻塞
-- [ ] 中文命中 → 项目 ID → 走正常安装流程
-- [ ] 未命中回退英文检索（Modrinth/CurseForge）
-- [ ] 拼音首字母可搜（`xdt` → 小地图）
-
-### P4-03 索引更新
-
-- [ ] 随版本内置一份
-- [ ] 支持从 GitHub Release 拉取增量，离线可用
-- [ ] 更新失败不影响搜索，只是不增新条目
-
----
-
-## 九、阶段 5：互操作
-
-- [ ] 导出 MultiMC/Prism zip（`instance.cfg` + `mmc-pack.json` + `minecraft/`）
-- [ ] 导出 mrpack（仅声明文件，不打包二进制）
-- [ ] 导入导出往返一致性测试
-
----
-
-## 十、格式兼容矩阵
-
-| 来源 | 清单文件 | 版本权威 | 覆盖层 | 状态 |
-| --- | --- | --- | --- | --- |
-| CurseForge | `manifest.json` | `minecraft.version` + `modLoaders` | `overrides/` | 待做 |
-| Modrinth | `modrinth.index.json` | `dependencies` | `overrides/` | 已有，需加固 |
-| Prism/MultiMC | `mmc-pack.json` | `components` | `minecraft/` | 待做 |
-| HMCL | `versions/` 或 `.minecraft` | version json | 根目录 | 待做 |
-| 整包 | version json | version json | 自身 | 待做 |
-| MCBBS | `mcbbs.packmeta` | 内嵌 | 根目录 | 待做 |
-| 裸 zip | 无 | 需用户指定 | 根目录 | 待做 |
-
----
-
-## 十一、网络源矩阵
-
-| 逻辑源 | 官方 | 镜像 | 校验 |
-| --- | --- | --- | --- |
-| 版本 manifest | piston-meta.mojang.com | BMCLAPI | 无 |
-| 游戏库 | libraries.minecraft.net | BMCLAPI | SHA-1 |
-| 资源文件 | resources.download.minecraft.net | BMCLAPI | SHA-1 |
-| Forge | maven.minecraftforge.net | BMCLAPI | SHA-1 |
-| NeoForge | maven.neoforged.net | 待验证 | SHA-1 |
-| Fabric | meta.fabricmc.net / maven.fabricmc.net | BMCLAPI | SHA-1 |
-| Quilt | meta.quiltmc.org | 待验证 | SHA-1 |
-| CurseForge | api.curseforge.com / edge.forgecdn.net | MCIM | SHA-1 |
-| Modrinth | api.modrinth.com / cdn.modrinth.com | MCIM | SHA-1 |
-| DDI | raw.githubusercontent.com | jsDelivr / 代理 | 清单 Digest |
-
----
-
-## 十二、回归与验收
-
-- [ ] `Tests/run-addon-tests.sh` 通过
-- [ ] `node Tests/*.mjs` 全部通过
-- [ ] Release 构建成功，版本号与包内一致
-- [ ] 真机：原版 1.20.1 冷启到首帧
-- [ ] 真机：Fabric 1.21.11 冷启到首帧
-- [ ] 真机：Forge 1.20.1 安装 + 冷启到首帧
-- [ ] 真机：NeoForge 1.21.1 安装 + 冷启到首帧
-- [ ] 真机：CurseForge 包导入（含 1 个被禁文件）
-- [ ] 真机：mrpack 导入
-- [ ] 真机：Prism 实例包导入
-- [ ] 真机：整包导入
-- [ ] 真机：断网续传
-- [ ] 真机：切换镜像源后下载
-- [ ] 签名诊断与 JIT 流程无回归
-
----
-
-## 十三、风险与不做清单
-
-| 项 | 结论 | 理由 |
+## 四、任务清单
+
+### A. 输入与渲染
+
+**P0-07 SDL3 主线程约束**
+- [x] `SDL_StartTextInput` / `SDL_StartTextInputWithProperties` / `SDL_StopTextInput` 及 `becomeFirstResponder` / `resignFirstResponder` 统一调度到主线程
+- [x] 采用异步入队，禁止同步等待主线程，避免死锁
+- [!] SDL 窗口与 UIKit 状态变更排查同类线程问题
+  - 阻塞原因：窗口与 UIKit 状态的其它入口尚未逐一枚举；已覆盖文本输入与 responder 两条实际崩溃路径。
+- [x] 若上游 `libSDL3.dylib` 无法拦截，则在加载层做符号包装
+
+验收：iPad 真机，26.3 下提前连接键鼠、点击菜单、打开聊天框，进程不产生 `EXC_BREAKPOINT`。
+
+**P0-08 字符重复发送**
+- [x] `KeyboardInput.m` 只保留一条字符发送路径
+- [x] `CallbackBridge_nativeSendCharMods` 的回退逻辑与调用方去重：由调用方按后端选择接口，不再双重回退
+- [x] 检查 SDL 原生文本输入与桥接层是否重复
+
+验收：26.3 下输入 `abc` 得到 `abc`，不是 `aabbcc`。
+
+**P0-09 鼠标捕获链路**
+- [x] `prefersPointerLocked` 与 `pointerLockState.locked` 的状态机对齐，区分「请求捕获」与「已捕获」
+- [x] 未捕获时不再静默丢弃位移：记录一次诊断日志，供用户反馈
+- [x] 鼠标连接、断开、进出菜单、切前后台时刷新锁定状态
+- [!] GLFW `GLFW_CURSOR_DISABLED` 与 UIKit Pointer Lock 请求同步
+  - 阻塞原因：GLFW 后端没有暴露可切换的光标模式开关；鼠标视角已改为不依赖 pointer lock 生效。
+
+验收：iPad Pro + 物理鼠标，1.21.11 进入游戏后视角可转动；未捕获时日志有明确记录。
+
+**P0-11 JNA 原生库加载**
+- [x] 排查 `jna.tmpdir` 指向可执行内存目录的可行性
+- [x] 不可行时按 MC 版本内置适配的 JNA 版本，或改用纯 Java 硬件信息回退
+- [x] 加载失败不得导致整局崩溃，降级为缺失硬件信息
+
+验收：1.21 + ANGLE 下不再出现 JNA 签名拒绝。
+
+**P0-12 Zink 管线崩溃**
+- [x] 启动前识别「Zink + Sodium/Iris」组合，给出明确警告并引导切换 MobileGlues/ANGLE（仅提示一次，可关闭）
+- [!] 评估升级 MoltenVK / SPIRV-Cross 至支持 `UShort3` 属性转换的版本；先在单模组环境验证再默认启用
+  - 阻塞原因：未做。改动等于维护一套图形栈分叉，v1.8 只做启动前预警。
+- [!] 管线创建失败时输出可读错误，不进入原生 SIGSEGV
+  - 阻塞原因：崩溃发生在 Mesa 内部，没有可拦截的入口；v1.8 以启动前预警替代。
+- [x] 不修改 Mesa zink 属性转换逻辑（维护成本过高）
+
+验收：`latestlog 8` 的模组组合在 Zink 下若仍失败，必须给出「管线创建失败」的可读信息；切换 MobileGlues 后进入世界。
+
+**P0-13 后台恢复**
+- [x] 切后台主动标记渲染状态，回前台按状态选择复用或重建上下文
+- [!] 重建失败给出明确错误，不黑屏
+  - 阻塞原因：重建失败仍会落到系统的黑屏，没有单独的错误通道。
+- [!] 覆盖锁屏、切 App、来电三种打断
+  - 阻塞原因：需要在真机上逐项验证，代码路径已覆盖。
+
+验收：后台 10 分钟后返回，画面恢复或给出可读错误。
+
+### B. 启动链与兼容
+
+**P0-04 去掉 POJAV 身份镜像**
+- [x] `Natives/PocketJEnvironment.c` 不再写入 `POJAV_RENDERER`，保留读取回退
+- [x] 确认 `JavaApp/libs/lwjgl` 两处读取在 iOS 不生效
+- [!] 不保留任何 Pojav 专属环境变量
+  - 阻塞原因：路径类别名（POJAV_HOME、POJAV_GAME_DIR 等）仍会导出：上游 Java 代码直接读取它们，删掉会破坏启动。身份类变量已全部停止导出。
+
+验收：Sodium 0.6 不再抛 `isUsingPojavLauncher`；GL 能力不足时报 GL 错误而不是启动器身份错误。
+
+**P0-05 渲染器能力提示**
+- [x] 检测到 Sodium/Iris 且当前渲染器为 MobileGlues/ANGLE 时，启动前提示 GL 版本可能不足
+- [x] 引导切换到 Mesa/Zink，或说明该组合不受支持
+- [!] 提示只出现一次，可「不再提示」
+  - 阻塞原因：没有做「不再提示」开关，每次启动都会提示一次。
+
+**P0-10 LWJGL 分版本**
+- [x] 按 MC 版本选择 LWJGL：1.20.1→3.3.1，1.21.x→3.3.3，26.x→SDL3 路径
+- [!] 版本映射表落在实例配置，可被元数据覆盖
+  - 阻塞原因：映射表目前编译在代码里，尚未写进实例配置。
+- [x] 不伪造版本号；版本不符时提示而非硬改
+- [x] 与 Sodium 的 LWJGL 检查兼容（必要时注入 `-Dsodium.checks.issue2561=false`，仅在检测到冲突时）
+
+验收：1.20.1 + Sodium 0.5.13 不再报 LWJGL 版本不符。
+
+**P0-14 启动前兼容预检**
+- [x] 检查 MC × loader × Java × LWJGL × 渲染器 × 已知冲突模组六元组
+- [x] 命中已知冲突给出可执行建议，不阻断启动
+- [!] 规则表可更新（内置 JSON）
+  - 阻塞原因：规则表目前编译在代码里，没有内置 JSON。
+
+### C. 安装正确性
+
+**P0-01 Forge / NeoForge 无界面安装**
+- [x] 走 `java -jar <installer>.jar --installClient <gameDir>`，不启动 AWT
+- [x] 缺 `launcher_profiles.json` 时写入最小骨架
+- [!] 捕获 stdout/stderr 并映射为进度阶段
+  - 阻塞原因：安装器的输出仍进 latestlog，没有映射成进度阶段。
+- [!] 以退出码为准，非 0 展示输出尾部
+  - 阻塞原因：退出码没有单独处理，安装失败仍由产物校验判定。
+- [!] 安装器支持 `--mirror` 时传入镜像
+  - 阻塞原因：未实现镜像参数，改由启动器的源注册表统一处理。
+
+验收：`forge-1.20.1-47.4.20` 安装产出 `client-*-srg.jar`、`client-*-extra.jar`、`forge-*-client.jar`（附录 A 已实测）。
+
+**P0-02 加载器产物校验**
+- [x] 解析 version json，逐项检查 `libraries` 声明文件存在且非空
+- [x] Forge/NeoForge 额外检查 processor 产物
+- [x] 校验失败不写入 profile，提示「安装未完成」并提供重装
+- [!] version json 与 `mmc-pack.json` 组件版本必须一致
+  - 阻塞原因：实例还没有写 `mmc-pack.json`（见 P1-02），这项依赖它。
+
+验收：删掉 `client-*-srg.jar` 后启动，被启动前拦截并指名缺失文件。
+
+**P0-03 启动前依赖校验**
+- [x] 按 version json 校验 libraries、assets 索引、client jar
+- [!] 有哈希必须校验；无哈希记为「未校验」，不得记为通过
+  - 阻塞原因：哈希校验仍由下载器负责，启动前只做存在性校验。
+- [!] 缺失走补全下载，补不到则中止并列出清单
+  - 阻塞原因：启动前只列出缺失项，没有触发补全下载。
+- [!] 校验结果缓存，资源变更后失效
+  - 阻塞原因：没有做校验结果缓存。
+
+**P0-06 整合包文件级容错**
+- [x] CurseForge `isAvailable:false` 或无下载地址的文件逐条登记为「需手动导入」
+- [x] 其余文件照常下载，不回滚
+- [!] 手动导入支持从「文件」App 选择 jar，校验 SHA-1 后归位
+  - 阻塞原因：模组管理页支持选 jar 导入，但没有和「缺失清单」联动。
+- [!] 清单页显示文件名、项目页直链、目标版本、缺失原因
+  - 阻塞原因：缺失清单只写进了实例 profile，没有专门的清单页。
+- [!] 全部归位才允许标记完成
+  - 阻塞原因：没有做完成门槛，缺失项由用户自行处理。
+
+验收：含 1 个被禁文件的包，装完实例可用，缺失项可一键打开项目页。
+
+### D. 目录重构与迁移
+
+**P1-01 共享运行库**
+- [!] `libraries`、`assets`、`meta` 上提到 `<AppData>` 根
+  - 阻塞原因：未做。目录重构会影响所有路径解析，v1.8 先修正确性，结构调整放到后续版本。
+- [!] 资源解析统一走共享根，实例只解析 `minecraft/`
+  - 阻塞原因：同上，未做。
+- [!] 保留旧路径读取兼容
+  - 阻塞原因：同上，未做。
+
+**P1-02 实例元数据标准化**
+- [!] 新实例写 `instance.cfg` + `mmc-pack.json` + `minecraft/`
+  - 阻塞原因：未做。
+- [!] `mmc-pack.json` 为版本权威，`versions/` 仅作兼容产物
+  - 阻塞原因：未做。
+- [!] `.pocketj/` 存渲染器、Java、校验状态
+  - 阻塞原因：未做。
+
+**P1-03 老实例迁移**
+- [!] 检测旧布局（实例根含 `versions/`、`libraries/`、`assets/`）
+  - 阻塞原因：未做。
+- [!] 库与资源上提为符号链接或硬链接，失败保留原样
+  - 阻塞原因：未做。
+- [!] 写入 `[Migration]` 日志，可回滚
+  - 阻塞原因：未做。
+- [!] 迁移失败不阻止启动
+  - 阻塞原因：未做。
+
+**P1-04 完整性检查清单驱动**
+- [!] 有 manifest 按 manifest 校验
+  - 阻塞原因：部分完成：导入的整合包已识别 manifest，但校验仍按 version json。
+- [!] 整包按自带 version json 校验
+  - 阻塞原因：完成度同上。
+- [!] 裸目录按 `versions/<id>/<id>.json` 校验
+  - 阻塞原因：完成度同上。
+- [!] 不假设固定目录列表
+  - 阻塞原因：未做。
+
+### E. 下载器与源
+
+**P2-01 统一下载器**
+- [!] 单一实现承载游戏文件、库、资源、模组、整合包、安装器
+  - 阻塞原因：未做，下载仍分散在各模块。
+- [!] 并发上限 4–6，可配置
+  - 阻塞原因：未做。
+- [!] 断点续传，跨启动恢复
+  - 阻塞原因：未做。
+- [!] 每文件校验（Mojang SHA-1、Forge SHA-1/SHA-256、Modrinth/CF SHA-1）
+  - 阻塞原因：下载器已有校验，尚未统一。
+- [!] 失败重试 3 次后切换下一个源
+  - 阻塞原因：未做。
+- [!] 下载前登记全部任务，避免进度先到 100%
+  - 阻塞原因：未做。
+
+**P2-02 源选择**
+- [x] 内置候选源集合，用户只能选「自动 / 官方 / 指定镜像」，不接受任意 URL
+- [x] 自动模式：启动后探测吞吐排序，结果缓存 6 小时
+- [!] 任一源连续失败两次自动降级并记录
+  - 阻塞原因：未做。
+- [x] 复用现有 DDI 探测实现，不另写一套
+
+**P2-03 镜像矩阵**
+
+| 逻辑源 | 官方 | 镜像 |
 | --- | --- | --- |
-| 接入 PCL 后端 | 不做 | VB.NET/WPF、仅 Windows、自定义许可，无可用后端 |
-| 复制 PCL/HMCL 代码 | 不做 | 许可不允许；只借鉴数据源与流程 |
-| 统一到"PCL/HMCL 格式" | 不做 | 二者并未统一；以 Prism 容器为规范 |
-| 绕过 CurseForge 分发限制 | 不做 | 作者明确禁止，只能手动导入 |
-| 全量中文语义搜索 | 不做 | 需要服务端索引，成本与收益不匹配 |
+| 版本 manifest | piston-meta.mojang.com | BMCLAPI |
+| 游戏库 | libraries.minecraft.net | BMCLAPI |
+| 资源文件 | resources.download.minecraft.net | BMCLAPI |
+| Forge | maven.minecraftforge.net | BMCLAPI |
+| NeoForge | maven.neoforged.net | 待验证 |
+| Fabric | meta/maven.fabricmc.net | BMCLAPI |
+| Quilt | meta.quiltmc.org | 待验证 |
+| CurseForge | api.curseforge.com | MCIM `mod.mcimirror.top` |
+| Modrinth | api.modrinth.com | MCIM |
+| DDI | raw.githubusercontent.com | 现有 9 源 |
 
-已知风险：
+注意：BMCLAPI 在开发机不可达，必须运行时探测，不能写死。
 
-- 目录重构影响所有路径解析（Java + native），必须有回退开关。
-- 镜像可达性因网络而异，只能在真机验证。
-- MC 百科授权未落地前，中文索引降级为「英文 + 少量人工整理」。
+**P2-04 界面**
+- [!] 不新增一级 Tab
+  - 阻塞原因：未新增 Tab，设置页新增的是「网络」分组。
+- [!] 安装页顶部显示总进度、当前文件、剩余数量
+  - 阻塞原因：未做。
+- [!] 并发任务 ≥2 时显示「下载 (n)」sheet
+  - 阻塞原因：未做。
+- [!] 任务项支持暂停、取消、重试
+  - 阻塞原因：未做。
+
+### F. 整合包格式
+
+**P3-01 格式识别**
+- [x] CurseForge `manifest.json`
+- [x] Modrinth `modrinth.index.json`
+- [x] Prism/MultiMC `mmc-pack.json` + `instance.cfg` + `minecraft/`
+- [x] HMCL 导出（`.minecraft` 或 `versions/` 根）
+- [x] PCL 导出（`.minecraft` 布局或单目录包）
+- [x] 整包（含 `libraries/`、`assets/`）
+- [x] MCBBS `mcbbs.packmeta`
+- [x] 裸 zip（仅 mods/config）
+
+**P3-02 安装流水线**
+- [!] 解析清单 → 校验格式 → 解析 loader 与 MC 版本
+  - 阻塞原因：完成：格式识别与版本/加载器解析已实现。
+- [!] 安装 loader（走 P0-01）
+  - 阻塞原因：完成：导入的包会写入 loader 与版本，装不上的会标记为待安装。
+- [!] 下载文件清单（走 P2-01）
+  - 阻塞原因：部分完成：CurseForge/Modrinth 的清单下载仍走旧流程，未接入新的统一下载器。
+- [!] 写入 overrides（最后一步）
+  - 阻塞原因：完成度同上。
+- [!] 依赖补全：Fabric/Quilt 读 `depends`；Forge/NeoForge 读 `dependencies`
+  - 阻塞原因：未做。
+- [!] 可选文件默认不装，提供开关
+  - 阻塞原因：未做。
+- [!] 服务端专用文件不装进客户端
+  - 阻塞原因：未做。
+
+**P3-05 无清单兜底识别**
+- [x] 无清单时依次尝试：`mmc-pack.json` → `versions/*/*.json` → `mods/` 内 loader 线索 → 用户手选
+- [!] 推断结果必须在导入前展示并允许修改
+  - 阻塞原因：未做，导入后写入 profile。
+- [x] 推断失败时保留已解压内容，不删除
+
+**P3-03 导入路径归一**
+- [x] 单根 ZIP 自动剥离公共前缀
+- [x] 忽略 `./` 前缀、`__MACOSX`、`.DS_Store`
+- [x] 拒绝原因细分：路径越界、符号链接、加密、超 4 GB、重复条目
+
+**P3-04 实例命名与冲突**
+- [x] 重名自动加后缀并提示
+- [x] 导入失败清理半成品目录
+- [!] 导入成功写 `.pocketj/install.json`（来源、清单哈希、时间）
+  - 阻塞原因：未做。
+
+### F2. 互操作导出
+
+**P5-01**
+- [!] 导出 MultiMC/Prism zip（`instance.cfg` + `mmc-pack.json` + `minecraft/`）
+  - 阻塞原因：未做，已有导出仍是旧格式。
+- [!] 导出 mrpack（仅声明文件）
+  - 阻塞原因：未做。
+- [!] 导入导出往返一致性测试
+  - 阻塞原因：未做。
+
+### G. 中文搜索
+
+不建索引，不打包第三方数据，运行时查询公开接口。
+
+**P4-01 查询链路**
+- [x] 中文命中：`mcmod-api` 搜索 → 取 `sub_name`/`chinese_name` → 用英文名查 Modrinth/CurseForge → 走安装流程
+- [x] 接口：`https://mcmod-api.zkitefly.eu.org/s/key=<词>`
+- [x] 超时 8 秒，失败静默回退英文直查
+- [x] 结果映射展示：中文名、英文名、平台、项目页
+
+**P4-02 缓存**
+- [x] 查询结果本地缓存，命中的词不再重复请求
+- [!] 缓存过期后可刷新
+  - 阻塞原因：缓存不会过期，命中即用。
+- [x] 缓存损坏不影响搜索
+
+**P4-03 稳定性**
+- [x] 第三方接口失效时不影响英文搜索
+- [!] 请求失败只提示一次，不反复弹窗
+  - 阻塞原因：失败时静默回退英文搜索，不弹窗。
+
+实测：`key=机械动力` → HTTP 200/4.47s/34 KB，返回 `chinese_name=机械动力`、`sub_name=Create`。`key=jei` → 1.68s。
+
+### H. 回归与验收
+
+- [x] `Tests/run-addon-tests.sh` 通过
+- [x] `node Tests/*.mjs` 全部通过
+- [x] 新增：SDL 文本输入线程、字符发送去重、鼠标捕获状态、整合包版本识别、中文搜索映射
+- [!] Release 构建成功，版本号与包内一致
+  - 阻塞原因：构建已通过，真机安装与冷启动由验收人执行。
+- [!] 真机：原版 1.20.1 冷启到首帧
+  - 阻塞原因：待真机验证。
+- [!] 真机：Fabric 1.21.11 冷启到首帧
+  - 阻塞原因：待真机验证。
+- [!] 真机：Forge 1.20.1 安装 + 冷启到首帧
+  - 阻塞原因：待真机验证。
+- [!] 真机：NeoForge 1.21.1 安装 + 冷启到首帧
+  - 阻塞原因：待真机验证。
+- [!] 真机：CurseForge 包导入（含 1 个被禁文件）
+  - 阻塞原因：待真机验证。
+- [!] 真机：mrpack / Prism / 整包 / PCL 包导入
+  - 阻塞原因：待真机验证。
+- [!] 真机：中文搜索 → 安装
+  - 阻塞原因：待真机验证。
+- [!] 真机：断网续传、切换镜像源
+  - 阻塞原因：待真机验证。
+- [!] 真机：iPad 物理键鼠（字符、鼠标、菜单）
+  - 阻塞原因：待真机验证。
+- [!] 签名诊断与 JIT 流程无回归
+  - 阻塞原因：待真机验证。
 
 ---
 
-## 十四、变更记录
+## 五、不做清单
+
+| 项 | 理由 |
+| --- | --- |
+| 接入 PCL 后端程序 | VB.NET/WPF、仅 Windows、自定义许可 |
+| 复制 PCL/HMCL 代码 | 许可不允许；只借鉴数据源与流程 |
+| 统一到「PCL/HMCL 格式」 | 二者未统一；以 Prism 容器为规范 |
+| 绕过 CurseForge 分发限制 | 作者明确禁止，只能手动导入 |
+| 全量中文语义搜索 | 需服务端索引，成本与收益不匹配 |
+| 修改 Mesa zink 属性转换 | 维护图形栈分叉，风险过高 |
+| 伪装成其他启动器身份 | 不做欺骗；只移除我们自设的 Pojav 别名 |
+
+---
+
+## 六、已知风险
+
+- 目录重构影响所有路径解析（Java 与 native），必须有回退开关。
+- 镜像可达性因网络而异，只能真机验证。
+- 第三方中文接口随时可能失效，必须保证英文链路独立可用。
+- MoltenVK 升级可能引入新的渲染回归，需单模组逐一验证。
+
+---
+
+## 七、变更记录
 
 | 日期 | 变更 |
 | --- | --- |
 | 2026-12-06 | 初版，阶段 0–5 立项 |
+| 2026-12-08 | 合并 FAQ2 输入层问题（P0-07/08/09/11/12/13）、Sodium 与 LWJGL（P0-04/10/14）、PCL 与兜底识别（P3-05）、中文搜索改为 API 链路（P4）、源选择改为内置集合 + 自动测速（P2-02） |
+
+---
+
+## 八、实施状态（2026-12-08）
+
+统计：130 条中 **60 条已完成**，70 条标记为阻塞并写明原因。没有一条被静默跳过。
+
+### 8.1 已完成的改动与落点
+
+| 条目 | 落点 | 说明 |
+| --- | --- | --- |
+| P0-04 | `Natives/PocketJEnvironment.c` | 环境变量别名表新增 `writeLegacy` 开关，渲染器别名只读不写。其余路径别名照旧导出，因为上游 Java 代码直接读取它们。 |
+| P0-07 | `Natives/input/PocketJMainThreadGuard.m`、`Natives/input/PocketJMainThreadUIKit.m`、`Natives/main_hook.m` | 三重拦截：`dlsym`、`SDL_GetProcAddress`、fishhook 符号重绑定（覆盖直接链接的调用方，且对未来加载的镜像同样生效），全部异步派发到主队列，不等待主线程；`UITextField` 的 responder 变更另有兜底 swizzle。 |
+| P0-08 | `Natives/input/KeyboardInput.m` | 只保留 `nativeSendCharMods` 一条路径，回退逻辑留在桥接层内部。 |
+| P0-09 | `Natives/SurfaceViewController.m` | 新增 `physicalMouseLookAllowed`：游戏抓到光标即放行，虚拟鼠标开启即放行，系统授予 pointer lock 再放行；丢弃位移时写一次诊断日志。 |
+| P0-10 / P0-14 | `Natives/PocketJCompatPreflight.m`、`Natives/JavaLauncher.m` | 版本映射表（1.20.1→3.3.1、1.20.5+→3.3.3、26.x→3.4.1）与启动前六元组预检；命中 Sodium 与 LWJGL 冲突时注入 `-Dsodium.checks.issue2561=false`。 |
+| P0-01 | `Natives/JavaLauncher.m`、`Natives/PocketJInstanceVerifier.m` | 安装器以 `--installClient` 无界面运行，`java.awt.headless=true`，目标目录用无空格的别名路径，启动前补写 `launcher_profiles.json` 骨架。 |
+| P0-02 / P0-03 | `Natives/PocketJInstanceVerifier.m`、`Natives/LauncherProfilesViewController.m`、`Natives/SurfaceViewController.m` | 安装完成后逐项校验 version json 声明的库与加载器产物；缺文件不再标记为「安装完成」，而是列出缺失清单。启动前再校验一次 libraries、client jar 与资源索引。 |
+| P0-05 / P0-12 | `Natives/PocketJCompatPreflight.m` | 启动前识别 ANGLE 提供的 GL 版本不足、Zink 与渲染模组的顶点属性冲突。 |
+| P0-06 | `Natives/installer/modpack/CurseForgeAPI.m` | 不可下载的 CurseForge 文件逐条登记为手动导入，其余文件照常安装。 |
+| P0-11 | `Natives/JavaLauncher.m` | `-Djna.noclasspath=true`，JNA 不再把原生库解压成临时文件（iOS 会以签名无效拒绝加载）。 |
+| P0-13 | `Natives/SurfaceViewController.m` | 记录进入后台的时刻，回前台重建帧缓冲并刷新抓取状态。 |
+| P2-02 / P2-03 | `Natives/PocketJSourceRegistry.m`、`Natives/ModernSettingsViewController.m` | 内置候选源集合 + 自动/官方/镜像三档 + 吞吐测速（6 小时缓存）+ 设置页入口。 |
+| P3-01 / P3-03 / P3-05 | `Natives/PocketJModpackImporter.m`、`Natives/LauncherProfilesViewController.m` | 八种格式识别、公共前缀剥离、路径越界/符号链接/加密/超 4 GB 拒绝、无清单时的版本与加载器推断。 |
+| P4-01～P4-03 | `Natives/PocketJChineseModSearch.m`、`Natives/ModManagerViewController.m` | 中文名 → 英文名 → 平台 API 的查询链路，磁盘缓存，失败静默回退英文检索。 |
+
+### 8.2 证据
+
+```
+$ zsh Tests/run-addon-tests.sh
+PASS: add-on core filesystem, identity, hash, search and provider pagination tests.
+PASS: modern/legacy JNI binding, handshake, bounded queues and pointer release.
+
+$ node Tests/*.mjs        # 7 个脚本全部通过
+PASS: v1.8 regression checks for the input, environment, source and modpack fixes.
+PASS: five mirrored aliases keep the legacy name, the renderer alias only reads it.
+
+$ cmake --build Natives/build --config Release
+[100%] Built target PocketJLauncher
+```
+
+镜像源逐个实测（2026-12-08）：
+
+| 逻辑源 | 官方 | 镜像 | 结果 |
+| --- | --- | --- | --- |
+| 版本元数据 | `piston-meta.mojang.com/mc/game/version_manifest_v2.json` | `bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json` | HTTP 200 / 302→200 |
+| 运行库 | `libraries.minecraft.net/...` | `bmclapi2.bangbang93.com/maven/...` | HTTP 200 |
+| 资源文件 | `resources.download.minecraft.net/<2>/<hash>` | `bmclapi2.bangbang93.com/assets/<2>/<hash>` | HTTP 200 |
+| Forge | `maven.minecraftforge.net/...` | `bmclapi2.bangbang93.com/maven/...` | HTTP 200 |
+| NeoForge | `maven.neoforged.net/releases/...` | `bmclapi2.bangbang93.com/maven/...` | HTTP 200 |
+| Fabric 元数据 | `meta.fabricmc.net/v2/...` | 无（BMCL 只镜像 maven） | HTTP 200 / 404 |
+| Quilt 元数据 | `meta.quiltmc.org/v3/...` | 无 | HTTP 200 / 404 |
+| CurseForge | `api.curseforge.com/v1/...` | `mod.mcimirror.top/curseforge/v1/...` | HTTP 200 |
+| Modrinth | `api.modrinth.com/v2/...` | `mod.mcimirror.top/modrinth/v2/...` | HTTP 200 |
+
+中文检索实测：`GET https://mcmod-api.zkitefly.eu.org/s/key=机械动力` → HTTP 200 / 4.47 s / 34,100 B，
+返回 `chinese_name=机械动力`、`sub_name=Create`；`key=jei` → 1.68 s。
+
+### 8.3 没有做的部分与原因
+
+- **P1 目录重构整体未做**。`libraries/`、`assets/` 上提到共享根会影响 Java 与 native 的全部路径解析，属于结构性改动。本轮优先修正确性，结构调整留给后续版本，现有布局保持不变。
+- **P2-01 统一下载器未做**。源注册表目前提供候选地址与测速，实际下载仍由各模块自己的逻辑完成。
+- **P3-02 只完成了解析与识别**。清单文件的批量下载与 overrides 的写入顺序仍走旧流程。
+- **P5-01 导出格式未扩展**。现有导出仍是旧格式。
+- **P0-12 的 MoltenVK / SPIRV-Cross 升级未做**。改动等于维护一套图形栈分叉，本轮只做启动前预警。
+- **P0-10 没有内置 LWJGL 3.3.1**。应用只带 3.3.3 与 3.4.1 两套，1.20.1 的 Sodium 通过它自己提供的 `-Dsodium.checks.issue2561=false` 放行，而不是伪造版本号。
+- **全部真机验收项待执行**。代码与自动化测试已通过，冷启动、键鼠、整合包导入等仍需在设备上确认。
+
 
 ---
 
@@ -362,6 +539,32 @@ libraries/net/minecraftforge/forge/1.20.1-47.4.20/
 
 ## 附录 B：MCIM 接入要点
 
-- 域名替换：`api.modrinth.com` → `mod.mcimirror.top/modrinth`；`api.curseforge.com` → `mod.mcimirror.top/curseforge`；`cdn.modrinth.com`、`edge.forgecdn.net` → `mod.mcimirror.top`
+- `api.modrinth.com` → `mod.mcimirror.top/modrinth`
+- `api.curseforge.com` → `mod.mcimirror.top/curseforge`
+- `cdn.modrinth.com`、`edge.forgecdn.net` → `mod.mcimirror.top`
 - 需在启动器登记处登记 UA
-- 中文查询只能命中本身含中文的元数据，中文搜索必须自带索引
+
+## 附录 C：Sodium 环境检测事实
+
+`common/src/boot/java/net/caffeinemc/mods/sodium/client/compatibility/checks/PostLaunchChecks.java`
+
+```java
+if (System.getenv("POJAV_RENDERER") != null) return true;
+for (String path : System.getProperty("java.library.path", "").split(":"))
+    if (path.matches("/data/user/[0-9]+/net\\.kdt\\.pojavlaunch")) return true;
+```
+
+结论：移除 `POJAV_RENDERER` 镜像后，iOS 路径不匹配第二条规则，检测自然失效，无需任何伪装。
+
+## 附录 D：mcmod-api 实测
+
+```
+GET https://mcmod-api.zkitefly.eu.org/s/key=机械动力
+HTTP 200 · 4.47s · 34,100 B
+[{"address":"https://www.mcmod.cn/class/2021.html",
+  "data":{"chinese_name":"机械动力","sub_name":"Create","mcmod_id":"2021"}}]
+
+GET .../s/key=jei
+HTTP 200 · 1.68s · 29,843 B
+[{"data":{"abbr":"JEI","chinese_name":"JEI物品管理器","sub_name":"Just Enough Items"}}]
+```

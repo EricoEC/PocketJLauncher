@@ -117,8 +117,11 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
     if (isDown && key.characters.length < 11) {
         for (int i = 0; i < key.characters.length; i++) {
             int keychar = [key.characters characterAtIndex:i];
+            // Exactly one character event per character. nativeSendCharMods
+            // already falls back to the plain char callback when the backend
+            // does not provide the deprecated char-mods callback, so calling
+            // nativeSendChar as well delivered every character twice.
             CallbackBridge_nativeSendCharMods(keychar, modifiers);
-            CallbackBridge_nativeSendChar(keychar);
         }
     }
 

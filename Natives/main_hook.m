@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import "PLLogOutputView.h"
 #import "SurfaceViewController.h"
+#import "input/PocketJMainThreadGuard.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
 #import "mach_excServer.h"
@@ -189,4 +190,6 @@ void init_hookFunctions() {
         {"open", hooked_open, (void *)&orig_open}
     };
     rebind_symbols(rebindings, sizeof(rebindings)/sizeof(struct rebinding));
+    // Keep SDL text input and UIKit responder changes on the main thread.
+    [PocketJMainThreadGuard install];
 }

@@ -18,6 +18,8 @@
 #import "LauncherPreferences.h"
 #import "MinecraftResourceUtils.h"
 #import "PLProfiles.h"
+#import "PocketJCompatPreflight.h"
+#import "PocketJInstanceVerifier.h"
 #import "SurfaceViewController.h"
 #import "TrackedTextField.h"
 #import "UIKit+hook.h"
@@ -73,6 +75,9 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     shouldTriggerClick, shouldTriggerHaptic, slideableHotbar, toggleHidden;
 
 @property(nonatomic) BOOL enableMouseGestures, enableHotbarGestures;
+@property(nonatomic) BOOL mouseLookDropLogged;
+@property(nonatomic) BOOL surfaceSuspended;
+@property(nonatomic, strong) NSDate *suspendedAt;
 
 @property(nonatomic) CGSize lastLaidOutGameSize;
 
@@ -252,6 +257,12 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     self.swipeableButtons = [[NSMutableArray alloc] init];
 
     [KeyboardInput initKeycodeTable];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(gameDidEnterBackground:)
+            name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(gameWillEnterForeground:)
+            name:UIApplicationWillEnterForegroundNotification object:nil];
     self.mouseConnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSLog(@"Input: Mouse connected!");
         GCMouse* mouse = note.object;
@@ -529,6 +540,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     }
     self.scrollPanGesture.enabled = !isGrabbing;
     self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
+    self.mouseLookDropLogged = NO;
     [self setNeedsUpdateOfPrefersPointerLocked];
 
     // Update buttons visibility
@@ -539,7 +551,97 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     }
 }
 
+/// The system can drop the drawable while the app is in the background.
+/// Remember the moment so the restore can report how long the game was away.
+- (void)gameDidEnterBackground:(NSNotification *)notification {
+    if (![SurfaceViewController isRunning]) return;
+    self.surfaceSuspended = YES;
+    self.suspendedAt = [NSDate date];
+    NSLog(@"[Surface] Entered the background while the game was running.");
+}
+
+/// Rebuild the framebuffer when the game comes back. The previous behaviour
+/// left the game rendering into a drawable the system had already released,
+/// which ended in a native crash after a longer stay in the background.
+- (void)gameWillEnterForeground:(NSNotification *)notification {
+    if (!self.surfaceSuspended) return;
+    self.surfaceSuspended = NO;
+    if (![SurfaceViewController isRunning]) return;
+    NSTimeInterval away = self.suspendedAt
+        ? [[NSDate date] timeIntervalSinceDate:self.suspendedAt] : 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self synchronizeGameLayoutForSize:self.view.bounds.size];
+        CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
+        PocketJRefreshSDLGrabState();
+        [self updateGrabState];
+        NSLog(@"[Surface] Restored the game surface after %.0f seconds in the background.",
+            away);
+    });
+}
+
 - (void)launchMinecraft {
+    [self runCompatibilityPreflight];
+}
+
+- (void)runCompatibilityPreflight {
+    NSString *minecraftVersion = PLProfiles.current.selectedProfile[@"pocketjMinecraftVersion"];
+    if (!minecraftVersion.length) minecraftVersion = self.metadata[@"id"];
+    NSString *renderer = [PLProfiles resolveKeyForCurrentProfile:@"renderer"] ?: @"";
+    NSString *loader = PLProfiles.current.selectedProfile[@"pocketjLoader"] ?: @"vanilla";
+    NSString *loaderVersion = PLProfiles.current.selectedProfile[@"pocketjLoaderVersion"] ?: @"";
+    NSString *gameDirectory = self.metadata[@"gameDir"];
+    if (!gameDirectory.length) {
+        gameDirectory = [NSString stringWithFormat:@"%s/instances/%@/%@",
+            PocketJGetEnv("POCKETJ_HOME"),
+            getPrefObject(@"general.game_directory") ?: @"",
+            PLProfiles.current.selectedProfile[@"gameDir"] ?: @"minecraft"];
+    }
+    NSArray<PJCompatIssue *> *issues =
+        [PocketJCompatPreflight checkGameDirectory:gameDirectory
+                                  minecraftVersion:minecraftVersion ?: @""
+                                           loader:loader
+                                    loaderVersion:loaderVersion
+                                         renderer:renderer];
+    NSMutableArray<PJCompatIssue *> *all = [issues mutableCopy];
+    // The shared library and asset root is where versions/ and libraries/ live.
+    NSString *resourceRoot = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
+    if (resourceRoot.length && self.metadata[@"libraries"]) {
+        for (PJVerificationIssue *issue in [PocketJInstanceVerifier verifyVersionManifest:self.metadata
+                                                                            gameDirectory:resourceRoot]) {
+            [all addObject:[[PJCompatIssue alloc]
+                initWithSeverity:issue.reason.length && [issue.reason hasPrefix:@"missing"]
+                    ? PJCompatSeverityWarning : PJCompatSeverityInfo
+                        identifier:issue.reason
+                             title:localize(@"资源校验", nil)
+                            detail:issue.message
+                        suggestion:localize(@"可以在设置里补全资源后再启动。", nil)]];
+        }
+    }
+    NSArray<PJCompatIssue *> *visible = [PocketJCompatPreflight userVisibleIssues:all];
+    if (!visible.count) {
+        [self startMinecraftLaunch];
+        return;
+    }
+    NSMutableString *message = [NSMutableString string];
+    for (PJCompatIssue *issue in visible) {
+        [message appendFormat:@"%@\n%@\n%@\n\n", issue.title, issue.detail, issue.suggestion];
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:localize(@"兼容性提示", nil)
+                         message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"仍然启动", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self startMinecraftLaunch];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)startMinecraftLaunch {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int minVersion = [self.metadata[@"javaVersion"][@"majorVersion"] intValue];
         if (minVersion == 0) {
@@ -826,15 +928,41 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (BOOL)prefersPointerLocked {
+    // This is only a request to UIKit. The system may refuse it, and hosts
+    // that embed the launcher in a container never grant it, so mouse input
+    // must never depend on the answer. See -physicalMouseLookAllowed.
     return GCMouse.mice.count > 0 && (isGrabbing || virtualMouseEnabled);
+}
+
+- (BOOL)systemPointerLocked {
+    UIScene *scene = self.view.window.windowScene;
+    return scene != nil && scene.pointerLockState.locked;
+}
+
+/// A physical mouse may rotate the camera while the game owns the cursor.
+- (BOOL)physicalMouseLookAllowed {
+    if (isGrabbing) return YES;
+    if (virtualMouseEnabled) return YES;
+    return [self systemPointerLocked];
 }
 
 - (void)registerMouseCallbacks:(GCMouse *)mouse {
     NSLog(@"Input: Got mouse %@", mouse);
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
-        if (!self.view.window.windowScene.pointerLockState.locked) {
+        // UIKit pointer lock is advisory. Requiring pointerLockState.locked
+        // dropped every physical mouse delta whenever the system refused the
+        // request, so the player could never control the camera. The game
+        // owning the cursor is the authoritative signal instead.
+        if (![self physicalMouseLookAllowed]) {
+            if (!self.mouseLookDropLogged) {
+                self.mouseLookDropLogged = YES;
+                NSLog(@"[Input] Physical mouse motion ignored: cursor not grabbed, "
+                    @"virtual mouse off, pointer lock %@",
+                    [self systemPointerLocked] ? @"granted" : @"not granted");
+            }
             return;
         }
+        self.mouseLookDropLogged = NO;
         [self sendTouchPoint:CGPointMake(deltaX, -deltaY) withEvent:ACTION_MOVE_MOTION];
     };
 

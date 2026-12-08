@@ -14,7 +14,6 @@
 		113518FC17F4426B6E05F705 /* PocketJJITCoordinator.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F06DDAFCD4ABD8FC4AFFDD6C /* PocketJJITCoordinator.framework */; };
 		1AF9C04C0FB511A17EF0E5B4 /* universal.js in Resources */ = {isa = PBXBuildFile; fileRef = E1BF2A6A673ADFA7151306ED /* universal.js */; };
 		314FAC35AE6E7226E1A2B5FA /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8748A468A334F2D8E536F7BF /* SystemConfiguration.framework */; };
-		37826077E43A0115DFC23285 /* StikJITError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 774B1B71B492124FE1FCCB40 /* StikJITError.swift */; };
 		4C24C474D60400F39222F9E7 /* SynchronousDDIDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37A2D7E296B2BBE962C9C6BA /* SynchronousDDIDownloader.swift */; };
 		6C53A9A0DD1ECF516958BB6E /* PocketJJITXPC.swift in Sources */ = {isa = PBXBuildFile; fileRef = D36EDAC4DDE8B57E6D851016 /* PocketJJITXPC.swift */; };
 		72E80C3358C527315F486596 /* DeveloperDiskImageService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CFE7D8188168178CE933A5E /* DeveloperDiskImageService.swift */; };
@@ -23,7 +22,7 @@
 		7D70D03961F3CAC5A2BB110F /* CFNetwork.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5880C08146C4D6F93A391628 /* CFNetwork.framework */; };
 		80B69A8451A9D9B23CC8E38C /* legacy.js in Resources */ = {isa = PBXBuildFile; fileRef = 1D27798481BD9930DA4FF1D2 /* legacy.js */; };
 		855287DEC456903D89758284 /* PocketJJITExtensionPoint.swift.in in Sources */ = {isa = PBXBuildFile; fileRef = F232005DAFD97FA2A819C11E /* PocketJJITExtensionPoint.swift.in */; };
-		87CC9FB50313FABA19039063 /* DeveloperDiskImageService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CFE7D8188168178CE933A5E /* DeveloperDiskImageService.swift */; };
+		8E03E8CCF93FEDA1CFF807E0 /* StikJIT.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 05EC12D5C1099A16C1B9F8AB /* StikJIT.framework */; };
 		9777DC580EB03926AF4D2073 /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 98F9A449EC3447FB4BDD20DC /* IOKit.framework */; };
 		A0D12E79F20142792806275D /* JavaScriptCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BFD1AAE7BBD1EE68705EE46B /* JavaScriptCore.framework */; };
 		A503DD16B2D7A52DC003C91F /* ProcessInfo+TXM.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F7AD98A1EC08D448827ED43 /* ProcessInfo+TXM.swift */; };
@@ -93,6 +92,13 @@
 
 /* Begin PBXContainerItemProxy section */
 		1621D73576F490C0A1948452 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 5FF2C83EF70E432391048157 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8092DFBA4B20E09055B2E62D;
+			remoteInfo = StikJIT;
+		};
+		22CE4A888F60635ED2588060 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 5FF2C83EF70E432391048157 /* Project object */;
 			proxyType = 1;
@@ -199,6 +205,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C1E80BE9ED13CBDC7D6911E7 /* ExtensionFoundation.framework in Frameworks */,
+				8E03E8CCF93FEDA1CFF807E0 /* StikJIT.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -345,6 +352,7 @@
 				582C5FD6EAF63650B4BCD41A /* PBXBuildRule */,
 			);
 			dependencies = (
+				A34D183688B5772BEB2F44A5 /* PBXTargetDependency */,
 			);
 			name = PocketJJITCoordinator;
 			packageProductDependencies = (
@@ -503,11 +511,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				87CC9FB50313FABA19039063 /* DeveloperDiskImageService.swift in Sources */,
 				E4B80229B338A7AE4DEF6031 /* PocketJJITCoordinator.swift in Sources */,
 				1059FDE353B103B58F2A5D67 /* PocketJJITExtensionPoint.swift.in in Sources */,
 				6C53A9A0DD1ECF516958BB6E /* PocketJJITXPC.swift in Sources */,
-				37826077E43A0115DFC23285 /* StikJITError.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -555,6 +561,11 @@
 			isa = PBXTargetDependency;
 			target = BE9E7273E22946C71CFC3DEF /* PocketJJITHelper */;
 			targetProxy = B8A1327691AFC434D4492E9B /* PBXContainerItemProxy */;
+		};
+		A34D183688B5772BEB2F44A5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8092DFBA4B20E09055B2E62D /* StikJIT */;
+			targetProxy = 22CE4A888F60635ED2588060 /* PBXContainerItemProxy */;
 		};
 		BD10F5E47C88178755826CB3 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -739,7 +750,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
-				CURRENT_PROJECT_VERSION = 1.7;
+				CURRENT_PROJECT_VERSION = 1.8;
 				EX_ENABLE_EXTENSION_POINT_GENERATION = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = JITIntegration/Helper/Info.plist;
@@ -748,7 +759,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.7;
+				MARKETING_VERSION = 1.8;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(POCKETJ_HOST_BUNDLE_ID).JITHelper";
 				PRODUCT_NAME = PocketJJITHelper;
 				SDKROOT = iphoneos;
@@ -886,7 +897,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
-				CURRENT_PROJECT_VERSION = 1.7;
+				CURRENT_PROJECT_VERSION = 1.8;
 				EX_ENABLE_EXTENSION_POINT_GENERATION = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = JITIntegration/Helper/Info.plist;
@@ -895,7 +906,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.7;
+				MARKETING_VERSION = 1.8;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(POCKETJ_HOST_BUNDLE_ID).JITHelper";
 				PRODUCT_NAME = PocketJJITHelper;
 				SDKROOT = iphoneos;

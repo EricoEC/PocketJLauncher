@@ -10,6 +10,7 @@
 #import "LauncherPrefManageJREViewController.h"
 #import "ModernUITheme.h"
 #import "PocketJCommunity.h"
+#import "PocketJSourceRegistry.h"
 #import "PocketJUpdateChecker.h"
 #import "PocketJUpdatePrompt.h"
 #import "PocketJBackgroundSettingsViewController.h"
@@ -264,6 +265,28 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
                              key:@"community_telegram"] mutableCopy];
     telegramGroup[@"group"] = @"telegram";
 
+    NSMutableDictionary *downloadSource =
+        [[self item:@"source"
+             section:@"network"
+                type:ModernSettingTypePicker
+                icon:@"arrow.up.arrow.down.circle"] mutableCopy];
+    downloadSource[@"title"] = localize(@"下载源", nil);
+    downloadSource[@"detail"] = localize(@"自动模式会实测各镜像的延迟与速度并排序，官方模式只走官方地址。", nil);
+    downloadSource[@"values"] = @[@"automatic", @"official", @"mirror"];
+    downloadSource[@"labels"] = @[
+        localize(@"自动（测速选择）", nil),
+        localize(@"仅官方源", nil),
+        localize(@"仅镜像源", nil),
+    ];
+
+    NSMutableDictionary *retestSource =
+        [[self item:@"retest_source"
+             section:@"network"
+                type:ModernSettingTypeAction
+                icon:@"speedometer"] mutableCopy];
+    retestSource[@"title"] = localize(@"重新测速", nil);
+    retestSource[@"action"] = @"retestSource";
+
     self.sections = @[
         @{
             @"title": localize(@"运行环境", nil),
@@ -272,6 +295,14 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
                 [self fixedItemWithTitle:@"JIT" value:@"" type:ModernSettingTypeCapability icon:@"bolt.fill" key:@"jit"],
                 [self fixedItemWithTitle:localize(@"扩展虚拟地址空间", nil) value:@"" type:ModernSettingTypeCapability icon:@"memorychip" key:@"extendedVA"],
                 [self fixedItemWithTitle:localize(@"更高内存上限", nil) value:@"" type:ModernSettingTypeCapability icon:@"gauge.with.dots.needle.67percent" key:@"memoryLimit"],
+            ],
+        },
+        @{
+            @"title": localize(@"网络", nil),
+            @"footer": localize(@"内置源集合经过实测校验，不会使用任意外链地址。", nil),
+            @"items": @[
+                downloadSource,
+                retestSource,
             ],
         },
         @{
@@ -400,9 +431,16 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
 }
 
 - (NSString *)detailForItem:(NSDictionary *)item {
+    NSString *key = item[@"key"];
+    // The source row reports the measured result, so it must not use the
+    // static description.
+    if ([key isEqualToString:@"source"] && [item[@"section"] isEqualToString:@"network"]) {
+        return [NSString stringWithFormat:@"%@ · %@",
+            localize(@"自动模式会实测各镜像的延迟与速度并排序，官方模式只走官方地址。", nil),
+            PocketJSourceRegistry.shared.summary];
+    }
     NSString *explicitDetail = item[@"detail"];
     if (explicitDetail.length) return explicitDetail;
-    NSString *key = item[@"key"];
     if (!key.length) return nil;
     NSString *localizationKey =
         [NSString stringWithFormat:@"preference.detail.%@", key];
@@ -1147,6 +1185,22 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
             } else {
                 showDialog(localize(@"检查更新", nil), localize(@"已是最新版本", nil));
             }
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"retestSource"]) {
+        cell.userInteractionEnabled = NO;
+        UIView *previousAccessoryView = cell.accessoryView;
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        [spinner startAnimating];
+        cell.accessoryView = spinner;
+        [PocketJSourceRegistry.shared probeWithCompletion:^{
+            cell.userInteractionEnabled = YES;
+            cell.accessoryView = previousAccessoryView;
+            [self.tableView reloadData];
+            showDialog(localize(@"测速完成", nil), PocketJSourceRegistry.shared.summary);
         }];
         return;
     }

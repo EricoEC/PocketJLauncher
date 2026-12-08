@@ -1,5 +1,6 @@
 import ExtensionFoundation
 import Foundation
+import StikJIT
 import XPC
 
 @available(iOS 26.0, *)
@@ -21,6 +22,46 @@ private final class PocketJJITSession {
 @objc(PocketJJITCoordinator)
 public final class PocketJJITCoordinator: NSObject {
     @MainActor private static var inProgress = false
+
+    private static func mountOnHost(pairingData: Data, directory: String) async throws {
+        try await Task.detached {
+            let manager = FileManager.default
+            let temporary = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: temporary, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+            defer { try? manager.removeItem(at: temporary) }
+            let pairing = temporary.appendingPathComponent("pairing.plist")
+            try pairingData.write(to: pairing, options: .atomic)
+            let root = URL(fileURLWithPath: directory, isDirectory: true)
+            let image = root.appendingPathComponent("Image.dmg").path
+            let paths = DDIPaths(imagePath: image,
+                                 trustcachePath: root.appendingPathComponent("Image.dmg.trustcache").path,
+                                 manifestPath: root.appendingPathComponent("BuildManifest.plist").path)
+            if try !StikJIT.isDDIMounted(pairingFile: pairing) {
+                try StikJIT.mountDDI(pairingFile: pairing, paths: paths) { fraction in
+                    NSLog("[PocketJJIT] host DDI mount progress: %.0f%%", fraction * 100)
+                }
+            }
+            guard try StikJIT.isDDIMounted(pairingFile: pairing) else {
+                throw NSError(domain: "PocketJ.DDI", code: 2, userInfo: [NSLocalizedDescriptionKey: "Mount completed but the device did not report a mounted DDI."])
+            }
+        }.value
+    }
+
+    @objc(mountDDIWithPairingData:directory:completion:)
+    public static func mountDDI(pairingData: Data, directory: String, completion: @escaping (Bool, String) -> Void) {
+        Task { @MainActor in
+            guard !inProgress else { completion(false, "A JIT or DDI request is already in progress."); return }
+            inProgress = true
+            defer { inProgress = false }
+            do {
+                try await mountOnHost(pairingData: pairingData, directory: directory)
+                completion(true, "开发者磁盘映像已挂载。")
+            } catch {
+                completion(false, PocketJJITXPC.errorMessage(error, stage: "host DDI mount"))
+            }
+        }
+    }
 
     @objc(enableJITWithTargetPID:pairingData:prepareDDI:completion:)
     public static func enableJIT(targetPID: Int32, pairingData: Data,
@@ -60,20 +101,10 @@ public final class PocketJJITCoordinator: NSObject {
                         }
                     }
 
-                    stage = "DDI file transfer"
-                    let root = URL(fileURLWithPath: directory, isDirectory: true)
-                    var files: [FileHandle] = []
-                    defer { files.forEach { try? $0.close() } }
-                    for name in PocketJJITXPC.ddiFiles {
-                        files.append(try FileHandle(forReadingFrom: root.appendingPathComponent(name)))
-                    }
-                    request["hasDDI"] = true
-                    request.withUnsafeUnderlyingDictionary { dictionary in
-                        for (name, file) in zip(PocketJJITXPC.ddiFiles, files) {
-                            xpc_dictionary_set_fd(dictionary, name, file.fileDescriptor)
-                        }
-                    }
+                    stage = "host DDI mount"
                     postProgress("正在挂载开发者磁盘映像…")
+                    try await mountOnHost(pairingData: pairingData, directory: directory)
+                    stage = "helper JIT request"
                     response = try await send(request, to: identity)
                 }
                 let success = response["success", as: Bool.self] ?? false
@@ -98,12 +129,10 @@ public final class PocketJJITCoordinator: NSObject {
                 completion(0, "JIT preparation is in progress.")
                 return
             }
+            inProgress = true
+            defer { inProgress = false }
             do {
                 let identity = try await embeddedHelperIdentity()
-                guard !inProgress else {
-                    completion(0, "JIT preparation is in progress.")
-                    return
-                }
                 var request = pairingRequest(pairingData)
                 request["probeDDI"] = true
                 let response = try await send(request, to: identity)
@@ -147,7 +176,9 @@ public final class PocketJJITCoordinator: NSObject {
     @MainActor
     private static func send(_ request: XPCDictionary, to identity: AppExtensionIdentity) async throws -> XPCDictionary {
         let process = try await AppExtensionProcess(configuration: .init(
-            appExtensionIdentity: identity, onInterruption: {}))
+            appExtensionIdentity: identity, onInterruption: {
+                NSLog("[PocketJJIT] Helper process was interrupted during a request.")
+            }))
         let session = try process.makeXPCSession()
         let connection = PocketJJITSession(process: process, session: session)
         defer { withExtendedLifetime(connection) {} }

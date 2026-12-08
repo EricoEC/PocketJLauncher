@@ -150,6 +150,8 @@ add_executable(PocketJLauncher
   input/ControllerInput.m
   input/GyroInput.m
   input/KeyboardInput.m
+  input/PocketJMainThreadGuard.m
+  input/PocketJMainThreadUIKit.m
 
   AccountListViewController.m
   AppDelegate.m
@@ -179,9 +181,13 @@ add_executable(PocketJLauncher
   PocketJDownloadClient.m
   PocketJAddonService.m
   PocketJInstanceContext.m
+  PocketJInstanceVerifier.m
+  PocketJCompatPreflight.m
   PocketJArchiveService.m
   PocketJCrashDiagnostics.m
   PocketJModSearchIndex.m
+  PocketJChineseModSearch.m
+  PocketJModpackImporter.m
   touchcontroller/PocketJTouchController.m
     ModernRootTabBarController.m
     ModernLaunchViewController.m
@@ -191,6 +197,7 @@ add_executable(PocketJLauncher
   PocketJMotion.m
   PocketJCommunity.m
   PocketJDiskImageManager.m
+  PocketJSourceRegistry.m
   PocketJUpdateChecker.m
   PocketJUpdatePrompt.m
   PocketJBackgroundManager.m

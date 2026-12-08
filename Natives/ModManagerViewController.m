@@ -16,6 +16,7 @@
 #import "PocketJAddonVersionPicker.h"
 #import "PocketJInstanceContext.h"
 #import "PocketJModSearchIndex.h"
+#import "PocketJChineseModSearch.h"
 #import "SurfaceViewController.h"
 #include <CommonCrypto/CommonDigest.h>
 
@@ -136,6 +137,9 @@ typedef NS_ENUM(NSInteger, PocketJModSource) {
 @property(nonatomic, strong) UISearchController *searchController;
 @property(nonatomic, strong) NSArray<NSDictionary *> *installedMods;
 @property(nonatomic, strong) NSArray<NSDictionary *> *catalogResults;
+/// Rows resolved through the Chinese name lookup. They stay on top of the
+/// platform results so the user sees the Chinese name first.
+@property(nonatomic, strong) NSArray<NSDictionary *> *chineseCatalogRows;
 @property(nonatomic, strong) NSURLSessionDataTask *searchTask;
 @property(nonatomic) BOOL loading;
 @property(nonatomic) BOOL compatibleOnly;
@@ -478,9 +482,70 @@ typedef NS_ENUM(NSInteger, PocketJModSource) {
 }
 
 - (void)searchCatalog:(NSString *)query {
-    self.catalogQuery=[PocketJModSearchIndex.shared onlineQuery:query installed:self.allInstalledMods ?: @[]];
+    NSString *clean = [query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    // A Chinese query is resolved into the English project name first. The
+    // platform APIs only understand English, so the lookup happens before the
+    // catalog request instead of replacing it.
+    if ([PocketJChineseModSearch containsChinese:clean]) {
+        [self searchChineseCatalog:clean];
+        return;
+    }
+    self.catalogQuery = [PocketJModSearchIndex.shared onlineQuery:clean installed:self.allInstalledMods ?: @[]];
+    self.chineseCatalogRows = @[];
     self.catalogOffset=0; self.catalogHasMore=NO;
     [self fetchCatalogAppend:NO];
+}
+
+- (void)searchChineseCatalog:(NSString *)query {
+    self.loading = YES;
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    [PocketJChineseModSearch.shared translate:query completion:^(NSArray<PJChineseSearchResult *> *results, NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.loading = NO;
+        if (!results.count) {
+            // The service answered nothing: fall back to the English path so
+            // the search box never goes dead.
+            strongSelf.catalogQuery = [PocketJModSearchIndex.shared onlineQuery:query
+                                                                    installed:strongSelf.allInstalledMods ?: @[]];
+            strongSelf.chineseCatalogRows = @[];
+            strongSelf.catalogOffset = 0;
+            strongSelf.catalogHasMore = NO;
+            [strongSelf fetchCatalogAppend:NO];
+            return;
+        }
+        NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+        for (PJChineseSearchResult *result in results) {
+            [rows addObject:@{
+                @"id": [NSString stringWithFormat:@"mcmod:%@", result.identifier],
+                @"title": result.chineseName.length ? result.chineseName : result.englishName,
+                @"description": result.englishName.length
+                    ? [NSString stringWithFormat:@"%@ · %@", result.englishName, result.summary ?: @""]
+                    : (result.summary ?: @""),
+                @"source": @"MC百科",
+                @"compatible": @YES,
+                @"iconURL": @"",
+                @"mcmodURL": result.pageURL ?: @"",
+                @"mcmodKind": result.kind ?: @"class",
+            }];
+        }
+        strongSelf.catalogResults = rows;
+        strongSelf.chineseCatalogRows = rows;
+        strongSelf.catalogOffset = 0;
+        strongSelf.catalogHasMore = NO;
+        [strongSelf.tableView reloadData];
+
+        // The English name is what the platform search understands. Run it as
+        // well so the user can install the mod without leaving the launcher.
+        NSString *english = nil;
+        for (PJChineseSearchResult *result in results) {
+            if (result.englishName.length) { english = result.englishName; break; }
+        }
+        if (!english.length) return;
+        strongSelf.catalogQuery = english;
+        [strongSelf fetchCatalogAppend:NO];
+    }];
 }
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)index {
     if (self.page==PocketJModPageBrowse && index.row+1==self.catalogResults.count && self.catalogHasMore && !self.loading && !self.loadingMore) {
@@ -538,7 +603,7 @@ typedef NS_ENUM(NSInteger, PocketJModSource) {
                 self.catalogHasMore=NO;
                 if (error.code!=NSURLErrorCancelled) showDialog(localize(@"加载失败",nil),error.localizedDescription ?: [NSString stringWithFormat:NSLocalizedString(@"Catalog returned HTTP %ld.",nil),(long)status]);
             } else {
-                self.catalogResults=append ? [(self.catalogResults ?: @[]) arrayByAddingObjectsFromArray:mapped]:mapped;
+                self.catalogResults=append ? [(self.catalogResults ?: @[]) arrayByAddingObjectsFromArray:mapped]:(self.chineseCatalogRows.count ? [self.chineseCatalogRows arrayByAddingObjectsFromArray:mapped] : mapped);
                 self.catalogHasMore=mapped.count==50 && (!total || offset+mapped.count<total);
             }
             [self.tableView reloadData];
@@ -858,7 +923,20 @@ typedef NS_ENUM(NSInteger, PocketJModSource) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)openExternalLink:(NSString *)link {
+    NSURL *url = [NSURL URLWithString:link];
+    if (!url) return;
+    openLink(self, url);
+}
+
 - (void)showProject:(NSDictionary *)item sourceView:(UIView *)sourceView {
+    // MC百科 rows have no platform project behind them. Open the page so the
+    // user can read the description and download the file by hand.
+    NSString *mcmodURL = item[@"mcmodURL"];
+    if (mcmodURL.length) {
+        [self openExternalLink:mcmodURL];
+        return;
+    }
     BOOL compatible = [item[@"compatible"] boolValue];
     NSString *message = compatible ? item[@"description"] :
         localize(@"该模组与当前 Minecraft 版本或加载器不匹配，仍可继续查看并安装。", nil);

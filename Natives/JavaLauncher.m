@@ -14,6 +14,8 @@
 
 #import "ios_uikit_bridge.h"
 #import "JavaLauncher.h"
+#import "PocketJCompatPreflight.h"
+#import "PocketJInstanceVerifier.h"
 
 // Minecraft 26.x may select LWJGL's GLFW_NO_API path, which bypasses
 // pocketjInitOpenGL()/vk_init(). Install the Metal source hook before Java starts
@@ -95,6 +97,28 @@ static NSString *PocketJConfigureModernForgeGameRoot(NSString *versionID) {
     }
     PocketJSetEnv("POCKETJ_GAME_DIR", realRoot.UTF8String, 1);
     return realRoot;
+}
+
+static NSString *PocketJURISafeGameRoot(NSString *path) {
+    if (!path.length) return path;
+    const char *homeValue = PocketJGetEnv("POCKETJ_HOME");
+    if (!homeValue) return path;
+    NSString *alias = [@(homeValue) stringByAppendingPathComponent:@".pocketj-loader-runtime"];
+    NSString *target = [fm destinationOfSymbolicLinkAtPath:alias error:nil];
+    if (![target isEqualToString:path]) {
+        if ([[fm attributesOfItemAtPath:alias error:nil].fileType
+                isEqualToString:NSFileTypeSymbolicLink]) {
+            [fm removeItemAtPath:alias error:nil];
+        }
+        if (![fm fileExistsAtPath:alias]) {
+            [fm createSymbolicLinkAtPath:alias withDestinationPath:path error:nil];
+        }
+    }
+    if ([[fm destinationOfSymbolicLinkAtPath:alias error:nil]
+            isEqualToString:path]) {
+        return alias;
+    }
+    return path;
 }
 
 static NSString *PocketJConfigureModernForgeInstanceRoot(NSString *versionID,
@@ -337,12 +361,13 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     BOOL launchJar = NO;
     NSString *gameDir;
     NSString *defaultJRETag;
+    NSString *minecraftVersion = nil;
     NSCAssert(launchTarget, @"Unexpected nil launchTarget");
     if ([launchTarget isKindOfClass:NSDictionary.class]) {
         // Keep automatic selection identical to the instance editor. Mojang's
         // metadata is authoritative when present; custom loader manifests may
         // omit it, so fall back to the instance's underlying Minecraft version.
-        NSString *minecraftVersion = PLProfiles.current.selectedProfile[@"pocketjMinecraftVersion"];
+        minecraftVersion = PLProfiles.current.selectedProfile[@"pocketjMinecraftVersion"];
         if (!minecraftVersion.length) minecraftVersion = launchTarget[@"id"];
         PocketJConfigureModernForgeGameRoot(launchTarget[@"id"]);
         int automaticJavaVersion = PocketJRequiredJavaVersionForMinecraft(minecraftVersion);
@@ -491,6 +516,14 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         // iOS native address space during binary patching. Installers do not
         // need a game-sized code cache.
         margv[++margc] = "-XX:ReservedCodeCacheSize=64M";
+        // The installer refuses to start without a launcher_profiles.json in
+        // the target directory and reports "you need to run the launcher
+        // first". Write the skeleton before the JVM starts.
+        NSError *profilesError = nil;
+        if (![PocketJInstanceVerifier ensureLauncherProfilesInDirectory:gameDir error:&profilesError]) {
+            NSLog(@"[Loader Installer] Could not write launcher_profiles.json: %@",
+                profilesError.localizedDescription);
+        }
     }
     margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@/Frameworks", NSBundle.mainBundle.bundlePath].UTF8String;
     margv[++margc] = [NSString stringWithFormat:@"-Duser.dir=%@", gameDir].UTF8String;
@@ -507,6 +540,19 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     margv[++margc] = "-Dorg.lwjgl.sdl.libname=SDL3";
     //margv[++margc] = "-Dorg.lwjgl.util.NoChecks=true";
     margv[++margc] = "-Dlog4j2.formatMsgNoLookups=true";
+    // JNA extracts its native dispatch library into a temporary file. iOS
+    // refuses to load that unsigned file, so the extraction is disabled and
+    // JNA reports the missing library instead. The game already treats the
+    // hardware information as optional.
+    margv[++margc] = "-Djna.noclasspath=true";
+    // Sodium refuses to start when the active LWJGL version is not the one it
+    // expects, and it has no way to accept a different build. The launcher
+    // disables that single check so the mod keeps working.
+    if ([PocketJCompatPreflight needsSodiumLWJGLBypassInGameDirectory:gameDir
+                                                        minecraftVersion:minecraftVersion ?: @""]) {
+        margv[++margc] = "-Dsodium.checks.issue2561=false";
+        NSLog(@"[Compat] Disabled the Sodium LWJGL version check for this launch.");
+    }
     NSString *touchMode=PLProfiles.current.selectedProfile[@"pocketjTouchController"];
     unsetenv("TOUCH_CONTROLLER_PROXY"); unsetenv("TOUCH_CONTROLLER_PROXY_SOCKET");
     if (!launchJar && [touchMode isEqual:@"native"]) setenv("TOUCH_CONTROLLER_PROXY_SOCKET","/tmp/touchcontroller.sock",1);
@@ -568,7 +614,9 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     }
 
     // Setup Caciocavallo
-    margv[++margc] = "-Djava.awt.headless=false";
+    // The loader installer runs headless. It only needs a terminal, and the
+    // AWT stack is not available on iOS.
+    margv[++margc] = isLoaderInstaller ? "-Djava.awt.headless=true" : "-Djava.awt.headless=false";
     margv[++margc] = "-Dcacio.font.fontmanager=sun.awt.X11FontManager";
     margv[++margc] = "-Dcacio.font.fontscaler=sun.font.FreetypeFontScaler";
     margv[++margc] = [NSString stringWithFormat:@"-Dcacio.managed.screensize=%dx%d", width, height].UTF8String;
@@ -675,6 +723,17 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         margv[++margc] = [launchTarget[@"id"] UTF8String];
     } else {
         margv[++margc] = [launchTarget UTF8String];
+    }
+    if (isLoaderInstaller) {
+        // Install the loader without its Swing window. The installer writes
+        // versions/ and libraries/ into the target and exits with a status
+        // code, which is what the verification step inspects afterwards.
+        // The target uses a URI-safe alias because the default path contains
+        // a space, which the installer turns into an invalid URI.
+        NSString *installTarget = PocketJURISafeGameRoot(gameDir);
+        margv[++margc] = "--installClient";
+        margv[++margc] = [installTarget UTF8String];
+        NSLog(@"[Loader Installer] Running headless install into %@", installTarget);
     }
     //margv[++margc] = "ghidra.GhidraRun";
 

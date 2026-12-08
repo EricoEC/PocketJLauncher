@@ -27,6 +27,7 @@ static NSString *localize(NSString *key, id unused) {
 @interface FooterFixture : NSObject
 @property NSInteger selectedControlMode;
 @property NSArray<NSString *> *prefSections;
+@property BOOL touchRulesExpanded;
 @end
 @implementation FooterFixture
 ${delegates}
@@ -34,6 +35,8 @@ ${delegates}
 int main(void) { @autoreleasepool {
     FooterFixture *fixture = [FooterFixture new];
     fixture.prefSections = @[@"key_layout_editor", @"game_mappings", @"menu_mappings", @"controller_style"];
+    // The expanded touch rules are the state the footer is written for.
+    fixture.touchRulesExpanded = YES;
     // Repeated switching catches a footer left behind from the other mode.
     for (int pass = 0; pass < 8; pass++) {
         fixture.selectedControlMode = pass % 2;
@@ -44,9 +47,16 @@ int main(void) { @autoreleasepool {
                 NSLog(@"FAIL: hidden section %ld still supplies text", (long)section);
                 return 1;
             }
-            CGFloat expected = text.length ? UITableViewAutomaticDimension : 0.01;
-            if ([fixture tableView:nil heightForFooterInSection:section] != expected ||
-                [fixture tableView:nil estimatedHeightForFooterInSection:section] != expected) {
+            // The exact height is automatic while the estimate uses a fixed
+            // row height. Both must agree about whether the footer has text.
+            CGFloat height = [fixture tableView:nil heightForFooterInSection:section];
+            CGFloat estimate = [fixture tableView:nil estimatedHeightForFooterInSection:section];
+            if (text.length) {
+                if (height != UITableViewAutomaticDimension || estimate <= 0) {
+                    NSLog(@"FAIL: footer title and sizing disagree");
+                    return 1;
+                }
+            } else if (height != 0.01 || estimate != 0.01) {
                 NSLog(@"FAIL: footer title and sizing disagree");
                 return 1;
             }

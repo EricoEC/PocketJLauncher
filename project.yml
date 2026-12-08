@@ -70,8 +70,6 @@ targets:
       - path: JITIntegration/Host/PocketJJITExtensionPoint.swift.in
         buildPhase: sources
       - path: JITIntegration/Host/PocketJJITCoordinator.swift
-      - path: Vendor/StikJIT/Sources/DeveloperDiskImageService.swift
-      - path: Vendor/StikJIT/Sources/StikJITError.swift
     buildRules:
       - name: Generate JIT host extension point
         filePattern: "*.swift.in"
@@ -86,6 +84,8 @@ targets:
           /usr/bin/sed "s/__POCKETJ_HOST_BUNDLE_ID__/$POCKETJ_HOST_BUNDLE_ID/g" "$INPUT_FILE_PATH" > "$SCRIPT_OUTPUT_FILE_0"
     dependencies:
       - sdk: ExtensionFoundation.framework
+      - target: StikJIT
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(POCKETJ_HOST_BUNDLE_ID).JITCoordinator"
@@ -158,8 +158,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(POCKETJ_HOST_BUNDLE_ID).JITHelper"
         PRODUCT_NAME: PocketJJITHelper
-        MARKETING_VERSION: "1.7"
-        CURRENT_PROJECT_VERSION: "1.7"
+        MARKETING_VERSION: "1.8"
+        CURRENT_PROJECT_VERSION: "1.8"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: JITIntegration/Helper/Info.plist
         EX_ENABLE_EXTENSION_POINT_GENERATION: YES

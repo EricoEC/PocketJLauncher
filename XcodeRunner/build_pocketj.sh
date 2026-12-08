@@ -150,6 +150,8 @@ cp -p "${PAIRING_SOURCE}/THIRD-PARTY-NOTICES.txt" \
   "${PRODUCT_APP}/PocketJPairing-THIRD-PARTY-NOTICES.txt"
 rsync -a --delete "${COORDINATOR_FRAMEWORK}/" \
   "${PRODUCT_APP}/Frameworks/PocketJJITCoordinator.framework/"
+rsync -a --delete "${BUILT_PRODUCTS_DIR}/StikJIT.framework/" \
+  "${PRODUCT_APP}/Frameworks/StikJIT.framework/"
 rsync -a --delete "${JIT_HELPER}/" \
   "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex/"
 
@@ -169,6 +171,11 @@ SIGN_IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:--}"
 /usr/bin/xattr -cr "${PRODUCT_APP}"
 find "${PRODUCT_APP}" -type f | while IFS= read -r ITEM; do
   if file "${ITEM}" | /usr/bin/grep -q "Mach-O"; then
+    # Keep the Xcode-signed helper executable intact until its bundle is
+    # re-signed below; signing the bare executable would discard entitlements.
+    if [[ "${ITEM}" == "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex/PocketJJITHelper" ]]; then
+      continue
+    fi
     # File Provider can reattach metadata while the generated app is scanned.
     # Clear the binary and its containing directories immediately before signing.
     SIGN_PATH="${ITEM}"
@@ -186,13 +193,16 @@ done
 /usr/bin/xattr -cr "${PRODUCT_APP}/Frameworks/PocketJJITCoordinator.framework"
 /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --timestamp=none \
   "${PRODUCT_APP}/Frameworks/PocketJJITCoordinator.framework"
+/usr/bin/xattr -cr "${PRODUCT_APP}/Frameworks/StikJIT.framework"
+/usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --timestamp=none \
+  "${PRODUCT_APP}/Frameworks/StikJIT.framework"
 if [[ -d "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex/Frameworks/StikJIT.framework" ]]; then
   /usr/bin/xattr -cr "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex/Frameworks/StikJIT.framework"
   /usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --timestamp=none \
     "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex/Frameworks/StikJIT.framework"
 fi
 /usr/bin/xattr -cr "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex"
-/usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --timestamp=none \
+/usr/bin/codesign --force --sign "${SIGN_IDENTITY}" --preserve-metadata=entitlements --timestamp=none \
   "${PRODUCT_APP}/Extensions/PocketJJITHelper.appex"
 
 echo "PocketJ Launcher engine embedded into ${PRODUCT_APP}"

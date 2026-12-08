@@ -7,6 +7,7 @@
 #import "LauncherNavigationController.h"
 #import "LauncherPreferences.h"
 #import "ModernUITheme.h"
+#import "PocketJSourceRegistry.h"
 #import "PocketJCommunity.h"
 #import "PocketJMotion.h"
 #import "PocketJUpdateChecker.h"
@@ -49,6 +50,9 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // Measure the built-in mirrors in the background so the first download
+    // already knows which host is the fastest one.
+    [PocketJSourceRegistry.shared warmUpIfNeeded];
     self.title = localize(@"启动", nil);
     [ModernUITheme styleController:self];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;

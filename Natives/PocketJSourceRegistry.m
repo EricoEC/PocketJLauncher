@@ -1,0 +1,400 @@
+#include "PocketJEnvironment.h"
+#import "LauncherPreferences.h"
+#import "PocketJSourceRegistry.h"
+
+#if __has_include("CurseForgeSecrets.local.h")
+#import "CurseForgeSecrets.local.h"
+#else
+#import "CurseForgeSecrets.sample.h"
+#endif
+
+/// The upstream CurseForge API rejects anonymous requests, so the probe has to
+/// carry the same key the rest of the launcher uses.
+static NSDictionary<NSString *, NSString *> *PocketJCurseForgeProbeHeaders(void) {
+    if (!POCKETJ_CURSEFORGE_API_KEY.length) return @{};
+    return @{@"x-api-key": POCKETJ_CURSEFORGE_API_KEY};
+}
+
+static NSString *const PocketJSourceModeKey = @"network.source";
+static NSString *const PocketJSourceRankKey = @"pocketj.source.rank";
+static NSString *const PocketJSourceRankDateKey = @"pocketj.source.rankDate";
+static const NSTimeInterval PocketJSourceRankLifetime = 6 * 60 * 60;
+static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
+
+@interface PJSourceEndpoint ()
+- (instancetype)initWithIdentifier:(NSString *)identifier
+                        displayName:(NSString *)displayName
+                       officialBase:(NSString *)officialBase
+                        mirrorBases:(NSArray<NSString *> *)mirrorBases
+                          probePath:(NSString *)probePath
+                       probeHeaders:(nullable NSDictionary<NSString *, NSString *> *)probeHeaders;
+@end
+
+@implementation PJSourceEndpoint
+
+- (instancetype)initWithIdentifier:(NSString *)identifier
+                        displayName:(NSString *)displayName
+                       officialBase:(NSString *)officialBase
+                        mirrorBases:(NSArray<NSString *> *)mirrorBases
+                          probePath:(NSString *)probePath
+                       probeHeaders:(NSDictionary<NSString *, NSString *> *)probeHeaders {
+    if ((self = [super init])) {
+        _identifier = [identifier copy];
+        _displayName = [displayName copy];
+        _officialBase = [officialBase copy];
+        _mirrorBases = [mirrorBases copy];
+        _probePath = [probePath copy];
+        _probeHeaders = [probeHeaders copy] ?: @{};
+    }
+    return self;
+}
+
+- (NSArray<NSString *> *)allBases {
+    NSMutableArray<NSString *> *bases = [NSMutableArray arrayWithObject:self.officialBase];
+    [bases addObjectsFromArray:self.mirrorBases];
+    return bases;
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<PJSourceEndpoint %@ %@>", self.identifier, self.displayName];
+}
+
+@end
+
+@interface PocketJSourceRegistry ()
+/// identifier -> ordered base URLs measured fastest first.
+@property(nonatomic, copy) NSDictionary<NSString *, NSArray<NSString *> *> *ranking;
+/// identifier -> base -> bytes per second.
+@property(nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *throughput;
+@property(nonatomic) BOOL probing;
+@end
+
+@implementation PocketJSourceRegistry
+
++ (instancetype)shared {
+    static PocketJSourceRegistry *registry;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ registry = [PocketJSourceRegistry new]; });
+    return registry;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _ranking = @{};
+        _throughput = @{};
+        [self loadCachedRanking];
+    }
+    return self;
+}
+
+#pragma mark - Built-in matrix
+
++ (NSArray<PJSourceEndpoint *> *)builtInEndpoints {
+    static NSArray<PJSourceEndpoint *> *endpoints;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *bmcl = @"https://bmclapi2.bangbang93.com";
+        NSString *mcim = @"https://mod.mcimirror.top";
+        // Every base below was probed against the live service. BMCLAPI
+        // answers with a redirect to its own CDN, which NSURLSession follows.
+        endpoints = @[
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-meta"
+                                             displayName:@"Minecraft 版本元数据"
+                                            officialBase:@"https://piston-meta.mojang.com"
+                                             mirrorBases:@[bmcl]
+                                               probePath:@"mc/game/version_manifest_v2.json"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-libraries"
+                                             displayName:@"Minecraft 运行库"
+                                            officialBase:@"https://libraries.minecraft.net"
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/maven"]]
+                                               probePath:@"com/mojang/brigadier/1.0.18/brigadier-1.0.18.jar"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-assets"
+                                             displayName:@"Minecraft 资源文件"
+                                            officialBase:@"https://resources.download.minecraft.net"
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/assets"]]
+                                               probePath:@"b6/b62ca8ec10d07e6bf5ac8dae0c8c1d2e6a1e3356"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-forge"
+                                             displayName:@"Forge"
+                                            officialBase:@"https://maven.minecraftforge.net"
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/maven"]]
+                                               probePath:@"net/minecraftforge/forge/1.20.1-47.4.20/forge-1.20.1-47.4.20-universal.jar"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-neoforge"
+                                             displayName:@"NeoForge"
+                                            officialBase:@"https://maven.neoforged.net/releases"
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/maven"]]
+                                               probePath:@"net/neoforged/neoforge/maven-metadata.xml"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-fabric-meta"
+                                             displayName:@"Fabric 元数据"
+                                            officialBase:@"https://meta.fabricmc.net"
+                                             mirrorBases:@[]
+                                               probePath:@"v2/versions"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-fabric-maven"
+                                             displayName:@"Fabric 运行库"
+                                            officialBase:@"https://maven.fabricmc.net"
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/maven"]]
+                                               probePath:@"net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"minecraft-quilt-meta"
+                                             displayName:@"Quilt 元数据"
+                                            officialBase:@"https://meta.quiltmc.org"
+                                             mirrorBases:@[]
+                                               probePath:@"v3/versions"
+                                            probeHeaders:nil],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"curseforge"
+                                             displayName:@"CurseForge"
+                                            officialBase:@"https://api.curseforge.com"
+                                             mirrorBases:@[[mcim stringByAppendingString:@"/curseforge"]]
+                                               probePath:@"v1/mods/306612"
+                                            probeHeaders:PocketJCurseForgeProbeHeaders()],
+            [[PJSourceEndpoint alloc] initWithIdentifier:@"modrinth"
+                                             displayName:@"Modrinth"
+                                            officialBase:@"https://api.modrinth.com"
+                                             mirrorBases:@[[mcim stringByAppendingString:@"/modrinth"]]
+                                               probePath:@"v2/project/sodium"
+                                            probeHeaders:nil],
+        ];
+    });
+    return endpoints;
+}
+
+- (NSArray<PJSourceEndpoint *> *)endpoints {
+    return [PocketJSourceRegistry builtInEndpoints];
+}
+
+#pragma mark - Mode
+
+- (PJSourceMode)mode {
+    NSString *value = [getPrefObject(PocketJSourceModeKey) isKindOfClass:NSString.class]
+        ? getPrefObject(PocketJSourceModeKey) : nil;
+    if ([value isEqualToString:@"official"]) return PJSourceModeOfficial;
+    if ([value isEqualToString:@"mirror"]) return PJSourceModeMirror;
+    return PJSourceModeAutomatic;
+}
+
+- (void)setMode:(PJSourceMode)mode {
+    NSString *value = mode == PJSourceModeOfficial ? @"official"
+        : mode == PJSourceModeMirror ? @"mirror" : @"automatic";
+    setPrefObject(PocketJSourceModeKey, value);
+    [self loadCachedRanking];
+}
+
+#pragma mark - Ranking cache
+
+- (void)loadCachedRanking {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *stored = [defaults dictionaryForKey:PocketJSourceRankKey];
+    NSTimeInterval stamp = [defaults doubleForKey:PocketJSourceRankDateKey];
+    BOOL fresh = stamp > 0 && [[NSDate date] timeIntervalSince1970] - stamp < PocketJSourceRankLifetime;
+    if (fresh && stored.count) {
+        self.ranking = stored;
+        return;
+    }
+    // A stale or missing ranking keeps the built-in order: upstream first,
+    // then the mirrors in the order they are declared.
+    NSMutableDictionary *fallback = [NSMutableDictionary dictionary];
+    NSMutableDictionary *speed = [NSMutableDictionary dictionary];
+    for (PJSourceEndpoint *endpoint in self.endpoints) {
+        fallback[endpoint.identifier] = endpoint.allBases;
+        speed[endpoint.identifier] = @{};
+    }
+    self.ranking = fallback;
+    self.throughput = speed;
+}
+
+- (void)saveRanking {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:self.ranking forKey:PocketJSourceRankKey];
+    [defaults setDouble:[NSDate date].timeIntervalSince1970 forKey:PocketJSourceRankDateKey];
+}
+
+#pragma mark - Candidates
+
+- (NSArray<NSString *> *)candidateBasesFor:(NSString *)identifier {
+    PJSourceEndpoint *endpoint = nil;
+    for (PJSourceEndpoint *candidate in self.endpoints) {
+        if ([candidate.identifier isEqualToString:identifier]) {
+            endpoint = candidate;
+            break;
+        }
+    }
+    if (!endpoint) return @[];
+
+    NSArray<NSString *> *measured = self.ranking[identifier];
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    if (self.mode == PJSourceModeOfficial) {
+        [ordered addObject:endpoint.officialBase];
+        return ordered;
+    }
+
+    if (self.mode == PJSourceModeMirror) {
+        for (NSString *base in endpoint.mirrorBases) {
+            if (measured.count && ![measured containsObject:base]) continue;
+            [ordered addObject:base];
+        }
+        if (!ordered.count) [ordered addObject:endpoint.officialBase];
+        return ordered;
+    }
+
+    // Automatic: keep the measured order, upstream included.
+    if (measured.count) {
+        for (NSString *base in measured) {
+            if ([ordered containsObject:base]) continue;
+            [ordered addObject:base];
+        }
+    }
+    for (NSString *base in endpoint.allBases) {
+        if (![ordered containsObject:base]) [ordered addObject:base];
+    }
+    return ordered;
+}
+
+- (NSURL *)urlFor:(NSString *)identifier path:(NSString *)path {
+    if (!path.length) return nil;
+    NSString *clean = path;
+    while ([clean hasPrefix:@"/"]) clean = [clean substringFromIndex:1];
+    for (NSString *base in [self candidateBasesFor:identifier]) {
+        NSString *joined = [NSString stringWithFormat:@"%@/%@", base, clean];
+        NSURL *url = [NSURL URLWithString:joined];
+        if (url) return url;
+    }
+    return nil;
+}
+
+- (double)measuredThroughputForBase:(NSString *)base identifier:(NSString *)identifier {
+    return [self.throughput[identifier][base] doubleValue];
+}
+
+#pragma mark - Probing
+
+- (void)warmUpIfNeeded {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSTimeInterval stamp = [defaults doubleForKey:PocketJSourceRankDateKey];
+    if (stamp > 0 && [[NSDate date] timeIntervalSince1970] - stamp < PocketJSourceRankLifetime) return;
+    if (self.probing) return;
+    [self probeWithCompletion:nil];
+}
+
+- (void)probeWithCompletion:(void (^)(void))completion {
+    if (self.probing) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+        return;
+    }
+    self.probing = YES;
+    // One group per endpoint, one outer group for the whole run. A single
+    // shared group would let the outer notification race the per-endpoint
+    // ones and publish an empty ranking.
+    dispatch_group_t outer = dispatch_group_create();
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *ranking = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *speed = [NSMutableDictionary dictionary];
+
+    for (PJSourceEndpoint *endpoint in self.endpoints) {
+        dispatch_group_enter(outer);
+        dispatch_group_t group = dispatch_group_create();
+        NSMutableDictionary<NSString *, NSNumber *> *endpointSpeed = [NSMutableDictionary dictionary];
+        NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+        NSLock *lock = [NSLock new];
+        for (NSString *base in endpoint.allBases) {
+            dispatch_group_enter(group);
+            [self probeBase:base
+                        path:endpoint.probePath
+                     headers:endpoint.probeHeaders
+                  completion:^(double bytesPerSecond) {
+                if (bytesPerSecond > 0) {
+                    [lock lock];
+                    [endpointSpeed setObject:@(bytesPerSecond) forKey:base];
+                    [results addObject:@{@"base": base, @"score": @(bytesPerSecond)}];
+                    [lock unlock];
+                }
+                dispatch_group_leave(group);
+            }];
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            [results sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [b[@"score"] compare:a[@"score"]];
+            }];
+            NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+            for (NSDictionary *result in results) [ordered addObject:result[@"base"]];
+            // Candidates that did not answer stay available as a fallback.
+            for (NSString *base in endpoint.allBases) {
+                if (![ordered containsObject:base]) [ordered addObject:base];
+            }
+            ranking[endpoint.identifier] = ordered;
+            speed[endpoint.identifier] = endpointSpeed;
+            dispatch_group_leave(outer);
+        });
+    }
+
+    dispatch_group_notify(outer, dispatch_get_main_queue(), ^{
+        self.ranking = ranking;
+        self.throughput = speed;
+        self.probing = NO;
+        [self saveRanking];
+        NSLog(@"[PocketJ Source] Probe finished for %lu endpoints.", (unsigned long)ranking.count);
+        if (completion) completion();
+    });
+}
+
+- (void)probeBase:(NSString *)base
+              path:(NSString *)path
+           headers:(NSDictionary<NSString *, NSString *> *)headers
+        completion:(void (^)(double))completion {
+    NSString *joined = [NSString stringWithFormat:@"%@/%@", base, path];
+    NSURL *url = [NSURL URLWithString:joined];
+    if (!url) {
+        completion(0);
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:PocketJSourceProbeTimeout];
+    // A ranged request keeps the measurement cheap while still exercising the
+    // transfer path instead of only the TLS handshake.
+    [request setValue:@"bytes=0-65535" forHTTPHeaderField:@"Range"];
+    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+        [request setValue:value forHTTPHeaderField:key];
+    }];
+    NSTimeInterval start = [NSDate date].timeIntervalSince1970;
+    [[NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+                ? [(NSHTTPURLResponse *)response statusCode] : 0;
+            if (error || !data.length || (status != 200 && status != 206)) {
+                completion(0);
+                return;
+            }
+            double elapsed = MAX(0.01, [NSDate date].timeIntervalSince1970 - start);
+            completion(data.length / elapsed);
+        }] resume];
+}
+
+#pragma mark - Summary
+
+- (NSString *)summary {
+    switch (self.mode) {
+        case PJSourceModeOfficial:
+            return @"官方源";
+        case PJSourceModeMirror:
+            return @"镜像源（自动测速）";
+        case PJSourceModeAutomatic:
+        default:
+            break;
+    }
+    PJSourceEndpoint *endpoint = self.endpoints.firstObject;
+    NSArray<NSString *> *ordered = [self candidateBasesFor:endpoint.identifier];
+    NSString *best = ordered.firstObject;
+    if (!best.length) return @"自动（未测速）";
+    NSURL *url = [NSURL URLWithString:best];
+    NSString *host = url.host ?: best;
+    double speed = [self measuredThroughputForBase:best identifier:endpoint.identifier];
+    if (speed > 0) {
+        return [NSString stringWithFormat:@"自动 · %@ · %.1f MB/s", host, speed / 1048576.0];
+    }
+    return [NSString stringWithFormat:@"自动 · %@", host];
+}
+
+@end
