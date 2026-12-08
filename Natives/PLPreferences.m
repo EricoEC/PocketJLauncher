@@ -90,6 +90,13 @@
         defaults[@"network"] = @{
             @"source": @"automatic"
         }.mutableCopy;
+        // The star prompt state never leaves the device.
+        defaults[@"star"] = @{
+            @"pending": @NO,
+            @"dismissed": @NO,
+            @"shown": @0,
+            @"sessionStart": @0
+        }.mutableCopy;
         defaults[@"debug"] = @{
             @"debug_always_attached_jit": @NO,
             @"debug_skip_wait_jit": @NO,

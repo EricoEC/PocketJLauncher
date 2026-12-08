@@ -7,6 +7,13 @@
 
 typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
 
+/// The result of checking an access token against the Minecraft service.
+typedef NS_ENUM(NSInteger, PJTokenValidation) {
+    PJTokenValidationRejected = 0,
+    PJTokenValidationValid = 1,
+    PJTokenValidationUnreachable = 2,
+};
+
 @implementation MicrosoftAuthenticator
 
 - (void)acquireAccessToken:(NSString *)authcode refresh:(BOOL)refresh callback:(Callback)callback {
@@ -301,21 +308,29 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
         // The access token may still work. Microsoft rotates the refresh
         // token, so spending it while the old token is alive can invalidate
         // the account. Check the token before it is thrown away.
-        [self validateAccessToken:accessToken completion:^(BOOL valid) {
-            if (valid) {
-                self.authData[@"accessToken"] = accessToken;
-                self.authData[@"msaRefreshToken"] = refreshToken;
-                if ([self.authData[@"skinTextureURL"] length] == 0) {
-                    // Upgrade older saved accounts by fetching the official
-                    // Minecraft skin texture.
-                    [self checkMCProfile:accessToken callback:callback];
-                    return;
-                }
-                [self saveChanges];
+        [self validateAccessToken:accessToken completion:^(PJTokenValidation outcome) {
+            self.authData[@"accessToken"] = accessToken;
+            self.authData[@"msaRefreshToken"] = refreshToken;
+            if (outcome == PJTokenValidationRejected) {
+                [self acquireAccessToken:refreshToken refresh:YES callback:callback];
+                return;
+            }
+            if (outcome == PJTokenValidationUnreachable) {
+                // A transport failure says nothing about the credential. The
+                // token has not expired, so it is kept and the refresh token
+                // is not spent on a guess.
+                NSLog(@"[MicrosoftAuthenticator] Could not validate the token, keeping it.");
                 callback(nil, YES);
                 return;
             }
-            [self acquireAccessToken:refreshToken refresh:YES callback:callback];
+            if ([self.authData[@"skinTextureURL"] length] == 0) {
+                // Upgrade older saved accounts by fetching the official
+                // Minecraft skin texture.
+                [self checkMCProfile:accessToken callback:callback];
+                return;
+            }
+            [self saveChanges];
+            callback(nil, YES);
         }];
         return;
     }
@@ -324,9 +339,13 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
 
 /// Ask Minecraft whether the access token still works. A token that is not
 /// expired can be rejected earlier, for example after a password change.
-- (void)validateAccessToken:(NSString *)accessToken completion:(void (^)(BOOL valid))completion {
+///
+/// A transport failure is not a rejection: the refresh token must not be spent
+/// because a request timed out.
+- (void)validateAccessToken:(NSString *)accessToken
+                 completion:(void (^)(PJTokenValidation outcome))completion {
     if (!accessToken.length) {
-        completion(NO);
+        completion(PJTokenValidationRejected);
         return;
     }
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
@@ -338,19 +357,30 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
             NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
                 ? [(NSHTTPURLResponse *)response statusCode] : 0;
-            BOOL valid = !error && status == 200;
+            PJTokenValidation outcome = PJTokenValidationUnreachable;
+            if (!error) {
+                outcome = status == 200 ? PJTokenValidationValid
+                                        : PJTokenValidationRejected;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(valid);
+                completion(outcome);
             });
         }];
     [task resume];
 }
 
 - (BOOL)saveChanges {
-    BOOL savedToKeychain = [self setAccessToken:self.authData[@"accessToken"] refreshToken:self.authData[@"msaRefreshToken"]];
-    if (!savedToKeychain) {
-        showDialog(localize(@"Error", nil), localize(@"localization.error.keychain_save", nil));
-        return NO;
+    // A metadata-only save carries no token, for example when the account is
+    // marked as needing a new sign-in. Writing the keychain in that case
+    // would fail and raise a dialog for nothing.
+    NSString *accessToken = self.authData[@"accessToken"];
+    NSString *refreshToken = self.authData[@"msaRefreshToken"];
+    if (accessToken.length || refreshToken.length) {
+        BOOL savedToKeychain = [self setAccessToken:accessToken refreshToken:refreshToken];
+        if (!savedToKeychain) {
+            showDialog(localize(@"Error", nil), localize(@"localization.error.keychain_save", nil));
+            return NO;
+        }
     }
     [self.authData removeObjectsForKeys:@[@"accessToken", @"msaRefreshToken"]];
     return [super saveChanges];

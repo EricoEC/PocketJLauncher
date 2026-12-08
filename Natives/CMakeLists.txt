@@ -203,6 +203,7 @@ add_executable(PocketJLauncher
   PocketJDiskImageManager.m
   PocketJSourceRegistry.m
   PocketJUpdateChecker.m
+  PocketJStarPrompt.m
   PocketJUpdatePrompt.m
   PocketJBackgroundManager.m
   PocketJBackgroundSettingsViewController.m

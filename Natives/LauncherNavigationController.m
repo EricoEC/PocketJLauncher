@@ -10,6 +10,7 @@
 #import "LauncherMenuViewController.h"
 #import "LauncherNavigationController.h"
 #import "PocketJInstanceLayout.h"
+#import "PocketJInstanceVerifier.h"
 #import "PocketJSharedResources.h"
 #import "LauncherPreferences.h"
 #import "installer/FabricUtils.h"
@@ -890,6 +891,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         // instance that still keeps its own copy is migrated once, before the
         // files are used. A failed migration leaves the instance as it was.
         [self migrateSelectedInstanceToSharedResources];
+        [self repairSelectedInstanceComponents];
         [downloadTask downloadVersion:object];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.task != downloadTask || downloadTask.progress.cancelled) {
@@ -902,6 +904,45 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 context:ProgressObserverContext];
         });
     });
+}
+
+/// Fill in the components of the selected instance from its version folders.
+///
+/// An instance that was imported before the loader was stored correctly still
+/// says vanilla. The version folders know better, so the profile is repaired
+/// once at launch. A loader the profile already names is never overridden.
+- (void)repairSelectedInstanceComponents {
+    NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
+    if (!profile) return;
+    NSString *declared = profile[@"pocketjLoader"];
+    NSString *declaredVersion = profile[@"pocketjLoaderVersion"];
+    if (declared.length && ![declared isEqualToString:@"vanilla"] &&
+        declaredVersion.length) {
+        return;
+    }
+    NSString *versionsRoot = [@(PocketJGetEnv("POCKETJ_GAME_DIR"))
+        stringByAppendingPathComponent:@"versions"];
+    NSDictionary *detected = [PocketJInstanceVerifier
+        detectComponentsFromVersionsRoot:versionsRoot];
+    NSString *loader = detected[@"loader"];
+    if (![loader length] || [loader isEqualToString:@"vanilla"]) return;
+    if (![detected[@"loaderVersion"] length]) return;
+    NSLog(@"[Instance] Repairing the components from the version folders: %@ %@",
+        loader, detected[@"loaderVersion"]);
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    values[@"pocketjLoader"] = loader;
+    values[@"pocketjLoaderVersion"] = detected[@"loaderVersion"];
+    if (![profile[@"pocketjMinecraftVersion"] length] &&
+        [detected[@"minecraftVersion"] length]) {
+        values[@"pocketjMinecraftVersion"] = detected[@"minecraftVersion"];
+    }
+    // The instance already contains the loader, so nothing has to be
+    // installed again.
+    values[@"pocketjLoaderInstallPending"] = @NO;
+    [PLProfiles.current updateSelectedProfileWithValues:values];
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:@"LauncherProfilesDidChangeNotification"
+                      object:nil];
 }
 
 /// Move the libraries and the assets of the selected instance into the shared

@@ -571,6 +571,9 @@ $ cmake --build Natives/build --config Release
 | A-10 | 表格删除与数据源不同步 | 改为删数据后整体 reload |
 | A-11 | 每个 cell 都联网取头像 | 缓存 6 小时内不再请求 |
 | A-12 | 启动时刷新会锁住启动页 | 改静默后台刷新，失败只写日志 |
+| A-13 | 旧令牌是 `NSKeyedArchiver` 存的，迁移只认 JSON，导致迁移静默失败、读不到令牌 | 迁移同时支持 JSON 与 keyed archive 两种旧格式 |
+| A-14 | 校验令牌时把网络失败当成「令牌失效」，会白烧掉轮换令牌 | 区分「被服务器拒绝」与「网络不可达」，后者保留令牌 |
+| A-15 | 只有元数据的保存也会去写钥匙串，没有令牌时报错 | 没有令牌时不碰钥匙串 |
 
 **交互**：全部用苹果原生控件，没有改列表外观。
 
@@ -580,9 +583,92 @@ $ cmake --build Natives/build --config Release
 - 下拉：刷新所有临期账户
 - 进入账户页时自动刷新临期账户，只更新行，不弹窗
 
+另外，**已经在磁盘上的实例**不会因为改了导入逻辑就自动变对，所以启动前加了一步修复：
+profile 里没有 loader 而版本目录里有 `1.20.1-forge-47.4.20` 这类目录时，把组件补进 profile
+（已有非 vanilla 的声明不覆盖）。这样老实例也会显示成 Forge。
+
 验收：`node Tests/v18-account-tests.mjs` 覆盖加载器识别、版本目录、JWT 过期时间，并断言
 `abort()` 已移除、令牌走共享存储、刷新前会校验、不再写死 24 小时、钥匙串可读性、
 以及原生滑动与长按菜单都在位。
+
+
+---
+
+## 十、1.9 参考计划：向 PrismLauncher 借什么（本轮不实现）
+
+调查对象：`PrismLauncher/PrismLauncher`（`develop`），核心文件
+`launcher/minecraft/PackProfile.{h,cpp}`、`launcher/minecraft/Component.{h,cpp}`。
+
+### 10.1 实例内的组件模型（优先级最高）
+
+Prism 把「一个实例」拆成一组有序组件，而不是一个 MC 版本加一个加载器：
+
+```cpp
+// Component.h
+bool isEnabled();          bool setEnabled(bool);
+bool canBeDisabled();      bool canBeDisabled() { return isRemovable() && !m_dependencyOnly; }
+bool isMoveable();         void setOrder(int);
+bool isRemovable();        bool isCustomizable();   bool isRevertible();
+bool isVersionChangeable();
+void applyTo(LaunchProfile* profile);
+```
+
+```cpp
+// PackProfile.cpp
+std::shared_ptr<LaunchProfile> PackProfile::getProfile() const {
+    auto profile = std::make_shared<LaunchProfile>();
+    for (const auto& file : d->components)
+        file->applyTo(profile.get());      // 顺序即优先级，后面的覆盖前面的
+    return profile;
+}
+
+// Component.cpp
+void Component::applyTo(LaunchProfile* profile) {
+    if (!isEnabled()) return;             // 停用的组件直接跳过
+    getVersionFile()->applyTo(profile, ...);
+}
+```
+
+**值得抄的点**：
+
+1. `mmc-pack.json` 的 `components` 是**有序**列表，顺序就是层叠顺序；后加入的覆盖先加入的。
+2. 每个组件可**单独停用**，停用的不参与启动；不可删的组件（Minecraft 本体）不能被停用。
+3. 组件可**换版本**、可**删除**、可**自定义**（指到本地文件）、可**回退到基线**。
+4. 组件来源是 meta 索引：Forge、NeoForge、Fabric、Quilt、OptiFine、LiteLoader 都是一个 uid。
+5. 装配结果统一汇成 `LaunchProfile`（类路径、参数、主类），启动器只认这一个结果。
+
+**落到我们这里**：
+
+- `PocketJInstanceLayout` 现在写死的「一个 MC + 一个 loader」要换成组件数组，保留 `enabled` 与 `order` 两个字段。
+- `PocketJInstanceVerifier` 已经能从一个 `1.20.1-forge-47.4.20` 目录认出加载器，可以直接作为组件来源之一。
+- 界面照 Prism：实例 → 版本 → 一张表（名称 / 版本 / 勾选 / 上移下移 / 删除），勾选就是启用停用。
+- 启动装配从「读一个 version json」改为「按顺序合并所有启用的组件」，这与 Minecraft 自己的 `inheritsFrom` 是同一类问题，可以复用现有合并逻辑。
+
+### 10.2 日志分析
+
+Prism 的 `launcher/ui/pages/instance/LogPage` 把日志当结构化数据：按级别着色、可过滤，并带一个
+「分析」按钮，用规则表把常见崩溃翻译成可执行的建议。
+
+我们现在的 `Natives/PocketJCrashDiagnostics.m` 只有 35 行，`analyze:` 基本是占位。
+
+**值得抄的点**：规则表 + 严重度 + 「相关链接」+ 一键操作（例如「把 Java 换成 17」「关掉这个模组」）。
+
+### 10.3 其它值得参考的
+
+| 功能 | Prism 的做法 | 我们的现状 |
+| --- | --- | --- |
+| 每实例记住账户 | 实例可以覆盖全局账户 | 全局只有一个当前账户 |
+| 实例分组/收藏 | 分组文件夹 + 收藏星标 | 只有平铺列表 |
+| 实例启动互斥 | 启动前检查是否已有同实例在跑 | 无 |
+| Java 运行时按版本自动下载 | 缺运行时时直接下载对应 JRE | 只能手动选 |
+| 模组批量更新 | 勾选多个模组一次性更新 | 只能逐个更新 |
+| 实例导入来源标注 | 记录导入格式与版本 | 已写 `.pocketj/install.json` |
+
+### 10.4 排期建议
+
+1. 先做 10.1 的**数据模型**（组件数组 + 启用停用 + 顺序），界面可以先用现有列表加勾选。
+2. 再做 10.2 的日志分析，它直接减少用户来问的次数。
+3. 10.3 里挑「每实例账户」和「实例启动互斥」，这两条最容易做、收益最直接。
 
 
 ---

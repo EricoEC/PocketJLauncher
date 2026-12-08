@@ -2,6 +2,7 @@
 #import "PocketJSymbols.h"
 
 #import "AccountListViewController.h"
+#import "PocketJStarPrompt.h"
 #import "LauncherNavigationController.h"
 #import "LauncherPrefContCfgViewController.h"
 #import "LauncherProfilesViewController.h"
@@ -83,6 +84,9 @@
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self presentPendingAutomaticUpdate];
+    // Offered once the shell is on screen, after a session that reached the
+    // game and lasted long enough.
+    [PocketJStarPrompt presentIfNeededFrom:self];
 }
 
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }

@@ -19,6 +19,7 @@
 #import "MinecraftResourceUtils.h"
 #import "PLProfiles.h"
 #import "PocketJCompatPreflight.h"
+#import "PocketJStarPrompt.h"
 #import "PocketJInstanceVerifier.h"
 #import "SurfaceViewController.h"
 #import "TrackedTextField.h"
@@ -659,6 +660,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (void)startMinecraftLaunch {
+    [PocketJStarPrompt recordSessionStart];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int minVersion = [self.metadata[@"javaVersion"][@"majorVersion"] intValue];
         if (minVersion == 0) {
@@ -666,12 +668,16 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         }
         NSString *accountStorageKey =
             [BaseAuthenticator storageKeyForAuthData:BaseAuthenticator.current.authData];
+        NSDate *startedAt = [NSDate date];
         int code = launchJVM(
             accountStorageKey,
             self.metadata,
             windowWidth, windowHeight,
             minVersion
         );
+        // Only a session that reached the game and lasted long enough counts.
+        [PocketJStarPrompt recordSessionWithDuration:
+            [[NSDate date] timeIntervalSinceDate:startedAt]];
         PocketJGameStartupFinish(self.startupSession, code);
     });
 }

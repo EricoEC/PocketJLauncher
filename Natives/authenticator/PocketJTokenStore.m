@@ -13,6 +13,8 @@ static NSString *PocketJTokenLastFailure;
 @interface PocketJTokenStore ()
 + (NSMutableDictionary *)queryForService:(NSString *)service account:(NSString *)account;
 + (void)removeTokensForService:(NSString *)service account:(NSString *)account;
++ (NSDictionary *)tokensFromLegacyData:(NSData *)data;
++ (NSDictionary *)stringDictionaryFrom:(NSDictionary *)input;
 @end
 
 @implementation PocketJTokenStore
@@ -116,13 +118,52 @@ static NSString *PocketJTokenLastFailure;
         return NO;
     }
     NSData *data = CFBridgingRelease(result);
-    id parsed = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-    if (![parsed isKindOfClass:NSDictionary.class]) return NO;
-    NSDictionary *tokens = parsed;
+    NSDictionary *tokens = [self tokensFromLegacyData:data];
+    if (!tokens.count) return NO;
     if (![self storeTokens:tokens forStorageKey:storageKey]) return NO;
     [self removeTokensForService:serviceName account:legacyKey];
     NSLog(@"[TokenStore] Moved the tokens of %@ to %@.", legacyKey, storageKey);
     return YES;
+}
+
+/// The tokens of an older build were written in two different formats: a JSON
+/// object and an NSKeyedArchiver blob. Both have to be readable, otherwise the
+/// migration silently fails and the account loses its tokens.
++ (NSDictionary *)tokensFromLegacyData:(NSData *)data {
+    if (!data.length) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if ([parsed isKindOfClass:NSDictionary.class]) {
+        return [self stringDictionaryFrom:parsed];
+    }
+    NSError *error = nil;
+    NSSet<Class> *classes = [NSSet setWithObjects:
+        NSDictionary.class, NSMutableDictionary.class, NSString.class, nil];
+    @try {
+        id unarchived = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes
+                                                            fromData:data
+                                                               error:&error];
+        if ([unarchived isKindOfClass:NSDictionary.class]) {
+            return [self stringDictionaryFrom:unarchived];
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[TokenStore] Legacy archive could not be read: %@", exception.reason);
+        return nil;
+    }
+    if (error) {
+        NSLog(@"[TokenStore] Legacy archive could not be read: %@",
+            error.localizedDescription);
+    }
+    return nil;
+}
+
++ (NSDictionary *)stringDictionaryFrom:(NSDictionary *)input {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (id key in input) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        id value = input[key];
+        if ([value isKindOfClass:NSString.class]) result[key] = value;
+    }
+    return result.count ? result : nil;
 }
 
 + (long long)expiryForAccessToken:(NSString *)token fallback:(long long)fallback {
