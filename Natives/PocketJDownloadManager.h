@@ -33,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL cancelled;
 /// Set when the file was fetched successfully.
 @property(nonatomic) BOOL finished;
+/// Reason the last attempt failed. Reported when every source is exhausted,
+/// so the user sees why instead of a generic message.
+@property(nonatomic, strong, nullable) NSError *lastError;
 
 - (instancetype)initWithIdentifier:(NSString *)identifier
                           remoteURL:(NSString *)remoteURL

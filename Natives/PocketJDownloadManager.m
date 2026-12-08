@@ -39,7 +39,29 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 
 #pragma mark -
 
-@interface PocketJDownloadManager ()
+/// One transfer in flight. NSURLSession reports through delegate callbacks, so
+/// the file is written as it arrives instead of being held in memory until the
+/// response finishes. A 200 MB game file used to sit in RAM and report a single
+/// progress jump at the end.
+@interface PJTransfer : NSObject
+@property(nonatomic, strong) PJDownloadRequest *request;
+@property(nonatomic, strong) NSFileHandle *handle;
+@property(nonatomic, copy) NSArray<NSURL *> *candidates;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic) NSUInteger attempt;
+@property(nonatomic, strong) NSURL *url;
+@property(nonatomic) long long written;
+@property(nonatomic) long long total;
+@property(nonatomic) unsigned long long existing;
+/// The server ignored the range request, so the file starts over.
+@property(nonatomic) BOOL restart;
+@property(nonatomic, strong) NSError *error;
+@end
+
+@implementation PJTransfer
+@end
+
+@interface PocketJDownloadManager () <NSURLSessionDataDelegate>
 @property(nonatomic, strong) NSMutableArray<PJDownloadRequest *> *registered;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *progressByIdentifier;
 @property(nonatomic, strong) NSMutableSet<NSString *> *finishedIdentifiers;
@@ -55,6 +77,9 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 @property(nonatomic) BOOL cancelled;
 /// The transfers that are running right now, so they can be paused.
 @property(nonatomic, strong) NSMutableSet<NSURLSessionDataTask *> *tasks;
+/// Running transfers, keyed by task identifier.
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, PJTransfer *> *transfers;
+@property(nonatomic, strong) NSOperationQueue *delegateQueue;
 @end
 
 @implementation PocketJDownloadManager
@@ -75,14 +100,20 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
         _handledIdentifiers = [NSMutableSet set];
         _activeIdentifiers = [NSMutableSet set];
         _tasks = [NSMutableSet set];
+        _transfers = [NSMutableDictionary dictionary];
         _maxConcurrentDownloads = 5;
         _workQueue = dispatch_queue_create("net.pocketj.download", DISPATCH_QUEUE_SERIAL);
+        _delegateQueue = [NSOperationQueue new];
+        _delegateQueue.maxConcurrentOperationCount = 1;
+        _delegateQueue.name = @"net.pocketj.download.delegate";
         NSURLSessionConfiguration *configuration =
             [NSURLSessionConfiguration defaultSessionConfiguration];
         configuration.HTTPMaximumConnectionsPerHost = 6;
         configuration.timeoutIntervalForRequest = 30;
         configuration.timeoutIntervalForResource = 60 * 30;
-        _session = [NSURLSession sessionWithConfiguration:configuration];
+        _session = [NSURLSession sessionWithConfiguration:configuration
+                                                 delegate:self
+                                            delegateQueue:_delegateQueue];
     }
     return self;
 }
@@ -211,7 +242,11 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
     [self.failedIdentifiers removeAllObjects];
     [self.handledIdentifiers removeAllObjects];
     [self.activeIdentifiers removeAllObjects];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (PJDownloadRequest *request in requests) {
+        if (!request.identifier.length) continue;
+        if ([seen containsObject:request.identifier]) continue;
+        [seen addObject:request.identifier];
         [self.registered addObject:request];
         self.progressByIdentifier[request.identifier] = @0;
     }
@@ -242,8 +277,23 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 }
 
 - (void)enqueueRequest:(PJDownloadRequest *)request {
-    BOOL known = [self.registered containsObject:request];
-    if (!known) [self.registered addObject:request];
+    if (!request.identifier.length) return;
+    // Two objects for the same file are one file. Appending both downloaded
+    // it twice and reported the batch finished only after the second copy.
+    PJDownloadRequest *existing = nil;
+    for (PJDownloadRequest *candidate in self.registered) {
+        if ([candidate.identifier isEqualToString:request.identifier]) {
+            existing = candidate;
+            break;
+        }
+    }
+    BOOL known = existing != nil;
+    if (existing && existing != request) {
+        NSUInteger index = [self.registered indexOfObject:existing];
+        [self.registered replaceObjectAtIndex:index withObject:request];
+    } else if (!known) {
+        [self.registered addObject:request];
+    }
     self.progressByIdentifier[request.identifier] = @0;
     @synchronized (self) {
         // A file that is queued again has to run again.
@@ -291,7 +341,10 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
     configuration.HTTPMaximumConnectionsPerHost = 6;
     configuration.timeoutIntervalForRequest = 30;
     configuration.timeoutIntervalForResource = 60 * 30;
-    self.session = [NSURLSession sessionWithConfiguration:configuration];
+    @synchronized (self) { [self.transfers removeAllObjects]; }
+    self.session = [NSURLSession sessionWithConfiguration:configuration
+                                                  delegate:self
+                                             delegateQueue:self.delegateQueue];
 }
 
 #pragma mark - Scheduling
@@ -357,10 +410,15 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
               request:(PJDownloadRequest *)request {
     if (self.cancelled) return;
     if (index >= candidates.count) {
+        NSString *reason = @"所有下载源都失败。";
+        if (request.lastError.localizedDescription.length) {
+            reason = [NSString stringWithFormat:@"所有下载源都失败：%@",
+                request.lastError.localizedDescription];
+        }
         [self finishRequest:request
                      success:NO
                        error:[NSError errorWithDomain:@"PocketJ.Download" code:500
-                            userInfo:@{NSLocalizedDescriptionKey: @"所有下载源都失败。"}]];
+                            userInfo:@{NSLocalizedDescriptionKey: reason}]];
         return;
     }
     NSURL *url = candidates[index];
@@ -409,82 +467,129 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
         }
         handle = [NSFileHandle fileHandleForWritingAtPath:partialPath];
     }
+    if (!handle) {
+        [self finishRequest:request
+                     success:NO
+                       error:[NSError errorWithDomain:@"PocketJ.Download" code:500
+                            userInfo:@{NSLocalizedDescriptionKey: @"无法写入临时文件。"}]];
+        return;
+    }
 
-    __block long long written = (long long)existing;
-    __block long long total = request.expectedSize.longLongValue;
-    __block BOOL truncated = NO;
-    // The task has to exist before the completion can remove it from the
-    // list of running transfers.
-    __block NSURLSessionDataTask *task = nil;
-    task = [self.session dataTaskWithRequest:urlRequest
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            @synchronized (self) {
-                if (task) [self.tasks removeObject:task];
-            }
-            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
-                ? [(NSHTTPURLResponse *)response statusCode] : 0;
-            if (error || !data.length || (status != 200 && status != 206)) {
-                [handle closeFile];
-                [self finishAttemptWithURL:url
-                                  candidate:candidates
-                                      index:index
-                                    request:request
-                                    attempt:attempt
-                                     error:error ?: [NSError errorWithDomain:@"PocketJ.Download"
-                                            code:status ?: 0
-                                        userInfo:@{NSLocalizedDescriptionKey:
-                                            [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status]}]];
-                return;
-            }
-            if (status == 200 && existing > 0) {
-                // The server ignored the range request and sent the whole
-                // file, so the partial file has to start over.
-                truncated = YES;
-                [handle closeFile];
-                [manager removeItemAtPath:partialPath error:NULL];
-                [self attemptWithURL:url
-                           candidate:candidates
-                               index:index
-                             request:request
-                             attempt:attempt + 1];
-                return;
-            }
-            @try {
-                [handle writeData:data];
-            } @catch (NSException *exception) {
-                [handle closeFile];
-                [self finishAttemptWithURL:url
-                                  candidate:candidates
-                                      index:index
-                                    request:request
-                                    attempt:attempt
-                                     error:[NSError errorWithDomain:@"PocketJ.Download" code:500
-                                          userInfo:@{NSLocalizedDescriptionKey:
-                                              exception.reason ?: @"写入下载文件失败。"}]];
-                return;
-            }
-            [handle closeFile];
-            written += (long long)data.length;
-            if (total <= 0) {
-                total = written;
-            }
-            double fraction = total > 0 ? MIN(1.0, (double)written / (double)total) : 0.0;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.progressByIdentifier[request.identifier] = @(fraction);
-                if (request.progress) request.progress(fraction);
-                if (self.progressHandler) self.progressHandler(request, fraction);
-            });
-            [self finishAttemptWithURL:url
-                              candidate:candidates
-                                  index:index
-                                request:request
-                                attempt:attempt
-                                 error:nil];
-        }];
+    PJTransfer *transfer = [PJTransfer new];
+    transfer.request = request;
+    transfer.handle = handle;
+    transfer.candidates = candidates;
+    transfer.index = index;
+    transfer.attempt = attempt;
+    transfer.url = url;
+    transfer.written = (long long)existing;
+    transfer.total = request.expectedSize.longLongValue;
+
+    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:urlRequest];
     @synchronized (self) {
+        self.transfers[@(task.taskIdentifier)] = transfer;
         [self.tasks addObject:task];
     }
     [task resume];
+}
+
+#pragma mark - NSURLSessionDataDelegate
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    PJTransfer *transfer = nil;
+    @synchronized (self) { transfer = self.transfers[@(dataTask.taskIdentifier)]; }
+    if (!transfer) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+        ? [(NSHTTPURLResponse *)response statusCode] : 0;
+    if (status != 200 && status != 206) {
+        transfer.error = [NSError errorWithDomain:@"PocketJ.Download"
+                                              code:status ?: 0
+                                          userInfo:@{NSLocalizedDescriptionKey:
+            [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status]}];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if (status == 200 && transfer.written > 0) {
+        // The server ignored the range request and sent the whole file, so the
+        // partial file has to start over.
+        transfer.restart = YES;
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    long long remaining = response.expectedContentLength;
+    if (transfer.total <= 0 && remaining > 0) {
+        transfer.total = transfer.written + remaining;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    PJTransfer *transfer = nil;
+    @synchronized (self) { transfer = self.transfers[@(dataTask.taskIdentifier)]; }
+    if (!transfer || !data.length || transfer.request.cancelled) return;
+    @try {
+        [transfer.handle writeData:data];
+    } @catch (NSException *exception) {
+        transfer.error = [NSError errorWithDomain:@"PocketJ.Download" code:500
+            userInfo:@{NSLocalizedDescriptionKey:
+                exception.reason ?: @"写入下载文件失败。"}];
+        [dataTask cancel];
+        return;
+    }
+    transfer.written += (long long)data.length;
+    if (transfer.total <= 0) transfer.total = transfer.written;
+    double fraction = transfer.total > 0
+        ? MIN(1.0, (double)transfer.written / (double)transfer.total) : 0.0;
+    PJDownloadRequest *request = transfer.request;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.progressByIdentifier[request.identifier] = @(fraction);
+        if (request.progress) request.progress(fraction);
+        if (self.progressHandler) self.progressHandler(request, fraction);
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    PJTransfer *transfer = nil;
+    @synchronized (self) {
+        transfer = self.transfers[@(task.taskIdentifier)];
+        [self.transfers removeObjectForKey:@(task.taskIdentifier)];
+        [self.tasks removeObject:(NSURLSessionDataTask *)task];
+    }
+    if (!transfer) return;
+    [transfer.handle closeFile];
+
+    if (transfer.restart) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:[transfer.request.localPath stringByAppendingString:@".part"]
+                     error:NULL];
+        [self attemptWithURL:transfer.url
+                   candidate:transfer.candidates
+                       index:transfer.index
+                     request:transfer.request
+                     attempt:transfer.attempt + 1];
+        return;
+    }
+    // A cancel requested by the batch is not a failure of the source.
+    NSError *failure = transfer.error;
+    if (!failure && error && error.code != NSURLErrorCancelled) {
+        failure = error;
+    }
+    [self finishAttemptWithURL:transfer.url
+                     candidate:transfer.candidates
+                         index:transfer.index
+                       request:transfer.request
+                       attempt:transfer.attempt
+                         error:failure];
 }
 
 - (void)finishAttemptWithURL:(NSURL *)url
@@ -522,6 +627,7 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
             [NSFileManager.defaultManager removeItemAtPath:partialPath error:NULL];
         }
     }
+    request.lastError = error;
     // A source that keeps failing is dropped, so the next one is tried.
     if (attempt + 1 >= PJDownloadAttemptsPerSource ||
         error.code != 0) {

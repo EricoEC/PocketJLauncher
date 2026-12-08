@@ -54,19 +54,22 @@
     NSString *entryClass = self.metadata[@"mainClass"];
     BOOL checksFabricEntry = [altName hasPrefix:@"net.fabricmc:fabric-loader:"] &&
         [entryClass hasPrefix:@"net.fabricmc.loader."] && [entryClass hasSuffix:@".KnotClient"];
-    BOOL (^verifyFile)(void) = ^BOOL{
-        if ([path.pathExtension.lowercaseString isEqualToString:@"jar"]) {
-            NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    // The download manager verifies the finished `.part` file before it is
+    // moved into place, so the verifier has to check the path it is given.
+    // Reading the final path here made every fresh download fail the check.
+    BOOL (^verifyFile)(NSString *) = ^BOOL(NSString *candidatePath){
+        if ([candidatePath.pathExtension.lowercaseString isEqualToString:@"jar"]) {
+            NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:candidatePath error:nil];
             if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
                 [attributes[NSFileSize] unsignedLongLongValue] == 0) return NO;
         }
-        if (![self checkSHA:sha forFile:path altName:altName]) return NO;
+        if (![self checkSHA:sha forFile:candidatePath altName:altName]) return NO;
         if (!checksFabricEntry) return YES;
         NSString *entry = [[entryClass stringByReplacingOccurrencesOfString:@"." withString:@"/"] stringByAppendingString:@".class"];
-        UZKArchive *archive = [[UZKArchive alloc] initWithPath:path error:nil];
+        UZKArchive *archive = [[UZKArchive alloc] initWithPath:candidatePath error:nil];
         return [[archive extractDataFromFile:entry error:nil] length] > 0;
     };
-    if (fileExists && verifyFile()) {
+    if (fileExists && verifyFile(path)) {
         NSLog(@"[MCDL] Reusing verified local file %@", altName ?: path.lastPathComponent);
         if (success) success();
         return nil;
@@ -109,7 +112,7 @@
     request.sha1 = sha ?: @"";
     request.expectedSize = @(size);
     request.customVerifier = ^BOOL(NSString *verifiedPath) {
-        return verifyFile();
+        return verifyFile(verifiedPath);
     };
     __weak typeof(self) weakSelf = self;
     request.progress = ^(double fraction) {

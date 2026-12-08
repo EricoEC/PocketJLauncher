@@ -64,6 +64,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot
                                     preferredMinecraftVersion:(nullable NSString *)preferred;
 
+/// The profile values that repair an instance whose profile says vanilla while
+/// its version folders name a loader, or nil when nothing has to change.
+///
+/// The `lastVersionId` is part of the result: the launcher starts the game
+/// from the version folder named there, so changing only the label would show
+/// Forge and start vanilla. A loader the user picked by hand
+/// (`pocketjLoaderManual`) is never replaced.
++ (nullable NSDictionary *)repairedProfileValuesForProfile:(NSDictionary *)profile
+                                             instancePath:(nullable NSString *)instancePath;
+
 /// Split one version folder name into the Minecraft version and the loader.
 /// `1.20.1-forge-47.4.20`, `fabric-loader-1.20.1-0.16.9` and a plain `1.20.1`
 /// are all understood. Returns nil when the name is not a version folder.

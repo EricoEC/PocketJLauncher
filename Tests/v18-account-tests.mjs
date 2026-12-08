@@ -79,6 +79,52 @@ int main(void) {
                      preferredMinecraftVersion:@"1.21"];
         assert([fallback[@"loaderVersion"] length] > 0);
 
+        /* The repair of an imported instance: a profile that says vanilla
+           while the version folders name a loader gets the loader, and the
+           version folder that actually loads it. */
+        NSDictionary *vanillaProfile = @{
+            @"name": @"Zombie Invade 100 Days",
+            @"lastVersionId": @"1.20.1",
+            @"pocketjMinecraftVersion": @"1.20.1",
+            @"pocketjLoader": @"vanilla",
+        };
+        NSDictionary *repaired = [PocketJInstanceVerifier
+            repairedProfileValuesForProfile:vanillaProfile instancePath:versions.stringByDeletingLastPathComponent];
+        assert([repaired[@"pocketjLoader"] isEqualToString:@"forge"]);
+        assert([repaired[@"lastVersionId"] isEqualToString:@"1.20.1-forge-47.4.20"]);
+        assert([repaired[@"pocketjLoaderVersion"] isEqualToString:@"47.4.20"]);
+        assert([repaired[@"pocketjLoaderInstallPending"] isEqual:@NO]);
+
+        /* A loader the user picked by hand is never replaced. */
+        NSDictionary *manual = @{
+            @"lastVersionId": @"1.20.1",
+            @"pocketjLoader": @"vanilla",
+            @"pocketjLoaderManual": @YES,
+        };
+        assert([PocketJInstanceVerifier repairedProfileValuesForProfile:manual
+            instancePath:versions.stringByDeletingLastPathComponent] == nil);
+
+        /* A profile that already names a loader is left alone. */
+        NSDictionary *alreadyForge = @{
+            @"lastVersionId": @"1.20.1-forge-47.4.20",
+            @"pocketjLoader": @"forge",
+            @"pocketjLoaderVersion": @"47.4.20",
+        };
+        assert([PocketJInstanceVerifier repairedProfileValuesForProfile:alreadyForge
+            instancePath:versions.stringByDeletingLastPathComponent] == nil);
+
+        /* A plain vanilla instance is not touched. */
+        NSString *plainInstance = [@"@@ROOT@@" stringByAppendingPathComponent:@"plain"];
+        [manager createDirectoryAtPath:[plainInstance stringByAppendingPathComponent:@"versions/1.20.1"]
+              withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSDictionary *plain = @{@"lastVersionId": @"1.20.1", @"pocketjLoader": @"vanilla"};
+        assert([PocketJInstanceVerifier repairedProfileValuesForProfile:plain
+            instancePath:plainInstance] == nil);
+
+        /* An instance with no versions folder at all is not touched. */
+        assert([PocketJInstanceVerifier repairedProfileValuesForProfile:vanillaProfile
+            instancePath:[@"@@ROOT@@" stringByAppendingPathComponent:@"missing"]] == nil);
+
         /* The expiry of an access token comes from the JWT payload. */
         NSString *header = @"eyJhbGciOiJIUzI1NiJ9";
         NSString *payload = @"eyJleHAiOjE5MDAwMDAwMDAsIm5hbWUiOiJQb2NrZXRKIn0";
@@ -154,14 +200,37 @@ assert.ok(microsoft.includes('login.msa.progress.acquireMCToken'),
 const home = readFileSync(join(root, 'Natives/ModernLaunchViewController.m'), 'utf8');
 assert.ok(home.includes('repairComponentsIfNeededForInstancePath:'),
     'an imported instance has to be repaired from its version folders');
-assert.ok(home.includes('pocketjLoaderManual'),
-    'a loader the user picked by hand must not be replaced');
-assert.ok(home.includes('detectComponentsFromVersionsRoot:'),
-    'the loader is read from the version folders when the profile says vanilla');
-assert.ok(home.includes('values[@"lastVersionId"] = detected[@"versionID"]'),
-    'the repaired profile has to name the version folder that actually loads the loader');
+assert.ok(home.includes('repairedProfileValuesForProfile:'),
+    'the repair is the shared, tested implementation');
 assert.ok(/runJarButton.hidden/.test(home),
     'running a loose jar is not offered while the instance still has to be downloaded');
+
+const verifier = readFileSync(join(root, 'Natives/PocketJInstanceVerifier.m'), 'utf8');
+assert.ok(verifier.includes('pocketjLoaderManual'),
+    'a loader the user picked by hand must not be replaced');
+assert.ok(verifier.includes('values[@"lastVersionId"] = detected[@"versionID"]'),
+    'the repaired profile has to name the version folder that actually loads the loader');
+assert.ok(verifier.includes('preferredMinecraftVersion'),
+    'the repair prefers the Minecraft version of the profile');
+
+/* The download manager has to verify the file it was given. Reading the final
+   path while the bytes are still in `.part` failed every fresh download. */
+const task = readFileSync(join(root, 'Natives/MinecraftResourceDownloadTask.m'), 'utf8');
+assert.ok(/customVerifier = \^BOOL\(NSString \*verifiedPath\) \{\s*return verifyFile\(verifiedPath\);/.test(task),
+    'the custom verifier has to check the path it is given, not the final path');
+assert.ok(/BOOL \(\^verifyFile\)\(NSString \*\)/.test(task),
+    'the verifier takes the path as an argument');
+
+const manager = readFileSync(join(root, 'Natives/PocketJDownloadManager.m'), 'utf8');
+assert.ok(manager.includes('didReceiveData:'),
+    'the download is written as it arrives, so the progress moves');
+assert.ok(!manager.includes('dataTaskWithRequest:urlRequest\n        completionHandler:'),
+    'the whole file must not be buffered in memory');
+assert.ok(manager.includes('replaceObjectAtIndex:index withObject:request'),
+    'a file registered twice is downloaded once');
+assert.ok(/detents = @\[\s*\n\s*UISheetPresentationControllerDetent\.mediumDetent,\s*\n\s*UISheetPresentationControllerDetent\.largeDetent/.test(
+    readFileSync(join(root, 'Natives/LauncherNavigationController.m'), 'utf8')),
+    'the download sheet can be pulled up to the full screen');
 
 rmSync(build, { recursive: true, force: true });
 console.log('PASS: account and loader checks.');

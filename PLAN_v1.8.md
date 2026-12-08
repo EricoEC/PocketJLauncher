@@ -609,7 +609,54 @@ profile 里没有 loader 而版本目录里有 `1.20.1-forge-47.4.20` 这类目�
 - 新增 `login.msa.progress.validate`，令牌还没过期时第一步显示「正在校验账户令牌」，避免长时间无声。
 - 步骤只更新那一行，不重载整张表，也不弹窗。
 
-### 9.5 主页的「运行 .jar 文件」
+### 9.5 下载一点不动（根因：校验器看错了路径）
+
+`MinecraftResourceDownloadTask` 传给下载器的 `customVerifier` 闭包捕获的是**最终路径**，
+而下载器在文件落位前校验的是 **`.part` 临时文件**。于是每一次全新下载都读到「文件不存在」→
+返回 NO → 报 422「文件校验失败」→ 换源 → 源用尽 → 「所有下载源都失败」。
+
+日志里的证据：
+
+```
+[MCDL] Downloading 1028a0d7...zip
+[MCDL] SHA1 checker: file doesn't exist: 1028a0d7...zip   ← 读的是最终路径
+[MCDL] Error: 下载 ... 失败：所有下载源都失败。            ← 其实只有一个源，且源是好的
+```
+
+修复：
+
+| 编号 | 问题 | 修复 |
+| --- | --- | --- |
+| D-20 | 校验器闭包捕获最终路径，忽略传入的 `.part` 路径 | 改成 `verifyFile(NSString *)`，用传入路径 |
+| D-21 | `dataTaskWithRequest:completionHandler:` 把整个文件读进内存，进度只在结束时跳一次 | 改 delegate 流式写盘，每收到一段就更新进度 |
+| D-22 | 同一文件注册两次会下载两遍 | 按 identifier 去重 |
+| D-23 | 失败只报「所有下载源都失败」，看不到真实原因 | 带上最后一次错误 |
+
+**实测**（本机 `curl`，2026-12-08）：
+
+| 逻辑源 | 官方 | 镜像 | 结果 |
+| --- | --- | --- | --- |
+| 版本元数据 | `piston-meta.mojang.com` | `bmclapi2.bangbang93.com` | 206 / 200 |
+| 运行库 | `libraries.minecraft.net` | `bmclapi2…/maven` | 206 / 206 |
+| 资源文件 | `resources.download.minecraft.net` | `bmclapi2…/assets` | 206 / 206 |
+| Forge | `maven.minecraftforge.net` | `bmclapi2…/maven` | 206 / 206 |
+| NeoForge | `maven.neoforged.net` | `bmclapi2…/maven` | 206 / 200 |
+| Fabric 元数据 | `meta.fabricmc.net` | — | 200（8.9 s，偏慢） |
+| Fabric 运行库 | `maven.fabricmc.net` | `bmclapi2…/maven` | 206 / 206 |
+| Quilt 元数据 | `meta.quiltmc.org` | — | 206 |
+| CurseForge | `api.curseforge.com` | `mod.mcimirror.top/curseforge` | 403（要 API key）/ **206** |
+| Modrinth | `api.modrinth.com` | `mod.mcimirror.top/modrinth` | 200 / 206 |
+
+Modrinth 的整合包在 `cdn.modrinth.com`，不属于任何镜像路径 → 只有官方一个候选，
+`candidateURLsForURL:` 会原样返回。30 MB 实测 54 s / 550 KB/s，SHA-1 与清单一致。
+
+### 9.6 下载详情 sheet 拉不长
+
+`UISheetPresentationController.detents` 只有 `.mediumDetent`，且
+`prefersScrollingExpandsWhenScrolledToEdge = NO`，所以拖不上去。
+现在给 `.medium` + `.large` 两档，允许滚动展开，并开 `prefersEdgeAttachedInCompactHeight`。
+
+### 9.7 主页的「运行 .jar 文件」
 
 这个按钮和实例无关，但在实例还没下载完时一起出现会让人以为它在给实例装东西。
 现在实例处于「待下载／下载已中断／没有配置版本」时隐藏，实例装好后恢复。

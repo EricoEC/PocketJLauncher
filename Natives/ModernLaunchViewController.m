@@ -759,42 +759,20 @@
 
 /// Repair the profile of an instance that was imported before the loader was
 /// stored. The version folders know the loader, so they are copied into the
-/// profile once. A profile that already names a loader is never overridden:
-/// a deliberate choice of the user wins over a guess from the disk.
+/// profile once. A profile that already names a loader, or one the user picked
+/// by hand, is never overridden.
 - (void)repairComponentsIfNeededForInstancePath:(NSString *)instancePath {
     if (!instancePath.length) return;
-    NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
-    if (!profile) return;
-    // A loader the user picked by hand is never replaced by a guess.
-    if ([profile[@"pocketjLoaderManual"] boolValue]) return;
-    NSString *declared = [profile[@"pocketjLoader"] lowercaseString];
-    if (declared.length && ![declared isEqualToString:@"vanilla"]) return;
-    NSDictionary *detected = [self detectedComponentsForProfile:profile
-                                                   instancePath:instancePath];
-    NSString *loader = detected[@"loader"];
-    if (![loader length] || [loader isEqualToString:@"vanilla"]) return;
-    NSMutableDictionary *values = [NSMutableDictionary dictionary];
-    values[@"pocketjLoader"] = loader;
-    if ([detected[@"loaderVersion"] length]) {
-        values[@"pocketjLoaderVersion"] = detected[@"loaderVersion"];
-    }
-    // The launcher starts the game from the version folder it names here, so
-    // this is what actually loads Forge, not only what the home screen shows.
-    if ([detected[@"versionID"] length] &&
-        ![profile[@"lastVersionId"] isEqualToString:detected[@"versionID"]]) {
-        values[@"lastVersionId"] = detected[@"versionID"];
-    }
-    if (![profile[@"pocketjMinecraftVersion"] length] &&
-        [detected[@"minecraftVersion"] length]) {
-        values[@"pocketjMinecraftVersion"] = detected[@"minecraftVersion"];
-    }
-    values[@"pocketjLoaderInstallPending"] = @NO;
+    NSDictionary *values = [PocketJInstanceVerifier
+        repairedProfileValuesForProfile:PLProfiles.current.selectedProfile
+                           instancePath:instancePath];
+    if (!values.count) return;
     NSLog(@"[Home] Repaired the components of %@ from its version folders: %@ %@",
-        instancePath.lastPathComponent, loader, detected[@"loaderVersion"] ?: @"");
+        instancePath.lastPathComponent, values[@"pocketjLoader"],
+        values[@"pocketjLoaderVersion"] ?: @"");
     [PLProfiles.current updateSelectedProfileWithValues:values];
 }
 
-// The status glyph follows the launcher state: ready, busy, or needs attention.
 - (void)updateStatusIcon {
     NSString *name;
     UIColor *color;

@@ -1015,13 +1015,22 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             if (@available(iOS 15.0, *)) {
                 UISheetPresentationController *sheet =
                     self.progressVC.sheetPresentationController;
+                // A half-height card the user can pull up to the full screen.
+                // The details of a long download, the file list and the
+                // remaining time do not fit in the medium detent.
                 sheet.detents = @[
-                    UISheetPresentationControllerDetent.mediumDetent
+                    UISheetPresentationControllerDetent.mediumDetent,
+                    UISheetPresentationControllerDetent.largeDetent
                 ];
                 sheet.selectedDetentIdentifier =
                     UISheetPresentationControllerDetentIdentifierMedium;
                 sheet.prefersGrabberVisible = YES;
-                sheet.prefersScrollingExpandsWhenScrolledToEdge = NO;
+                sheet.prefersScrollingExpandsWhenScrolledToEdge = YES;
+                sheet.prefersEdgeAttachedInCompactHeight = YES;
+                if (@available(iOS 16.0, *)) {
+                    sheet.largestUndimmedDetentIdentifier =
+                        UISheetPresentationControllerDetentIdentifierMedium;
+                }
             }
         }
         [self presentViewController:self.progressVC animated:YES completion:nil];

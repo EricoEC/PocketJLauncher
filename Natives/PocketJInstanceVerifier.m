@@ -284,6 +284,51 @@
     return best;
 }
 
++ (nullable NSDictionary *)repairedProfileValuesForProfile:(NSDictionary *)profile
+                                             instancePath:(NSString *)instancePath {
+    if (![profile isKindOfClass:NSDictionary.class] || !instancePath.length) return nil;
+    // A loader the user picked by hand is never replaced by a guess.
+    if ([profile[@"pocketjLoaderManual"] boolValue]) return nil;
+    NSString *declared = [profile[@"pocketjLoader"] lowercaseString];
+    if (declared.length && ![declared isEqualToString:@"vanilla"]) return nil;
+
+    NSString *versionsRoot = [instancePath stringByAppendingPathComponent:@"versions"];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    BOOL isDirectory = NO;
+    if (![manager fileExistsAtPath:versionsRoot isDirectory:&isDirectory] || !isDirectory) {
+        return nil;
+    }
+    NSString *preferred = profile[@"pocketjMinecraftVersion"];
+    if (![preferred isKindOfClass:NSString.class] || !preferred.length) {
+        preferred = profile[@"lastVersionId"];
+    }
+    NSDictionary *detected = [self detectComponentsFromVersionsRoot:versionsRoot
+                                            preferredMinecraftVersion:preferred];
+    NSString *loader = detected[@"loader"];
+    if (![loader isKindOfClass:NSString.class] ||
+        ![loader length] || [loader isEqualToString:@"vanilla"]) {
+        return nil;
+    }
+
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    values[@"pocketjLoader"] = loader;
+    if ([detected[@"loaderVersion"] length]) {
+        values[@"pocketjLoaderVersion"] = detected[@"loaderVersion"];
+    }
+    // The launcher starts the game from the folder named here.
+    if ([detected[@"versionID"] length] &&
+        ![profile[@"lastVersionId"] isEqualToString:detected[@"versionID"]]) {
+        values[@"lastVersionId"] = detected[@"versionID"];
+    }
+    if (![profile[@"pocketjMinecraftVersion"] length] &&
+        [detected[@"minecraftVersion"] length]) {
+        values[@"pocketjMinecraftVersion"] = detected[@"minecraftVersion"];
+    }
+    // The folder is on disk, so the loader is installed.
+    values[@"pocketjLoaderInstallPending"] = @NO;
+    return values;
+}
+
 /// Split a version folder name into the Minecraft version and the loader.
 ///
 /// The names follow the loader itself: `1.20.1-forge-47.4.20`,
