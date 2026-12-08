@@ -29,6 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)migrateInstanceAtPath:(NSString *)instancePath error:(NSError **)error;
 /// The log of the last migration of an instance.
 + (nullable NSString *)migrationLogForInstance:(NSString *)instancePath;
+/// YES when the instance still keeps its own libraries and the migration was
+/// not tried yet. A failed migration is not repeated on every launch.
++ (BOOL)instanceNeedsSharedMigration:(NSString *)instancePath;
 
 @end
 

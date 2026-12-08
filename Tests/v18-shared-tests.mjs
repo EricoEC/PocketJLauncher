@@ -30,6 +30,7 @@ int main(void) {
         [@"asset" writeToFile:assetFile atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 
         assert(![PocketJSharedResources instanceUsesSharedResources:instance]);
+        assert([PocketJSharedResources instanceNeedsSharedMigration:instance]);
         NSError *error = nil;
         assert([PocketJSharedResources migrateInstanceAtPath:instance error:&error]);
         assert(error == nil);
@@ -58,6 +59,10 @@ int main(void) {
         assert([PocketJSharedResources migrateInstanceAtPath:instance error:&error]);
         assert([manager fileExistsAtPath:
             [sharedLibrary stringByAppendingPathComponent:@"net/minecraft/brigadier.jar"]]);
+
+        /* An instance that already uses the shared copy is not migrated
+           again, so a permanent problem is not retried on every launch. */
+        assert(![PocketJSharedResources instanceNeedsSharedMigration:instance]);
 
         puts("PASS: shared libraries and assets with links and a migration log.");
     }

@@ -149,6 +149,21 @@ static NSString *const PocketJSharedLogName = @".pocketj-migration.log";
                                                   error:NULL];
 }
 
++ (BOOL)instanceNeedsSharedMigration:(NSString *)instancePath {
+    if (!instancePath.length) return NO;
+    if ([self instanceUsesSharedResources:instancePath]) return NO;
+    NSString *log = [self migrationLogForInstance:instancePath];
+    if (log.length) {
+        // The migration already ran. A failed attempt is not repeated, so a
+        // permanent problem does not copy the whole library folder again on
+        // every launch.
+        return NO;
+    }
+    NSString *libraries = [instancePath stringByAppendingPathComponent:@"libraries"];
+    BOOL isDirectory = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:libraries isDirectory:&isDirectory] && isDirectory;
+}
+
 + (NSString *)migrationLogForInstance:(NSString *)instancePath {
     NSString *path = [instancePath stringByAppendingPathComponent:PocketJSharedLogName];
     return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];

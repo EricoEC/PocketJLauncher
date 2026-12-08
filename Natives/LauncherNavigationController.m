@@ -904,7 +904,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (!instance.length) return;
     NSString *path = [PocketJInstanceLayout instanceRootForName:instance];
     if (!path.length) return;
-    if ([PocketJSharedResources instanceUsesSharedResources:path]) return;
+    if (![PocketJSharedResources instanceNeedsSharedMigration:path]) return;
     NSError *error = nil;
     if (![PocketJSharedResources migrateInstanceAtPath:path error:&error]) {
         NSLog(@"[Shared Resources] Migration skipped: %@", error.localizedDescription);
