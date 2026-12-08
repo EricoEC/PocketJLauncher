@@ -248,18 +248,37 @@
 #pragma mark - Loader detection
 
 + (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot {
+    return [self detectComponentsFromVersionsRoot:versionsRoot
+                          preferredMinecraftVersion:nil];
+}
+
++ (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot
+                                    preferredMinecraftVersion:(NSString *)preferred {
     if (!versionsRoot.length) return nil;
     NSFileManager *manager = NSFileManager.defaultManager;
     NSArray<NSString *> *entries = [manager contentsOfDirectoryAtPath:versionsRoot error:NULL];
+    // Sorted, so the choice does not depend on the order of the file system.
+    entries = [entries sortedArrayUsingSelector:@selector(compare:)];
     NSDictionary *best = nil;
     for (NSString *entry in entries) {
         NSDictionary *components = [self componentsFromVersionIdentifier:entry];
         if (!components) continue;
-        // A folder with a loader is more specific than a plain version.
-        if (!best) best = components;
-        else if ([components[@"loaderVersion"] length] &&
-                 ![best[@"loaderVersion"] length]) {
+        BOOL hasLoader = [components[@"loaderVersion"] length] > 0;
+        BOOL bestHasLoader = [best[@"loaderVersion"] length] > 0;
+        if (!best) {
             best = components;
+            continue;
+        }
+        // A folder with a loader is more specific than a plain version.
+        if (hasLoader && !bestHasLoader) {
+            best = components;
+            continue;
+        }
+        // Among the loaders, the one of the requested Minecraft version wins.
+        if (hasLoader && bestHasLoader && preferred.length) {
+            BOOL matches = [components[@"minecraftVersion"] isEqualToString:preferred];
+            BOOL bestMatches = [best[@"minecraftVersion"] isEqualToString:preferred];
+            if (matches && !bestMatches) best = components;
         }
     }
     return best;

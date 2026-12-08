@@ -121,6 +121,7 @@
 "login.msa.error.xsts.underage" = "Your account needs to be linked to a parent account before you can continue.\nError code: 2148916238";
 
 "login.msa.progress.acquireAccessToken" = "(1/5) Acquiring the Access token";
+"login.msa.progress.validate" = "Checking the account token";
 "login.msa.progress.acquireXBLToken" = "(2/5) Acquiring the Xbox Live token";
 "login.msa.progress.acquireXSTS" = "Acquiring XSTS";
 "login.msa.progress.acquireXboxProfile" = "(3/5) Acquiring the Xbox profile";

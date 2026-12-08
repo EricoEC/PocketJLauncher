@@ -59,6 +59,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// `minecraftVersion`, `loader`, `loaderVersion` and `versionID`.
 + (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot;
 
+/// The same detection, preferring the folder of one Minecraft version. An
+/// instance can hold several versions, for example after a pack was updated.
++ (nullable NSDictionary *)detectComponentsFromVersionsRoot:(NSString *)versionsRoot
+                                    preferredMinecraftVersion:(nullable NSString *)preferred;
+
 /// Split one version folder name into the Minecraft version and the loader.
 /// `1.20.1-forge-47.4.20`, `fabric-loader-1.20.1-0.16.9` and a plain `1.20.1`
 /// are all understood. Returns nil when the name is not a version folder.

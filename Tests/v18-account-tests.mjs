@@ -65,6 +65,20 @@ int main(void) {
         assert([detected[@"loaderVersion"] isEqualToString:@"47.4.20"]);
         assert([detected[@"minecraftVersion"] isEqualToString:@"1.20.1"]);
 
+        /* An instance can hold several Minecraft versions. The requested one
+           wins, so an old pack does not repair itself to the wrong version. */
+        [manager createDirectoryAtPath:[versions stringByAppendingPathComponent:@"1.19.2-forge-43.3.0"]
+              withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSDictionary *preferred = [PocketJInstanceVerifier
+            detectComponentsFromVersionsRoot:versions
+                     preferredMinecraftVersion:@"1.19.2"];
+        assert([preferred[@"minecraftVersion"] isEqualToString:@"1.19.2"]);
+        assert([preferred[@"loaderVersion"] isEqualToString:@"43.3.0"]);
+        NSDictionary *fallback = [PocketJInstanceVerifier
+            detectComponentsFromVersionsRoot:versions
+                     preferredMinecraftVersion:@"1.21"];
+        assert([fallback[@"loaderVersion"] length] > 0);
+
         /* The expiry of an access token comes from the JWT payload. */
         NSString *header = @"eyJhbGciOiJIUzI1NiJ9";
         NSString *payload = @"eyJleHAiOjE5MDAwMDAwMDAsIm5hbWUiOiJQb2NrZXRKIn0";
@@ -130,6 +144,24 @@ assert.ok(accounts.includes('refreshAccount:'),
     'an account can be refreshed on its own');
 assert.ok(!/didSelectRowAtIndexPath[\s\S]{0,600}userInteractionEnabled = NO/.test(accounts),
     'selecting an account must not block the table');
+assert.ok(accounts.includes('refreshSteps'),
+    'the account row has to show which authentication step is running');
+assert.ok(microsoft.includes('login.msa.progress.acquireXSTS'),
+    'the authenticator reports the XSTS step');
+assert.ok(microsoft.includes('login.msa.progress.acquireMCToken'),
+    'the authenticator reports the Minecraft token step');
+
+const home = readFileSync(join(root, 'Natives/ModernLaunchViewController.m'), 'utf8');
+assert.ok(home.includes('repairComponentsIfNeededForInstancePath:'),
+    'an imported instance has to be repaired from its version folders');
+assert.ok(home.includes('pocketjLoaderManual'),
+    'a loader the user picked by hand must not be replaced');
+assert.ok(home.includes('detectComponentsFromVersionsRoot:'),
+    'the loader is read from the version folders when the profile says vanilla');
+assert.ok(home.includes('values[@"lastVersionId"] = detected[@"versionID"]'),
+    'the repaired profile has to name the version folder that actually loads the loader');
+assert.ok(/runJarButton.hidden/.test(home),
+    'running a loose jar is not offered while the instance still has to be downloaded');
 
 rmSync(build, { recursive: true, force: true });
 console.log('PASS: account and loader checks.');

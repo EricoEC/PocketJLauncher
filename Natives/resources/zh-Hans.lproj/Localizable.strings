@@ -107,6 +107,7 @@
 "login.msa.error.xsts.underage" = "您的账户需要绑定家长账户才能进行下一步。\n错误代码：2148916238";
 
 "login.msa.progress.acquireAccessToken" = "(1/5) 请求访问令牌";
+"login.msa.progress.validate" = "正在校验账户令牌";
 "login.msa.progress.acquireXBLToken" = "(2/5) 请求 Xbox Live 令牌";
 "login.msa.progress.acquireXSTS" = "正在获取 XSTS";
 "login.msa.progress.acquireXboxProfile" = "(3/5) 获取 Xbox 配置文件";

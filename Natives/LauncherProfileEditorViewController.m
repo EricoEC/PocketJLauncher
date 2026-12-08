@@ -152,6 +152,9 @@
             weakSelf.profile[key] = value;
         }
         if ([key isEqualToString:@"pocketjLoader"]) {
+            // A loader the user picked by hand wins over the one detected from
+            // the version folders, even when it is vanilla.
+            weakSelf.profile[@"pocketjLoaderManual"] = @YES;
             if (![previousValue isEqualToString:value]) {
                 weakSelf.profile[@"pocketjLoaderVersion"] = @"";
             }

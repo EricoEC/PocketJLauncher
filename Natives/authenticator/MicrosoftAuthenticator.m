@@ -296,6 +296,9 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
         return;
     }
     self.authData[@"pjNeedsRelogin"] = @NO;
+    // The refresh can finish without touching the network when the token is
+    // still valid, so it reports a step of its own.
+    callback(localize(@"login.msa.progress.validate", nil), YES);
 
     NSString *accessToken = tokens[@"accessToken"];
     NSString *refreshToken = tokens[@"refreshToken"];

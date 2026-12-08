@@ -583,9 +583,36 @@ $ cmake --build Natives/build --config Release
 - 下拉：刷新所有临期账户
 - 进入账户页时自动刷新临期账户，只更新行，不弹窗
 
-另外，**已经在磁盘上的实例**不会因为改了导入逻辑就自动变对，所以启动前加了一步修复：
+另外，**已经在磁盘上的实例**不会因为改了导入逻辑就自动变对，所以启动时加了一步修复：
 profile 里没有 loader 而版本目录里有 `1.20.1-forge-47.4.20` 这类目录时，把组件补进 profile
 （已有非 vanilla 的声明不覆盖）。这样老实例也会显示成 Forge。
+
+### 9.3 老实例的组件修复（启动时，不只是下载时）
+
+上一版把修复放在「下载实例」之前，那个分支只有待下载的实例才会走；已经装好的实例永远不会经过，
+所以主页还是显示 Vanilla。现在修复放在 `ModernLaunchViewController -reloadContent`：
+
+| 编号 | 行为 |
+| --- | --- |
+| R-01 | 主页每次刷新都从 `versions/` 反查组件，不依赖下载流程 |
+| R-02 | 修复同时写 `lastVersionId`，因为启动器是**按这个名字找版本目录**的，只改显示不改名字，游戏照样不带 Forge 启动 |
+| R-03 | 同一实例有多个版本时，优先选 `pocketjMinecraftVersion` 对应的那个（`detectComponentsFromVersionsRoot:preferredMinecraftVersion:`） |
+| R-04 | 用户在实例设置里**手动改过加载器**时打 `pocketjLoaderManual` 标记，自动修复不再覆盖手动选择 |
+| R-05 | 版本目录里没有加载器时不动 profile，纯 Vanilla 实例不会被改坏 |
+
+### 9.4 令牌轮换的进度提示
+
+`MicrosoftAuthenticator` 本来就按五步回调（访问令牌 → Xbox Live 令牌 → XSTS → Minecraft 令牌 → 配置文件），
+但账户页把进度字符串丢了，只留一个转圈。现在：
+
+- 行内副标题显示当前步骤（`(2/5) 请求 Xbox Live 令牌`／`正在获取 XSTS`／`(4/5) 请求 Minecraft 令牌`）。
+- 新增 `login.msa.progress.validate`，令牌还没过期时第一步显示「正在校验账户令牌」，避免长时间无声。
+- 步骤只更新那一行，不重载整张表，也不弹窗。
+
+### 9.5 主页的「运行 .jar 文件」
+
+这个按钮和实例无关，但在实例还没下载完时一起出现会让人以为它在给实例装东西。
+现在实例处于「待下载／下载已中断／没有配置版本」时隐藏，实例装好后恢复。
 
 验收：`node Tests/v18-account-tests.mjs` 覆盖加载器识别、版本目录、JWT 过期时间，并断言
 `abort()` 已移除、令牌走共享存储、刷新前会校验、不再写死 24 小时、钥匙串可读性、

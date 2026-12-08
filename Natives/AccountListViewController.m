@@ -32,6 +32,9 @@ static NSString *const PJAccountTokenDetailKey = @"_tokenDetail";
 @property(nonatomic) ASWebAuthenticationSession *authVC;
 /// Accounts whose token is being refreshed right now.
 @property(nonatomic) NSMutableSet<NSString *> *refreshingKeys;
+/// The step the refresh of an account is on, for example
+/// "正在获取 XSTS". The row shows it while the refresh runs.
+@property(nonatomic) NSMutableDictionary<NSString *, NSString *> *refreshSteps;
 @property(nonatomic) UIRefreshControl *refreshControl;
 /// The profile the account had before a re-sign-in, so a different profile is
 /// never accepted silently.
@@ -537,6 +540,9 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     if (self.refreshingKeys == nil) {
         self.refreshingKeys = [NSMutableSet set];
     }
+    if (self.refreshSteps == nil) {
+        self.refreshSteps = [NSMutableDictionary dictionary];
+    }
     [self refreshTokenStates];
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
@@ -793,6 +799,11 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     BOOL isCurrent = [key isEqualToString:selectedKey] ||
         [selected[@"username"] isEqualToString:selectedKey];
     if ([self.refreshingKeys containsObject:key]) {
+        // The authentication runs five steps: access token, Xbox Live token,
+        // XSTS, Minecraft token and the profile check. Show which one is
+        // running instead of an unexplained spinner.
+        NSString *step = self.refreshSteps[key];
+        if (step.length) cell.detailTextLabel.text = step;
         UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
             initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
         [spinner startAnimating];
@@ -854,10 +865,21 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     }
     __weak typeof(self) weakSelf = self;
     [auth refreshTokenWithCallback:^(id status, BOOL success) {
+        if (success && [status isKindOfClass:NSString.class]) {
+            // A step of the authentication, not the result.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                typeof(self) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf.refreshSteps setObject:(NSString *)status forKey:key];
+                [strongSelf reloadRowForKey:key];
+            });
+            return;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) strongSelf = weakSelf;
             if (!strongSelf) return;
             @synchronized (strongSelf) { [strongSelf.refreshingKeys removeObject:key]; }
+            [strongSelf.refreshSteps removeObjectForKey:key];
             if (!success && [status isKindOfClass:NSError.class]) {
                 NSError *error = status;
                 if (error.userInfo[PocketJAuthCredentialExpiredKey]) {
@@ -909,8 +931,16 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
         }
         @synchronized (self) { [self.refreshingKeys addObject:key]; }
         [auth refreshTokenWithCallback:^(id status, BOOL success) {
+            if (success && [status isKindOfClass:NSString.class]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self.refreshSteps setObject:(NSString *)status forKey:key];
+                    [self reloadRowForKey:key];
+                });
+                return;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 @synchronized (self) { [self.refreshingKeys removeObject:key]; }
+                [self.refreshSteps removeObjectForKey:key];
                 if (--remaining == 0) {
                     [self refreshTokenStates];
                     [self.tableView reloadData];
@@ -918,6 +948,19 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
                 }
             });
         }];
+    }
+    [self.tableView reloadData];
+}
+
+/// Reload the row of one account. The step text changes several times, so the
+/// row is updated in place instead of reloading the table.
+- (void)reloadRowForKey:(NSString *)key {
+    for (NSUInteger index = 0; index < self.accountList.count; index++) {
+        if (![[self accountKey:self.accountList[index]] isEqualToString:key]) continue;
+        [self.tableView reloadRowsAtIndexPaths:
+            @[[NSIndexPath indexPathForRow:index inSection:0]]
+            withRowAnimation:UITableViewRowAnimationNone];
+        return;
     }
     [self.tableView reloadData];
 }

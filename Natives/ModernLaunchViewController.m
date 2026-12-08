@@ -14,6 +14,7 @@
 #import "PocketJUpdatePrompt.h"
 #import "PocketJBackgroundManager.h"
 #import "PLProfiles.h"
+#import "PocketJInstanceVerifier.h"
 #import "utils.h"
 
 @interface ModernLaunchViewController ()
@@ -725,11 +726,72 @@
     return @"Vanilla";
 }
 
-- (NSString *)loaderForProfile:(NSDictionary *)profile {
+- (NSString *)loaderForProfile:(NSDictionary *)profile instancePath:(NSString *)instancePath {
     NSString *explicit = [profile[@"pocketjLoader"] lowercaseString];
     NSDictionary *names = @{@"vanilla": @"Vanilla", @"fabric": @"Fabric",
-        @"forge": @"Forge", @"neoforge": @"NeoForge", @"quilt": @"Quilt"};
-    return names[explicit] ?: [self loaderForVersion:profile[@"lastVersionId"]];
+        @"forge": @"Forge", @"neoforge": @"NeoForge", @"quilt": @"Quilt",
+        @"liteloader": @"LiteLoader", @"optifine": @"OptiFine"};
+    // A profile that names a loader is authoritative. Only when it says
+    // vanilla is the disk asked, because an imported pack writes its loader
+    // into the version folder first and into the profile later.
+    if (explicit.length && ![explicit isEqualToString:@"vanilla"]) {
+        return names[explicit] ?: explicit.capitalizedString;
+    }
+    NSDictionary *detected = [self detectedComponentsForProfile:profile
+                                                  instancePath:instancePath];
+    if ([detected[@"loader"] length] &&
+        ![detected[@"loader"] isEqualToString:@"vanilla"]) {
+        return names[detected[@"loader"]] ?: [detected[@"loader"] capitalizedString];
+    }
+    return [self loaderForVersion:profile[@"lastVersionId"]];
+}
+
+/// The components the version folders of an instance describe, or nil.
+- (NSDictionary *)detectedComponentsForProfile:(NSDictionary *)profile
+                                  instancePath:(NSString *)instancePath {
+    if (!instancePath.length) return nil;
+    NSString *versionsRoot = [instancePath stringByAppendingPathComponent:@"versions"];
+    NSString *preferred = profile[@"pocketjMinecraftVersion"];
+    if (!preferred.length) preferred = profile[@"lastVersionId"];
+    return [PocketJInstanceVerifier detectComponentsFromVersionsRoot:versionsRoot
+                                            preferredMinecraftVersion:preferred];
+}
+
+/// Repair the profile of an instance that was imported before the loader was
+/// stored. The version folders know the loader, so they are copied into the
+/// profile once. A profile that already names a loader is never overridden:
+/// a deliberate choice of the user wins over a guess from the disk.
+- (void)repairComponentsIfNeededForInstancePath:(NSString *)instancePath {
+    if (!instancePath.length) return;
+    NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
+    if (!profile) return;
+    // A loader the user picked by hand is never replaced by a guess.
+    if ([profile[@"pocketjLoaderManual"] boolValue]) return;
+    NSString *declared = [profile[@"pocketjLoader"] lowercaseString];
+    if (declared.length && ![declared isEqualToString:@"vanilla"]) return;
+    NSDictionary *detected = [self detectedComponentsForProfile:profile
+                                                   instancePath:instancePath];
+    NSString *loader = detected[@"loader"];
+    if (![loader length] || [loader isEqualToString:@"vanilla"]) return;
+    NSMutableDictionary *values = [NSMutableDictionary dictionary];
+    values[@"pocketjLoader"] = loader;
+    if ([detected[@"loaderVersion"] length]) {
+        values[@"pocketjLoaderVersion"] = detected[@"loaderVersion"];
+    }
+    // The launcher starts the game from the version folder it names here, so
+    // this is what actually loads Forge, not only what the home screen shows.
+    if ([detected[@"versionID"] length] &&
+        ![profile[@"lastVersionId"] isEqualToString:detected[@"versionID"]]) {
+        values[@"lastVersionId"] = detected[@"versionID"];
+    }
+    if (![profile[@"pocketjMinecraftVersion"] length] &&
+        [detected[@"minecraftVersion"] length]) {
+        values[@"pocketjMinecraftVersion"] = detected[@"minecraftVersion"];
+    }
+    values[@"pocketjLoaderInstallPending"] = @NO;
+    NSLog(@"[Home] Repaired the components of %@ from its version folders: %@ %@",
+        instancePath.lastPathComponent, loader, detected[@"loaderVersion"] ?: @"");
+    [PLProfiles.current updateSelectedProfileWithValues:values];
 }
 
 // The status glyph follows the launcher state: ready, busy, or needs attention.
@@ -779,17 +841,23 @@
             account.length ? account : localize(@"添加离线账户", nil);
         self.statusLabel.text = localize(@"请先创建或导入实例", nil);
         self.playButton.enabled = NO;
+        // Without an instance there is nothing to download, so running a loose
+        // jar is still offered.
+        self.runJarButton.hidden = NO;
         [self updateIdlePlayButton];
         [self updateStatusIcon];
         return;
     }
 
+    // The profile is read first, then repaired from the version folders, so a
+    // stale singleton is never repaired instead of the selected instance.
     [PLProfiles updateCurrent];
+    [self repairComponentsIfNeededForInstancePath:instancePath];
     NSDictionary *profile = PLProfiles.current.selectedProfile;
     NSString *name = profile[@"name"];
     NSString *version = profile[@"pocketjMinecraftVersion"] ?: profile[@"lastVersionId"];
     self.hasConfiguredVersion = version.length > 0;
-    NSString *loader = [self loaderForProfile:profile];
+    NSString *loader = [self loaderForProfile:profile instancePath:instancePath];
     self.selectedProfileLabel.text =
         name.length
             ? [NSString stringWithFormat:@"%@ · %@ · %@",
@@ -1048,10 +1116,16 @@
             self.playButton.backgroundColor = UIColor.systemGrayColor;
         }
         self.playButton.enabled = NO;
+        // No version means no game, and the instance still has to be
+        // downloaded, so a loose jar is not offered either.
+        self.runJarButton.hidden = YES;
         return;
     }
     BOOL interrupted = navigation.selectedProfileHasInterruptedDownload;
     BOOL needsDownload = navigation.selectedProfileNeedsDownload;
+    // Running a loose .jar has nothing to do with the instance, so it is not
+    // offered while the instance itself still has to be downloaded.
+    self.runJarButton.hidden = interrupted || needsDownload;
     NSString *title;
     UIColor *color;
     UIImage *image;
