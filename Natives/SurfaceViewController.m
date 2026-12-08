@@ -617,7 +617,14 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
                         suggestion:localize(@"可以在设置里补全资源后再启动。", nil)]];
         }
     }
-    NSArray<PJCompatIssue *> *visible = [PocketJCompatPreflight userVisibleIssues:all];
+    // A warning the user dismissed is not shown again.
+    NSArray<NSString *> *dismissed = [getPrefObject(@"compat.dismissed_warnings")
+        isKindOfClass:NSArray.class] ? getPrefObject(@"compat.dismissed_warnings") : @[];
+    NSMutableArray<PJCompatIssue *> *visible = [NSMutableArray array];
+    for (PJCompatIssue *issue in [PocketJCompatPreflight userVisibleIssues:all]) {
+        if ([dismissed containsObject:issue.identifier]) continue;
+        [visible addObject:issue];
+    }
     if (!visible.count) {
         [self startMinecraftLaunch];
         return;
@@ -633,6 +640,16 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     [alert addAction:[UIAlertAction actionWithTitle:localize(@"仍然启动", nil)
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
+        [self startMinecraftLaunch];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"不再提示", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSMutableArray<NSString *> *known = [dismissed mutableCopy];
+        for (PJCompatIssue *issue in visible) {
+            if (![known containsObject:issue.identifier]) [known addObject:issue.identifier];
+        }
+        setPrefObject(@"compat.dismissed_warnings", known);
         [self startMinecraftLaunch];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)

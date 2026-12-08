@@ -4,6 +4,8 @@
 static NSString *const PocketJChineseSearchHost = @"https://mcmod-api.zkitefly.eu.org";
 static const NSTimeInterval PocketJChineseSearchTimeout = 8.0;
 static const NSUInteger PocketJChineseSearchCacheLimit = 200;
+/// How long a cached answer is used before it is fetched again.
+static const NSTimeInterval PocketJChineseSearchCacheLifetime = 7 * 24 * 60 * 60;
 
 @interface PJChineseSearchResult ()
 - (instancetype)initWithDictionary:(NSDictionary *)dictionary;
@@ -137,11 +139,19 @@ static const NSUInteger PocketJChineseSearchCacheLimit = 200;
     if (!query.length) return nil;
     [self loadCacheIfNeeded];
     [self.lock lock];
-    NSArray *rows = self.cache[query.lowercaseString];
+    NSDictionary *entry = self.cache[query.lowercaseString];
     [self.lock unlock];
+    if (![entry isKindOfClass:NSDictionary.class]) return nil;
+    NSArray *rows = [entry[@"results"] isKindOfClass:NSArray.class] ? entry[@"results"] : nil;
+    NSTimeInterval stored = [entry[@"stored"] doubleValue];
     if (!rows.count) return nil;
+    if (stored > 0 && [[NSDate date] timeIntervalSince1970] - stored > PocketJChineseSearchCacheLifetime) {
+        // The answer is too old, the next lookup fetches it again.
+        return nil;
+    }
     NSMutableArray<PJChineseSearchResult *> *results = [NSMutableArray array];
     for (NSDictionary *row in rows) {
+        if (![row isKindOfClass:NSDictionary.class]) continue;
         [results addObject:[[PJChineseSearchResult alloc] initWithDictionary:row]];
     }
     return results;
@@ -259,8 +269,12 @@ static const NSUInteger PocketJChineseSearchCacheLimit = 200;
     for (PJChineseSearchResult *result in results) {
         [rows addObject:[result dictionaryRepresentation]];
     }
+    if (!rows.count) return;
     [self.lock lock];
-    self.cache[query.lowercaseString] = rows;
+    self.cache[query.lowercaseString] = @{
+        @"results": rows,
+        @"stored": @([[NSDate date] timeIntervalSince1970]),
+    };
     if (self.cache.count > PocketJChineseSearchCacheLimit) {
         // Drop the oldest half. The dictionary has no order, so any subset
         // that keeps the most recent lookups is enough; the entries are

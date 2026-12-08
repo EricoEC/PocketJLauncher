@@ -118,19 +118,24 @@
         }
     }
 
+    // The overrides have to be written after the files, otherwise a file that
+    // is still downloading would overwrite them.
     NSString *overrides=self.archiveRootPrefix.length ? [self.archiveRootPrefix stringByAppendingPathComponent:@"overrides"]:@"overrides";
-    [ModpackUtils archive:archive extractDirectory:overrides toPath:destPath error:&error];
-    if (error) {
-        [downloader finishDownloadWithErrorString:[NSString stringWithFormat:@"Failed to extract overrides from modpack package: %@", error.localizedDescription]];
-        return;
-    }
-
     NSString *clientOverrides=self.archiveRootPrefix.length ? [self.archiveRootPrefix stringByAppendingPathComponent:@"client-overrides"]:@"client-overrides";
-    [ModpackUtils archive:archive extractDirectory:clientOverrides toPath:destPath error:&error];
-    if (error) {
-        [downloader finishDownloadWithErrorString:[NSString stringWithFormat:@"Failed to extract client-overrides from modpack package: %@", error.localizedDescription]];
-        return;
-    }
+    downloader.batchCompletion = ^{
+        NSError *overrideError = nil;
+        [ModpackUtils archive:archive extractDirectory:overrides toPath:destPath error:&overrideError];
+        if (overrideError) {
+            [downloader finishDownloadWithErrorString:[NSString stringWithFormat:
+                @"Failed to extract overrides from modpack package: %@", overrideError.localizedDescription]];
+            return;
+        }
+        [ModpackUtils archive:archive extractDirectory:clientOverrides toPath:destPath error:&overrideError];
+        if (overrideError) {
+            [downloader finishDownloadWithErrorString:[NSString stringWithFormat:
+                @"Failed to extract client-overrides from modpack package: %@", overrideError.localizedDescription]];
+        }
+    };
 
     // Preserve the verified package cache so retries can rebuild the task list
     // and skip every dependency that is already valid on disk.

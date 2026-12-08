@@ -64,6 +64,25 @@
     return @"3.3.3";
 }
 
++ (NSString *)resolvedLWJGLVersionForMinecraftVersion:(NSString *)minecraftVersion
+                                    declaredInManifest:(NSDictionary *)manifest
+                                        pinnedVersion:(NSString *)pinnedVersion {
+    // An instance can pin its own version, and a manifest that declares the
+    // LWJGL version wins over the mapping table.
+    if (pinnedVersion.length) return pinnedVersion;
+    NSArray *libraries = [manifest[@"libraries"] isKindOfClass:NSArray.class]
+        ? manifest[@"libraries"] : @[];
+    for (NSDictionary *library in libraries) {
+        if (![library isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [library[@"name"] isKindOfClass:NSString.class] ? library[@"name"] : @"";
+        if (![name isEqualToString:@"org.lwjgl:lwjgl"]) continue;
+        NSString *version = [library[@"artifact"][@"version"] isKindOfClass:NSString.class]
+            ? library[@"artifact"][@"version"] : @"";
+        if (version.length) return version;
+    }
+    return [self requiredLWJGLVersionForMinecraftVersion:minecraftVersion];
+}
+
 + (NSInteger)requiredJavaVersionForMinecraftVersion:(NSString *)minecraftVersion {
     NSString *version = minecraftVersion.lowercaseString ?: @"";
     if (!version.length) return 8;
@@ -111,10 +130,13 @@
 }
 
 + (BOOL)needsSodiumLWJGLBypassInGameDirectory:(NSString *)gameDirectory
-                              minecraftVersion:(NSString *)minecraftVersion {
+                              minecraftVersion:(NSString *)minecraftVersion
+                                pinnedVersion:(NSString *)pinnedVersion {
     NSArray<NSString *> *mods = [self installedModNamesInGameDirectory:gameDirectory];
     if (![self modsContain:mods keyword:@"sodium"]) return NO;
-    NSString *required = [self requiredLWJGLVersionForMinecraftVersion:minecraftVersion];
+    NSString *required = [self resolvedLWJGLVersionForMinecraftVersion:minecraftVersion
+                                                   declaredInManifest:nil
+                                                       pinnedVersion:pinnedVersion];
     NSString *active = [self activeLWJGLVersionForMinecraftVersion:minecraftVersion];
     return ![required isEqualToString:active];
 }

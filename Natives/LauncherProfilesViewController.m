@@ -21,6 +21,8 @@
 #import "installer/ForgeInstallViewController.h"
 #import "installer/ModpackInstallViewController.h"
 #import "PocketJArchiveService.h"
+#import "PocketJDownloadManager.h"
+#import "PocketJInstanceLayout.h"
 #import "PocketJInstanceVerifier.h"
 #import "PocketJModpackImporter.h"
 #import "SurfaceViewController.h"
@@ -349,6 +351,45 @@ NSNotificationName const LauncherOpenModManagerNotification =
     repaired[@"profiles"] = profiles;
     repaired[@"selectedProfile"] = profileKey;
     saveJSONToFile(repaired, profilesPath);
+    // The instance keeps the Prism metadata, so it can be opened by another
+    // launcher and exported again without losing its components.
+    [PocketJInstanceLayout writeMetadataInInstance:path
+                                              name:instanceName ?: profileKey
+                                  minecraftVersion:profile[@"pocketjMinecraftVersion"] ?: @""
+                                           loader:profile[@"pocketjLoader"] ?: @"vanilla"
+                                    loaderVersion:profile[@"pocketjLoaderVersion"] ?: @""
+                                            error:nil];
+}
+
+/// Remember where an imported instance came from. The record keeps the
+/// format, the hash of the archive and the time of the import.
+- (void)writeImportRecordForDescriptor:(PJModpackDescriptor *)descriptor
+                           instancePath:(NSString *)path
+                               archive:(NSURL *)archive {
+    NSString *folder = [path stringByAppendingPathComponent:@".pocketj"];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder
+                             withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSData *data = [NSData dataWithContentsOfURL:archive];
+    NSString *hash = @"";
+    if (data.length) {
+        NSString *digest = [PocketJDownloadManager sha256ForFileAtPath:archive.path];
+        hash = digest ?: @"";
+    }
+    NSDictionary *record = @{
+        @"source": descriptor.formatName ?: @"",
+        @"format": @(descriptor.format),
+        @"minecraftVersion": descriptor.minecraftVersion ?: @"",
+        @"loader": descriptor.loader ?: @"vanilla",
+        @"loaderVersion": descriptor.loaderVersion ?: @"",
+        @"archive": archive.lastPathComponent ?: @"",
+        @"sha256": hash,
+        @"importedAt": @([[NSDate date] timeIntervalSince1970]),
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:record
+                                                  options:NSJSONWritingPrettyPrinted error:NULL];
+    if (!json.length) return;
+    [json writeToFile:[folder stringByAppendingPathComponent:@"install.json"]
+              options:NSDataWritingAtomic error:NULL];
 }
 
 - (BOOL)mergeImportedDirectory:(NSString *)source
@@ -506,6 +547,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                     [self applyImportedDescriptor:descriptor
                                      instancePath:destination
                                      instanceName:instanceName];
+                    [self writeImportRecordForDescriptor:descriptor
+                                            instancePath:destination
+                                                archive:url];
                     NSString *manifestName=[NSFileManager.defaultManager fileExistsAtPath:[destination stringByAppendingPathComponent:@"modrinth.index.json"]] ? @"modrinth.index.json":([NSFileManager.defaultManager fileExistsAtPath:[destination stringByAppendingPathComponent:@"manifest.json"]] ? @"manifest.json":nil);
                     if (manifestName) {
                         NSString *cache=[destination stringByAppendingPathComponent:@".pocketj-cache"];
@@ -665,6 +709,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                             @"PocketJPendingLoaderBeforeVersions"]) {
         [defaults removeObjectForKey:key];
     }
+    // The components of the instance changed, so its Prism metadata has to
+    // follow.
+    [PocketJInstanceLayout writeMetadataInInstance:[self.instancesRoot stringByAppendingPathComponent:instance]
+                                              name:instance
+                                  minecraftVersion:minecraftVersion ?: @""
+                                           loader:loader
+                                    loaderVersion:loaderVersion ?: @""
+                                            error:nil];
     showDialog(localize(@"加载器安装完成", nil),
         [NSString stringWithFormat:localize(@"已为实例写入 %@。", nil),
             installedVersion]);

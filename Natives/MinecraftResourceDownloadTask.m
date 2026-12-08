@@ -8,6 +8,8 @@
 #import "LauncherPreferences.h"
 #import "MinecraftResourceDownloadTask.h"
 #import "MinecraftResourceUtils.h"
+#import "PocketJDownloadManager.h"
+#import "PocketJSourceRegistry.h"
 #import "PLProfiles.h"
 #import "UnzipKit.h"
 #import "ios_uikit_bridge.h"
@@ -16,6 +18,11 @@
 @interface MinecraftResourceDownloadTask ()
 @property AFURLSessionManager* manager;
 @property(atomic) BOOL terminalFailureDelivered;
+/// How many files of the batch were registered and how many finished.
+@property(atomic) NSUInteger registeredFileCount;
+@property(atomic) NSUInteger finishedFileCount;
+/// The request of every file, so a single file can be retried or stopped.
+@property(atomic) NSMutableDictionary<NSString *, PJDownloadRequest *> *requestsByName;
 @end
 
 @implementation MinecraftResourceDownloadTask
@@ -29,13 +36,21 @@
     self.manager = [[AFURLSessionManager alloc] initWithSessionConfiguration:configuration];
     self.fileList = [NSMutableArray new];
     self.progressList = [NSMutableArray new];
+    self.requestsByName = [NSMutableDictionary new];
     return self;
 }
 
 // Add file to the queue
+/// Fetch one file.
+///
+/// The transfer itself is done by PocketJDownloadManager, the single download
+/// implementation of the launcher: it registers the whole batch before it
+/// starts, verifies the file, resumes an interrupted transfer and falls back
+/// to the next candidate source. The progress of every file is still reported
+/// through the progress tree of this task.
+/// See PLAN_v1.8.md P2-01 and P2-02.
 - (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path success:(void (^)())success {
     BOOL fileExists = [NSFileManager.defaultManager fileExistsAtPath:path];
-    NSString *resumePath = [path stringByAppendingString:@".pocketj.resume"];
     NSString *entryClass = self.metadata[@"mainClass"];
     BOOL checksFabricEntry = [altName hasPrefix:@"net.fabricmc:fabric-loader:"] &&
         [entryClass hasPrefix:@"net.fabricmc.loader."] && [entryClass hasSuffix:@".KnotClient"];
@@ -52,7 +67,6 @@
         return [[archive extractDataFromFile:entry error:nil] length] > 0;
     };
     if (fileExists && verifyFile()) {
-        [NSFileManager.defaultManager removeItemAtPath:resumePath error:nil];
         NSLog(@"[MCDL] Reusing verified local file %@", altName ?: path.lastPathComponent);
         if (success) success();
         return nil;
@@ -68,75 +82,12 @@
             localize(@"缺少必要文件 %@，且没有可用的下载地址。", nil), name]];
         return nil;
     }
-    NSURLRequest *request = [NSURLRequest requestWithURL:downloadURL];
-    NSProgress *verified = [NSProgress discreteProgressWithTotalUnitCount:1];
-    NSURL *(^destination)(NSURL *, NSURLResponse *) = ^NSURL *(NSURL *targetPath, NSURLResponse *response) {
-        NSLog(@"[MCDL] Downloading %@", name);
-        [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-        return [NSURL fileURLWithPath:path];
-    };
-    void (^completion)(NSURLResponse *, NSURL *, NSError *) =
-    ^(NSURLResponse *response, NSURL *filePath, NSError *error) {
-        if (error != nil) {
-            NSData *resumeData = error.userInfo[@"NSURLSessionDownloadTaskResumeData"];
-            if ([resumeData isKindOfClass:NSData.class] && resumeData.length > 0) {
-                [NSFileManager.defaultManager createDirectoryAtPath:
-                    resumePath.stringByDeletingLastPathComponent
-                    withIntermediateDirectories:YES attributes:nil error:nil];
-                [resumeData writeToFile:resumePath options:NSDataWritingAtomic error:nil];
-                NSLog(@"[MCDL] Saved resume data for %@ (%lu bytes)", name,
-                    (unsigned long)resumeData.length);
-            } else {
-                [NSFileManager.defaultManager removeItemAtPath:resumePath error:nil];
-            }
-            if (self.progress.cancelled) {
-                return;
-            }
-            [self finishDownloadWithError:error file:name];
-        } else if (!self.progress.cancelled) {
-            [NSFileManager.defaultManager removeItemAtPath:resumePath error:nil];
-            if (!verifyFile()) {
-                NSString *reason = checksFabricEntry
-                    ? @"Fabric Loader integrity or KnotClient entry check failed"
-                    : @"SHA1 or file check failed";
-                [self finishDownloadWithErrorString:[NSString stringWithFormat:@"Failed to verify file %@: %@", path.lastPathComponent, reason]];
-                return;
-            }
-            if (success) success();
-            verified.completedUnitCount = 1;
-        }
-    };
 
-    NSURLSessionDownloadTask *task;
-    NSData *resumeData = [NSData dataWithContentsOfFile:resumePath];
-    if (resumeData.length > 0) {
-        NSLog(@"[MCDL] Resuming interrupted download %@", name);
-        task = [self.manager downloadTaskWithResumeData:resumeData
-            progress:nil destination:destination completionHandler:completion];
-    } else {
-        task = [self.manager downloadTaskWithRequest:request
-            progress:nil destination:destination completionHandler:completion];
-    }
-
-    if (task) {
-        // Register every file before any task is resumed. Maven artifacts can
-        // omit size and SHA-1, and URLSession can finish byte progress before
-        // the destination file has been moved and verified.
-        [self addDownloadTaskToProgress:task size:size verified:verified name:name];
-    }
-
-    return task;
-}
-
-- (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path {
-    return [self createDownloadTask:url size:size sha:sha altName:altName toPath:path success:nil];
-}
-
-- (void)addDownloadTaskToProgress:(NSURLSessionDownloadTask *)task size:(NSUInteger)size
-                         verified:(NSProgress *)verified name:(NSString *)name {
-    NSProgress *progress = [self.manager downloadProgressForTask:task];
+    // Register the file before it is fetched, so the progress never reaches
+    // 100 percent while a file is still missing.
+    NSProgress *progress = [NSProgress progressWithTotalUnitCount:size > 0 ? size : 1];
     progress.kind = NSProgressKindFile;
+    NSProgress *verified = [NSProgress discreteProgressWithTotalUnitCount:1];
     @synchronized (self) {
         [self.progressList addObject:progress];
         [self.fileList addObject:name];
@@ -148,6 +99,74 @@
             [self.progress addChild:progress withPendingUnitCount:size];
         }
     }
+
+    NSString *sourceIdentifier = [PocketJSourceRegistry.shared identifierForURL:downloadURL];
+    PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:
+        [NSString stringWithFormat:@"mcdl:%@", name]
+                                                                      remoteURL:downloadURL.absoluteString
+                                                                      localPath:path
+                                                                sourceIdentifier:sourceIdentifier];
+    request.sha1 = sha ?: @"";
+    request.expectedSize = @(size);
+    request.customVerifier = ^BOOL(NSString *verifiedPath) {
+        return verifyFile();
+    };
+    __weak typeof(self) weakSelf = self;
+    request.progress = ^(double fraction) {
+        progress.completedUnitCount = (long long)(fraction * (double)progress.totalUnitCount);
+    };
+    request.completion = ^(BOOL succeeded, NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (succeeded) {
+            verified.completedUnitCount = 1;
+            if (success) success();
+            [strongSelf fileDidFinish];
+            return;
+        }
+        if (strongSelf.progress.cancelled) return;
+        [strongSelf finishDownloadWithError:error file:name];
+    };
+    NSLog(@"[MCDL] Downloading %@", name);
+    self.requestsByName[name] = request;
+    self.registeredFileCount++;
+    [PocketJDownloadManager.shared enqueueRequest:request];
+    // The manager owns the transfer, so there is no session task to resume.
+    return nil;
+}
+
+- (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path {
+    return [self createDownloadTask:url size:size sha:sha altName:altName toPath:path success:nil];
+}
+
+/// Fetch one file of the batch again.
+- (void)retryFileNamed:(NSString *)name {
+    PJDownloadRequest *request = self.requestsByName[name];
+    if (!request) return;
+    request.cancelled = NO;
+    request.finished = NO;
+    [PocketJDownloadManager.shared enqueueRequest:request];
+}
+
+/// Stop one file of the batch.
+- (void)cancelFileNamed:(NSString *)name {
+    PJDownloadRequest *request = self.requestsByName[name];
+    if (!request) return;
+    [PocketJDownloadManager.shared cancelRequest:request];
+}
+
+/// One file of the batch finished. The batch completion runs once every
+/// registered file is on disk.
+- (void)fileDidFinish {
+    NSUInteger finished = ++self.finishedFileCount;
+    NSUInteger registered = self.registeredFileCount;
+    if (!registered || finished < registered) return;
+    void (^completion)(void) = self.batchCompletion;
+    if (!completion) return;
+    self.batchCompletion = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        completion();
+    });
 }
 
 - (void)downloadVersionMetadata:(NSDictionary *)version success:(void (^)())success {
@@ -381,6 +400,9 @@
 
 - (void)downloadVersion:(NSDictionary *)version {
     [self prepareForDownload];
+    // A new batch starts with an empty list, so the state of an earlier
+    // installation is not mixed into this one.
+    [PocketJDownloadManager.shared registerRequests:@[]];
     if (!getPrefBool(@"general.check_sha") && !self.forceIntegrityCheck) {
         NSString *versionId = version[@"id"];
         if ([versionId isEqualToString:@"latest-release"]) {
@@ -505,10 +527,19 @@
 - (void)cancel {
     [self.progress cancel];
     [self.textProgress cancel];
+    [PocketJDownloadManager.shared cancel];
     [self.manager invalidateSessionCancelingTasks:YES resetSession:YES];
 }
 
 - (void)setNetworkTasksSuspended:(BOOL)suspended {
+    // The transfers belong to the shared download manager, so the pause has
+    // to reach it. The session of this task is kept for the requests that
+    // still use it.
+    if (suspended) {
+        [PocketJDownloadManager.shared pause];
+    } else {
+        [PocketJDownloadManager.shared resume];
+    }
     [self.manager.session
         getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
             for (NSURLSessionTask *task in tasks) {
@@ -539,6 +570,8 @@
         self.terminalFailureDelivered = YES;
     }
     [self.progress cancel];
+    // The batch is over, so the shared manager stops as well.
+    [PocketJDownloadManager.shared cancel];
     [self.manager invalidateSessionCancelingTasks:YES resetSession:YES];
     showDialog(localize(@"Error", nil), error);
     if (self.handleError) self.handleError();

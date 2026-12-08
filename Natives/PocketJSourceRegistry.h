@@ -55,6 +55,16 @@ typedef NS_ENUM(NSInteger, PJSourceMode) {
 /// candidate that answered the last probe.
 - (nullable NSURL *)urlFor:(NSString *)identifier path:(NSString *)path;
 
+/// The logical source a URL belongs to, for example "minecraft-libraries".
+/// Empty when the address is not part of the curated set.
+- (NSString *)identifierForURL:(nullable NSURL *)url;
+
+/// Every candidate address for a full URL, fastest first. The upstream
+/// address is replaced by the mirrors of the same logical source, so the
+/// path stays identical on every host.
+- (NSArray<NSURL *> *)candidateURLsForURL:(nullable NSURL *)url
+                                identifier:(nullable NSString *)identifier;
+
 /// Probe every candidate and rank it by measured throughput. Results are
 /// cached for six hours.
 - (void)probeWithCompletion:(nullable void (^)(void))completion;

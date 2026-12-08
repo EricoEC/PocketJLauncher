@@ -7,6 +7,8 @@ xcrun --sdk macosx clang -fobjc-arc -fblocks -Wno-deprecated-declarations \
   -framework Foundation -I Natives \
   Natives/PocketJEnvironment.c \
   Natives/PocketJModStore.m Natives/PocketJDownloadClient.m \
+  Natives/PocketJDownloadManager.m Natives/PocketJSourceRegistry.m \
+  Tests/PocketJTestPreferenceStubs.m \
   Natives/PocketJAddonService.m Tests/AddonCoreTests.m \
   Natives/PocketJModSearchIndex.m Natives/PocketJCrashDiagnostics.m Natives/PocketJInstanceContext.m \
   Natives/authenticator/PocketJAccountIdentity.m \

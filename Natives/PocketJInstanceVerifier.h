@@ -51,6 +51,18 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)manifestForVersion:(NSString *)versionID
                                        versionsRoot:(NSString *)versionsRoot;
 
+/// Check an instance the way its own layout describes it.
+///
+/// A pack with a manifest is checked against the files the manifest declares,
+/// a game directory is checked against its version manifest, and a bare
+/// directory is checked for the folders a game needs. The result is cached and
+/// reused until the files of the instance change.
++ (NSArray<PJVerificationIssue *> *)verifyInstanceAtPath:(NSString *)instancePath
+                                           gameDirectory:(NSString *)gameDirectory;
+
+/// Drop the cached verification results.
++ (void)clearVerificationCache;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -1,5 +1,5 @@
 #include "PocketJEnvironment.h"
-#import "LauncherPreferences.h"
+#import "PocketJPreferenceAccess.h"
 #import "PocketJSourceRegistry.h"
 
 #if __has_include("CurseForgeSecrets.local.h")
@@ -268,6 +268,78 @@ static const NSTimeInterval PocketJSourceProbeTimeout = 6.0;
 
 - (double)measuredThroughputForBase:(NSString *)base identifier:(NSString *)identifier {
     return [self.throughput[identifier][base] doubleValue];
+}
+
+- (NSString *)identifierForURL:(NSURL *)url {
+    if (!url) return @"";
+    NSString *host = url.host.lowercaseString ?: @"";
+    if (!host.length) return @"";
+    for (PJSourceEndpoint *endpoint in self.endpoints) {
+        for (NSString *base in endpoint.allBases) {
+            NSURL *baseURL = [NSURL URLWithString:base];
+            if (!baseURL.host) continue;
+            if ([baseURL.host.lowercaseString isEqualToString:host]) {
+                return endpoint.identifier;
+            }
+        }
+    }
+    return @"";
+}
+
+- (NSArray<NSURL *> *)candidateURLsForURL:(NSURL *)url identifier:(NSString *)identifier {
+    if (!url) return @[];
+    if (!identifier.length) return @[url];
+    PJSourceEndpoint *endpoint = nil;
+    for (PJSourceEndpoint *candidate in self.endpoints) {
+        if ([candidate.identifier isEqualToString:identifier]) {
+            endpoint = candidate;
+            break;
+        }
+    }
+    if (!endpoint) return @[url];
+
+    // The request has to belong to the logical source, otherwise a mirror
+    // would be used for a file it does not host.
+    NSString *path = url.path ?: @"";
+    NSString *matchedBase = nil;
+    for (NSString *base in endpoint.allBases) {
+        NSString *basePath = [NSURL URLWithString:base].path ?: @"";
+        if (basePath.length && [path hasPrefix:basePath]) {
+            matchedBase = base;
+            break;
+        }
+    }
+    if (!matchedBase) {
+        NSString *host = url.host ?: @"";
+        for (NSString *base in endpoint.allBases) {
+            if ([[NSURL URLWithString:base].host ?: @"" isEqualToString:host]) {
+                matchedBase = base;
+                break;
+            }
+        }
+    }
+    if (!matchedBase) return @[url];
+
+    NSString *basePath = [NSURL URLWithString:matchedBase].path ?: @"";
+    NSString *relative = path;
+    if (basePath.length && [relative hasPrefix:basePath]) {
+        relative = [relative substringFromIndex:basePath.length];
+    }
+    while ([relative hasPrefix:@"/"]) relative = [relative substringFromIndex:1];
+
+    NSMutableArray<NSURL *> *candidates = [NSMutableArray array];
+    for (NSString *base in [self candidateBasesFor:identifier]) {
+        NSString *candidatePath = [NSURL URLWithString:base].path ?: @"";
+        NSString *joined = relative.length
+            ? [NSString stringWithFormat:@"%@/%@", base, relative]
+            : base;
+        NSURL *candidate = [NSURL URLWithString:joined];
+        if (!candidate) continue;
+        if ([candidates containsObject:candidate]) continue;
+        [candidates addObject:candidate];
+    }
+    if (!candidates.count) return @[url];
+    return candidates;
 }
 
 #pragma mark - Probing

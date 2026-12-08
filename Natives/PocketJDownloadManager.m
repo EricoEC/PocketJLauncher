@@ -1,0 +1,635 @@
+#include "PocketJEnvironment.h"
+#import "PocketJDownloadManager.h"
+#import "PocketJSourceRegistry.h"
+
+#import <CommonCrypto/CommonDigest.h>
+
+static NSString *const PJDownloadStateKey = @"pocketj.download.state";
+static const NSUInteger PJDownloadAttemptsPerSource = 3;
+static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
+
+@interface PJDownloadRequest ()
+- (instancetype)initWithIdentifier:(NSString *)identifier
+                          remoteURL:(NSString *)remoteURL
+                          localPath:(NSString *)localPath
+                    sourceIdentifier:(NSString *)sourceIdentifier;
+@end
+
+@implementation PJDownloadRequest
+
+- (instancetype)initWithIdentifier:(NSString *)identifier
+                          remoteURL:(NSString *)remoteURL
+                          localPath:(NSString *)localPath
+                    sourceIdentifier:(NSString *)sourceIdentifier {
+    if ((self = [super init])) {
+        _identifier = [identifier copy];
+        _remoteURL = [remoteURL copy];
+        _localPath = [localPath copy];
+        _sourceIdentifier = [sourceIdentifier copy] ?: @"";
+        _expectedSize = @0;
+    }
+    return self;
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<PJDownloadRequest %@ -> %@>", self.identifier, self.localPath.lastPathComponent];
+}
+
+@end
+
+#pragma mark -
+
+@interface PocketJDownloadManager ()
+@property(nonatomic, strong) NSMutableArray<PJDownloadRequest *> *registered;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *progressByIdentifier;
+@property(nonatomic, strong) NSMutableSet<NSString *> *finishedIdentifiers;
+@property(nonatomic, strong) NSMutableSet<NSString *> *failedIdentifiers;
+/// Requests that already reported a result. Guarded, because the result is
+/// delivered from the session queue while the queue runs on the work queue.
+@property(nonatomic, strong) NSMutableSet<NSString *> *handledIdentifiers;
+/// Requests that are being fetched right now.
+@property(nonatomic, strong) NSMutableSet<NSString *> *activeIdentifiers;
+@property(nonatomic, strong) dispatch_queue_t workQueue;
+@property(nonatomic, strong) NSURLSession *session;
+@property(nonatomic) NSInteger activeCount;
+@property(nonatomic) BOOL cancelled;
+/// The transfers that are running right now, so they can be paused.
+@property(nonatomic, strong) NSMutableSet<NSURLSessionDataTask *> *tasks;
+@end
+
+@implementation PocketJDownloadManager
+
++ (instancetype)shared {
+    static PocketJDownloadManager *manager;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ manager = [PocketJDownloadManager new]; });
+    return manager;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _registered = [NSMutableArray array];
+        _progressByIdentifier = [NSMutableDictionary dictionary];
+        _finishedIdentifiers = [NSMutableSet set];
+        _failedIdentifiers = [NSMutableSet set];
+        _handledIdentifiers = [NSMutableSet set];
+        _activeIdentifiers = [NSMutableSet set];
+        _tasks = [NSMutableSet set];
+        _maxConcurrentDownloads = 5;
+        _workQueue = dispatch_queue_create("net.pocketj.download", DISPATCH_QUEUE_SERIAL);
+        NSURLSessionConfiguration *configuration =
+            [NSURLSessionConfiguration defaultSessionConfiguration];
+        configuration.HTTPMaximumConnectionsPerHost = 6;
+        configuration.timeoutIntervalForRequest = 30;
+        configuration.timeoutIntervalForResource = 60 * 30;
+        _session = [NSURLSession sessionWithConfiguration:configuration];
+    }
+    return self;
+}
+
+- (NSArray<PJDownloadRequest *> *)requests {
+    return [self.registered copy];
+}
+
+- (BOOL)running {
+    return self.activeCount > 0;
+}
+
+#pragma mark - Hashing
+
++ (nullable NSString *)sha1ForFileAtPath:(NSString *)path {
+    return [self digestForFileAtPath:path useSHA1:YES];
+}
+
++ (nullable NSString *)sha256ForFileAtPath:(NSString *)path {
+    return [self digestForFileAtPath:path useSHA1:NO];
+}
+
++ (nullable NSString *)sha512ForFileAtPath:(NSString *)path {
+    if (!path.length) return nil;
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return nil;
+    unsigned char digest[CC_SHA512_DIGEST_LENGTH];
+    memset(digest, 0, sizeof(digest));
+    CC_SHA512_CTX context;
+    CC_SHA512_Init(&context);
+    @try {
+        while (YES) {
+            NSData *chunk = [handle readDataOfLength:1024 * 1024];
+            if (!chunk.length) break;
+            CC_SHA512_Update(&context, chunk.bytes, (CC_LONG)chunk.length);
+        }
+    } @catch (NSException *exception) {
+        [handle closeFile];
+        return nil;
+    }
+    [handle closeFile];
+    CC_SHA512_Final(digest, &context);
+    NSMutableString *result = [NSMutableString stringWithCapacity:CC_SHA512_DIGEST_LENGTH * 2];
+    for (NSUInteger index = 0; index < CC_SHA512_DIGEST_LENGTH; index++) {
+        [result appendFormat:@"%02x", digest[index]];
+    }
+    return result;
+}
+
++ (nullable NSString *)digestForFileAtPath:(NSString *)path useSHA1:(BOOL)useSHA1 {
+    if (!path.length) return nil;
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    memset(digest, 0, sizeof(digest));
+    BOOL isSHA1 = useSHA1;
+    CC_SHA1_CTX sha1Context;
+    CC_SHA256_CTX sha256Context;
+    if (isSHA1) CC_SHA1_Init(&sha1Context);
+    else CC_SHA256_Init(&sha256Context);
+    @try {
+        while (YES) {
+            NSData *chunk = [handle readDataOfLength:1024 * 1024];
+            if (!chunk.length) break;
+            if (isSHA1) CC_SHA1_Update(&sha1Context, chunk.bytes, (CC_LONG)chunk.length);
+            else CC_SHA256_Update(&sha256Context, chunk.bytes, (CC_LONG)chunk.length);
+        }
+    } @catch (NSException *exception) {
+        [handle closeFile];
+        return nil;
+    }
+    [handle closeFile];
+    if (isSHA1) CC_SHA1_Final(digest, &sha1Context);
+    else CC_SHA256_Final(digest, &sha256Context);
+    CC_LONG digestLength = isSHA1 ? CC_SHA1_DIGEST_LENGTH : CC_SHA256_DIGEST_LENGTH;
+    NSMutableString *result = [NSMutableString stringWithCapacity:digestLength * 2];
+    for (CC_LONG index = 0; index < digestLength; index++) {
+        [result appendFormat:@"%02x", digest[index]];
+    }
+    return result;
+}
+
++ (BOOL)verifyFileAtPath:(NSString *)path sha1:(NSString *)sha1 sha256:(NSString *)sha256 {
+    return [self verifyFileAtPath:path sha1:sha1 sha256:sha256 sha512:nil verifier:nil];
+}
+
++ (BOOL)verifyFileAtPath:(NSString *)path
+                     sha1:(NSString *)sha1
+                   sha256:(NSString *)sha256
+                   sha512:(NSString *)sha512
+                verifier:(BOOL (^)(NSString *))verifier {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSDictionary *attributes = [manager attributesOfItemAtPath:path error:NULL];
+    if (!attributes) return NO;
+    if ([attributes[NSFileSize] longLongValue] <= 0) return NO;
+    if (sha256.length) {
+        NSString *actual = [self sha256ForFileAtPath:path];
+        if (!actual || [actual caseInsensitiveCompare:sha256] != NSOrderedSame) {
+            return NO;
+        }
+    }
+    if (sha1.length) {
+        NSString *actual = [self sha1ForFileAtPath:path];
+        if (!actual || [actual caseInsensitiveCompare:sha1] != NSOrderedSame) {
+            return NO;
+        }
+    }
+    if (sha512.length) {
+        NSString *actual = [self sha512ForFileAtPath:path];
+        if (!actual || [actual caseInsensitiveCompare:sha512] != NSOrderedSame) {
+            return NO;
+        }
+    }
+    if (verifier && !verifier(path)) {
+        return NO;
+    }
+    return YES;
+}
+
+#pragma mark - Batch
+
+- (void)registerRequests:(NSArray<PJDownloadRequest *> *)requests {
+    [self.registered removeAllObjects];
+    [self.progressByIdentifier removeAllObjects];
+    [self.finishedIdentifiers removeAllObjects];
+    [self.failedIdentifiers removeAllObjects];
+    [self.handledIdentifiers removeAllObjects];
+    [self.activeIdentifiers removeAllObjects];
+    for (PJDownloadRequest *request in requests) {
+        [self.registered addObject:request];
+        self.progressByIdentifier[request.identifier] = @0;
+    }
+    [self storeState];
+}
+
+- (double)overallProgress {
+    if (!self.registered.count) return 1.0;
+    double total = 0;
+    for (PJDownloadRequest *request in self.registered) {
+        total += self.progressByIdentifier[request.identifier].doubleValue;
+    }
+    return total / (double)self.registered.count;
+}
+
+- (NSInteger)finishedCount {
+    return (NSInteger)self.finishedIdentifiers.count;
+}
+
+- (NSInteger)failedCount {
+    return (NSInteger)self.failedIdentifiers.count;
+}
+
+- (void)start {
+    if (self.running) return;
+    self.cancelled = NO;
+    [self pumpQueue];
+}
+
+- (void)enqueueRequest:(PJDownloadRequest *)request {
+    BOOL known = [self.registered containsObject:request];
+    if (!known) [self.registered addObject:request];
+    self.progressByIdentifier[request.identifier] = @0;
+    @synchronized (self) {
+        // A file that is queued again has to run again.
+        [self.handledIdentifiers removeObject:request.identifier];
+        [self.activeIdentifiers removeObject:request.identifier];
+    }
+    [self storeState];
+    [self pumpQueue];
+}
+
+- (void)cancelRequest:(PJDownloadRequest *)request {
+    request.cancelled = YES;
+}
+
+- (void)pause {
+    @synchronized (self) {
+        for (NSURLSessionDataTask *task in self.tasks) {
+            [task suspend];
+        }
+    }
+}
+
+- (void)resume {
+    @synchronized (self) {
+        for (NSURLSessionDataTask *task in self.tasks) {
+            [task resume];
+        }
+    }
+}
+
+- (void)cancel {
+    self.cancelled = YES;
+    for (PJDownloadRequest *request in self.registered) {
+        request.cancelled = YES;
+    }
+    @synchronized (self) {
+        for (NSURLSessionDataTask *task in self.tasks) {
+            [task cancel];
+        }
+        [self.tasks removeAllObjects];
+    }
+    [self.session invalidateAndCancel];
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration defaultSessionConfiguration];
+    configuration.HTTPMaximumConnectionsPerHost = 6;
+    configuration.timeoutIntervalForRequest = 30;
+    configuration.timeoutIntervalForResource = 60 * 30;
+    self.session = [NSURLSession sessionWithConfiguration:configuration];
+}
+
+#pragma mark - Scheduling
+
+/// Start as many queued requests as the concurrency limit allows. A request
+/// that is already on disk and verified is not fetched again.
+- (void)pumpQueue {
+    dispatch_async(self.workQueue, ^{
+        while (!self.cancelled && self.activeCount < self.maxConcurrentDownloads) {
+            PJDownloadRequest *next = nil;
+            for (PJDownloadRequest *request in self.registered) {
+                @synchronized (self) {
+                    if ([self.handledIdentifiers containsObject:request.identifier]) continue;
+                    if ([self.activeIdentifiers containsObject:request.identifier]) continue;
+                }
+                if ([self isRequestSatisfied:request]) {
+                    [self finishRequest:request success:YES error:nil];
+                    continue;
+                }
+                next = request;
+                break;
+            }
+            if (!next) break;
+            @synchronized (self) {
+                [self.activeIdentifiers addObject:next.identifier];
+            }
+            self.activeCount++;
+            [self runRequest:next];
+        }
+    });
+}
+
+- (BOOL)isRequestSatisfied:(PJDownloadRequest *)request {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager fileExistsAtPath:request.localPath]) return NO;
+    if (!request.sha1.length && !request.sha256.length) {
+        NSDictionary *attributes = [manager attributesOfItemAtPath:request.localPath error:NULL];
+        return [attributes[NSFileSize] longLongValue] > 0;
+    }
+    return [PocketJDownloadManager verifyFileAtPath:request.localPath
+                                              sha1:request.sha1
+                                            sha256:request.sha256];
+}
+
+#pragma mark - Transfer
+
+- (void)runRequest:(PJDownloadRequest *)request {
+    NSArray<NSURL *> *candidates =
+        [PocketJSourceRegistry.shared candidateURLsForURL:[NSURL URLWithString:request.remoteURL]
+                                             identifier:request.sourceIdentifier];
+    if (!candidates.count) {
+        [self finishRequest:request
+                     success:NO
+                       error:[NSError errorWithDomain:@"PocketJ.Download" code:404
+                            userInfo:@{NSLocalizedDescriptionKey: @"没有可用的下载地址。"}]];
+        return;
+    }
+    [self attemptSource:candidates index:0 request:request];
+}
+
+- (void)attemptSource:(NSArray<NSURL *> *)candidates
+                index:(NSUInteger)index
+              request:(PJDownloadRequest *)request {
+    if (self.cancelled) return;
+    if (index >= candidates.count) {
+        [self finishRequest:request
+                     success:NO
+                       error:[NSError errorWithDomain:@"PocketJ.Download" code:500
+                            userInfo:@{NSLocalizedDescriptionKey: @"所有下载源都失败。"}]];
+        return;
+    }
+    NSURL *url = candidates[index];
+    [self attemptWithURL:url
+               candidate:candidates
+                   index:index
+                 request:request
+                 attempt:0];
+}
+
+- (void)attemptWithURL:(NSURL *)url
+             candidate:(NSArray<NSURL *> *)candidates
+                 index:(NSUInteger)index
+               request:(PJDownloadRequest *)request
+               attempt:(NSUInteger)attempt {
+    if (self.cancelled) return;
+    NSString *partialPath = [request.localPath stringByAppendingString:@".part"];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    [manager createDirectoryAtPath:[request.localPath stringByDeletingLastPathComponent]
+        withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    unsigned long long existing = 0;
+    NSDictionary *attributes = [manager attributesOfItemAtPath:partialPath error:NULL];
+    if (attributes) existing = [attributes[NSFileSize] unsignedLongLongValue];
+
+    NSMutableURLRequest *urlRequest = [NSMutableURLRequest requestWithURL:url
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
+    if (existing > 0) {
+        // Resume: ask the server for the rest of the file.
+        [urlRequest setValue:[NSString stringWithFormat:@"bytes=%llu-", existing]
+            forHTTPHeaderField:@"Range"];
+    }
+
+    NSFileHandle *handle = nil;
+    if (existing > 0) {
+        handle = [NSFileHandle fileHandleForWritingAtPath:partialPath];
+        [handle seekToEndOfFile];
+    } else {
+        [manager removeItemAtPath:partialPath error:NULL];
+        if (![manager createFileAtPath:partialPath contents:[NSData data] attributes:nil]) {
+            [self finishRequest:request
+                         success:NO
+                           error:[NSError errorWithDomain:@"PocketJ.Download" code:500
+                                userInfo:@{NSLocalizedDescriptionKey: @"无法写入临时文件。"}]];
+            return;
+        }
+        handle = [NSFileHandle fileHandleForWritingAtPath:partialPath];
+    }
+
+    __block long long written = (long long)existing;
+    __block long long total = request.expectedSize.longLongValue;
+    __block BOOL truncated = NO;
+    // The task has to exist before the completion can remove it from the
+    // list of running transfers.
+    __block NSURLSessionDataTask *task = nil;
+    task = [self.session dataTaskWithRequest:urlRequest
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            @synchronized (self) {
+                if (task) [self.tasks removeObject:task];
+            }
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+                ? [(NSHTTPURLResponse *)response statusCode] : 0;
+            if (error || !data.length || (status != 200 && status != 206)) {
+                [handle closeFile];
+                [self finishAttemptWithURL:url
+                                  candidate:candidates
+                                      index:index
+                                    request:request
+                                    attempt:attempt
+                                     error:error ?: [NSError errorWithDomain:@"PocketJ.Download"
+                                            code:status ?: 0
+                                        userInfo:@{NSLocalizedDescriptionKey:
+                                            [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status]}]];
+                return;
+            }
+            if (status == 200 && existing > 0) {
+                // The server ignored the range request and sent the whole
+                // file, so the partial file has to start over.
+                truncated = YES;
+                [handle closeFile];
+                [manager removeItemAtPath:partialPath error:NULL];
+                [self attemptWithURL:url
+                           candidate:candidates
+                               index:index
+                             request:request
+                             attempt:attempt + 1];
+                return;
+            }
+            @try {
+                [handle writeData:data];
+            } @catch (NSException *exception) {
+                [handle closeFile];
+                [self finishAttemptWithURL:url
+                                  candidate:candidates
+                                      index:index
+                                    request:request
+                                    attempt:attempt
+                                     error:[NSError errorWithDomain:@"PocketJ.Download" code:500
+                                          userInfo:@{NSLocalizedDescriptionKey:
+                                              exception.reason ?: @"写入下载文件失败。"}]];
+                return;
+            }
+            [handle closeFile];
+            written += (long long)data.length;
+            if (total <= 0) {
+                total = written;
+            }
+            double fraction = total > 0 ? MIN(1.0, (double)written / (double)total) : 0.0;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.progressByIdentifier[request.identifier] = @(fraction);
+                if (request.progress) request.progress(fraction);
+                if (self.progressHandler) self.progressHandler(request, fraction);
+            });
+            [self finishAttemptWithURL:url
+                              candidate:candidates
+                                  index:index
+                                request:request
+                                attempt:attempt
+                                 error:nil];
+        }];
+    @synchronized (self) {
+        [self.tasks addObject:task];
+    }
+    [task resume];
+}
+
+- (void)finishAttemptWithURL:(NSURL *)url
+                   candidate:(NSArray<NSURL *> *)candidates
+                       index:(NSUInteger)index
+                     request:(PJDownloadRequest *)request
+                     attempt:(NSUInteger)attempt
+                       error:(NSError *)error {
+    if (!error && request.cancelled) {
+        [self finishRequest:request
+                     success:NO
+                       error:[NSError errorWithDomain:@"PocketJ.Download" code:NSUserCancelledError
+                            userInfo:@{NSLocalizedDescriptionKey: @"下载已取消。"}]];
+        return;
+    }
+    if (!error) {
+        NSString *partialPath = [request.localPath stringByAppendingString:@".part"];
+        BOOL verified = [PocketJDownloadManager verifyFileAtPath:partialPath
+                                                            sha1:request.sha1
+                                                          sha256:request.sha256
+                                                          sha512:request.sha512
+                                                       verifier:request.customVerifier];
+        if (verified) {
+            NSFileManager *manager = NSFileManager.defaultManager;
+            [manager removeItemAtPath:request.localPath error:NULL];
+            NSError *moveError = nil;
+            if ([manager moveItemAtPath:partialPath toPath:request.localPath error:&moveError]) {
+                [self finishRequest:request success:YES error:nil];
+                return;
+            }
+            error = moveError;
+        } else {
+            error = [NSError errorWithDomain:@"PocketJ.Download" code:422
+                        userInfo:@{NSLocalizedDescriptionKey: @"文件校验失败，已丢弃。"}];
+            [NSFileManager.defaultManager removeItemAtPath:partialPath error:NULL];
+        }
+    }
+    // A source that keeps failing is dropped, so the next one is tried.
+    if (attempt + 1 >= PJDownloadAttemptsPerSource ||
+        error.code != 0) {
+        NSUInteger failures = attempt + 1;
+        if (failures >= PJDownloadFailuresBeforeFallback) {
+            NSLog(@"[Download] %@ failed %lu times on %@, switching to the next source.",
+                request.identifier, (unsigned long)failures, url.host);
+        }
+        [self attemptSource:candidates index:index + 1 request:request];
+        return;
+    }
+    [self attemptWithURL:url
+               candidate:candidates
+                   index:index
+                 request:request
+                 attempt:attempt + 1];
+}
+
+- (void)finishRequest:(PJDownloadRequest *)request success:(BOOL)success error:(NSError *)error {
+    // The result is recorded before anything else, so the same file is never
+    // scheduled twice while the queue is still catching up.
+    @synchronized (self) {
+        if ([self.handledIdentifiers containsObject:request.identifier]) return;
+        [self.handledIdentifiers addObject:request.identifier];
+        [self.activeIdentifiers removeObject:request.identifier];
+    }
+    dispatch_async(self.workQueue, ^{
+        if (success) {
+            request.finished = YES;
+            [self.finishedIdentifiers addObject:request.identifier];
+            self.progressByIdentifier[request.identifier] = @1;
+        } else if (!request.optional) {
+            [self.failedIdentifiers addObject:request.identifier];
+        }
+        self.activeCount = MAX(0, self.activeCount - 1);
+        // The state is written before the caller is notified, so a crash
+        // right after the notification cannot lose the batch.
+        [self storeState];
+        [self pumpQueue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (request.completion) request.completion(success, error);
+            if (self.completionHandler) self.completionHandler(request, success, error);
+        });
+    });
+}
+
+#pragma mark - Persisted state
+
+- (NSString *)statePath {
+    NSString *home = @(PocketJGetEnv("POCKETJ_HOME"));
+    return [home stringByAppendingPathComponent:@"download-state.json"];
+}
+
+- (void)storeState {
+    NSMutableArray *entries = [NSMutableArray array];
+    for (PJDownloadRequest *request in self.registered) {
+        if ([self.finishedIdentifiers containsObject:request.identifier]) continue;
+        [entries addObject:@{
+            @"identifier": request.identifier,
+            @"remoteURL": request.remoteURL,
+            @"localPath": request.localPath,
+            @"source": request.sourceIdentifier,
+            @"sha1": request.sha1 ?: @"",
+            @"sha256": request.sha256 ?: @"",
+            @"size": request.expectedSize ?: @0,
+            @"optional": @(request.optional),
+        }];
+    }
+    NSDictionary *state = @{@"requests": entries, @"date": @([[NSDate date] timeIntervalSince1970])};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:NULL];
+    if (!data.length) return;
+    [NSFileManager.defaultManager createDirectoryAtPath:[self.statePath stringByDeletingLastPathComponent]
+                             withIntermediateDirectories:YES attributes:nil error:NULL];
+    [data writeToFile:self.statePath options:NSDataWritingAtomic error:NULL];
+}
+
++ (NSArray<PJDownloadRequest *> *)restorableRequests {
+    NSString *home = @(PocketJGetEnv("POCKETJ_HOME"));
+    NSString *path = [home stringByAppendingPathComponent:@"download-state.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) return @[];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![parsed isKindOfClass:NSDictionary.class]) return @[];
+    NSArray *entries = [parsed[@"requests"] isKindOfClass:NSArray.class] ? parsed[@"requests"] : @[];
+    NSMutableArray<PJDownloadRequest *> *requests = [NSMutableArray array];
+    for (NSDictionary *entry in entries) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSString *identifier = [entry[@"identifier"] isKindOfClass:NSString.class] ? entry[@"identifier"] : @"";
+        NSString *remoteURL = [entry[@"remoteURL"] isKindOfClass:NSString.class] ? entry[@"remoteURL"] : @"";
+        NSString *localPath = [entry[@"localPath"] isKindOfClass:NSString.class] ? entry[@"localPath"] : @"";
+        if (!identifier.length || !remoteURL.length || !localPath.length) continue;
+        PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:identifier
+                                                                       remoteURL:remoteURL
+                                                                       localPath:localPath
+                                                                 sourceIdentifier:entry[@"source"] ?: @""];
+        request.sha1 = [entry[@"sha1"] isKindOfClass:NSString.class] ? entry[@"sha1"] : @"";
+        request.sha256 = [entry[@"sha256"] isKindOfClass:NSString.class] ? entry[@"sha256"] : @"";
+        request.expectedSize = [entry[@"size"] isKindOfClass:NSNumber.class] ? entry[@"size"] : @0;
+        request.optional = [entry[@"optional"] boolValue];
+        [requests addObject:request];
+    }
+    return requests;
+}
+
++ (void)clearStoredState {
+    NSString *home = @(PocketJGetEnv("POCKETJ_HOME"));
+    NSString *path = [home stringByAppendingPathComponent:@"download-state.json"];
+    [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+}
+
+@end

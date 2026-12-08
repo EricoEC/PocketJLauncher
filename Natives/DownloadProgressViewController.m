@@ -84,14 +84,32 @@
     self.fileListCount = files.count;
 
     NSInteger completedFiles = 0;
-    for (NSProgress *fileProgress in progresses) {
-        if (fileProgress.finished) completedFiles++;
+    NSString *currentFile = nil;
+    for (NSUInteger index = 0; index < progresses.count; index++) {
+        NSProgress *fileProgress = progresses[index];
+        if (fileProgress.finished) {
+            completedFiles++;
+            continue;
+        }
+        if (!currentFile && fileProgress.fractionCompleted > 0 &&
+            index < files.count) {
+            currentFile = files[index];
+        }
     }
+    NSInteger remaining = (NSInteger)files.count - completedFiles;
     NSInteger percentage = (NSInteger)round(self.task.textProgress.fractionCompleted * 100.0);
-    self.progressSummary = [NSString stringWithFormat:
+    NSMutableString *summary = [NSMutableString stringWithFormat:
         localize(@"已完成 %ld / %ld · %ld%%", nil),
         (long)completedFiles, (long)files.count,
         (long)MAX(0, MIN(percentage, 100))];
+    if (remaining > 0) {
+        [summary appendFormat:@" · %@", [NSString stringWithFormat:
+            localize(@"剩余 %ld 个", nil), (long)remaining]];
+    }
+    if (currentFile.length) {
+        [summary appendFormat:@" · %@", currentFile];
+    }
+    self.progressSummary = summary;
 
     if (countChanged) {
         [self.tableView reloadData];
@@ -110,6 +128,9 @@
         }
     }
     [self.tableView headerViewForSection:0].textLabel.text = self.progressSummary;
+    // The sheet says how many files the batch holds.
+    self.title = [NSString stringWithFormat:localize(@"下载 (%lu)", nil),
+        (unsigned long)files.count];
 }
 
 - (NSString *)tableView:(UITableView *)tableView
@@ -149,12 +170,36 @@ titleForHeaderInSection:(NSInteger)section {
 
     cell.textLabel.text = self.displayFiles[indexPath.row];
     cell.detailTextLabel.text = progress.localizedAdditionalDescription;
+    cell.accessibilityIdentifier = self.displayFiles[indexPath.row];
     [ModernUITheme styleCell:cell destructive:NO];
     UIColor *cellBackground = ModernUITheme.usesNativeLiquidGlass
         ? UIColor.clearColor : UIColor.secondarySystemGroupedBackgroundColor;
     cell.backgroundColor = cellBackground;
     cell.contentView.backgroundColor = cellBackground;
     return cell;
+}
+
+/// Every file can be paused, cancelled and fetched again on its own.
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                        point:(CGPoint)point {
+    if (indexPath.row >= (NSInteger)self.displayFiles.count) return nil;
+    NSString *name = self.displayFiles[indexPath.row];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil
+        previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+            UIAction *retry = [UIAction actionWithTitle:localize(@"重新下载", nil)
+                image:[UIImage systemImageNamed:@"arrow.clockwise"]
+                identifier:nil handler:^(__unused UIAction *action) {
+                    [self.task retryFileNamed:name];
+                }];
+            UIAction *cancel = [UIAction actionWithTitle:localize(@"取消", nil)
+                image:[UIImage systemImageNamed:@"xmark.circle"]
+                identifier:nil handler:^(__unused UIAction *action) {
+                    [self.task cancelFileNamed:name];
+                }];
+            return [UIMenu menuWithTitle:name children:@[retry, cancel]];
+        }];
 }
 
 @end

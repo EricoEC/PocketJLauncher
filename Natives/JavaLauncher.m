@@ -548,8 +548,10 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     // Sodium refuses to start when the active LWJGL version is not the one it
     // expects, and it has no way to accept a different build. The launcher
     // disables that single check so the mod keeps working.
+    NSString *pinnedLWJGL = PLProfiles.current.selectedProfile[@"pocketjLwjglVersion"];
     if ([PocketJCompatPreflight needsSodiumLWJGLBypassInGameDirectory:gameDir
-                                                        minecraftVersion:minecraftVersion ?: @""]) {
+                                                        minecraftVersion:minecraftVersion ?: @""
+                                                          pinnedVersion:pinnedLWJGL]) {
         margv[++margc] = "-Dsodium.checks.issue2561=false";
         NSLog(@"[Compat] Disabled the Sodium LWJGL version check for this launch.");
     }

@@ -179,9 +179,12 @@ add_executable(PocketJLauncher
   ModManagerViewController.m
   PocketJModStore.m
   PocketJDownloadClient.m
+  PocketJDownloadManager.m
   PocketJAddonService.m
   PocketJInstanceContext.m
   PocketJInstanceVerifier.m
+  PocketJInstanceLayout.m
+  PocketJSharedResources.m
   PocketJCompatPreflight.m
   PocketJArchiveService.m
   PocketJCrashDiagnostics.m

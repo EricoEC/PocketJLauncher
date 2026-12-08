@@ -9,6 +9,8 @@
 #import "JavaLauncher.h"
 #import "LauncherMenuViewController.h"
 #import "LauncherNavigationController.h"
+#import "PocketJInstanceLayout.h"
+#import "PocketJSharedResources.h"
 #import "LauncherPreferences.h"
 #import "installer/FabricUtils.h"
 #import "installer/modpack/ModpackAPI.h"
@@ -877,6 +879,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 [weakSelf postTaskActive:NO];
             });
         };
+        // The libraries and the assets are shared by every instance. An
+        // instance that still keeps its own copy is migrated once, before the
+        // files are used. A failed migration leaves the instance as it was.
+        [self migrateSelectedInstanceToSharedResources];
         [downloadTask downloadVersion:object];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.task != downloadTask || downloadTask.progress.cancelled) {
@@ -889,6 +895,20 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 context:ProgressObserverContext];
         });
     });
+}
+
+/// Move the libraries and the assets of the selected instance into the shared
+/// root. The instance keeps working when the migration is not possible.
+- (void)migrateSelectedInstanceToSharedResources {
+    NSString *instance = getPrefObject(@"general.game_directory");
+    if (!instance.length) return;
+    NSString *path = [PocketJInstanceLayout instanceRootForName:instance];
+    if (!path.length) return;
+    if ([PocketJSharedResources instanceUsesSharedResources:path]) return;
+    NSError *error = nil;
+    if (![PocketJSharedResources migrateInstanceAtPath:path error:&error]) {
+        NSLog(@"[Shared Resources] Migration skipped: %@", error.localizedDescription);
+    }
 }
 
 - (void)downloadPendingModpack:(NSDictionary *)pending {

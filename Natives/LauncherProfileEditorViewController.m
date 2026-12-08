@@ -4,6 +4,8 @@
 #import "installer/FabricUtils.h"
 #import "LauncherPreferences.h"
 #import "LauncherProfileEditorViewController.h"
+#import "PocketJCompatPreflight.h"
+#import "PocketJInstanceLayout.h"
 #import "MinecraftResourceUtils.h"
 #import "PickTextField.h"
 #import "PLProfiles.h"
@@ -625,7 +627,20 @@
             (NSMutableDictionary *)PLProfiles.current.profileDict;
         profileRoot[@"selectedProfile"] = savedProfileName;
     }
+    // The instance keeps the LWJGL version it uses, so the mapping does not
+    // have to be resolved again on every launch.
+    {
+        NSString *version = self.profile[@"pocketjMinecraftVersion"];
+        if (!version.length) version = self.profile[@"lastVersionId"];
+        self.profile[@"pocketjLwjglVersion"] =
+            [PocketJCompatPreflight resolvedLWJGLVersionForMinecraftVersion:version ?: @""
+                                                           declaredInManifest:nil
+                                                               pinnedVersion:self.profile[@"pocketjLwjglVersion"]];
+    }
     [PLProfiles.current save];
+    // Keep the Prism metadata of the instance in sync with the profile, so the
+    // components always describe the instance that is about to be launched.
+    [self writeInstanceMetadata];
     [NSNotificationCenter.defaultCenter
         postNotificationName:@"LauncherProfilesDidChangeNotification"
                       object:nil];
@@ -637,6 +652,28 @@
     // Dismissing naturally calls the presenting instance list's
     // viewWillAppear. Do not assume a split-view hierarchy here: the modern
     // tab shell presents this editor from a regular navigation controller.
+}
+
+/// Write `instance.cfg` and `mmc-pack.json` for the edited instance.
+- (void)writeInstanceMetadata {
+    NSString *name = self.profile[@"name"];
+    if (!name.length) return;
+    NSString *instancePath = [PocketJInstanceLayout instanceRootForName:name];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    BOOL isDirectory = NO;
+    if (![manager fileExistsAtPath:instancePath isDirectory:&isDirectory] || !isDirectory) {
+        // The instance folder is created by the first launch, so the metadata
+        // is written as soon as it exists.
+        return;
+    }
+    NSString *minecraftVersion = self.profile[@"pocketjMinecraftVersion"];
+    if (!minecraftVersion.length) minecraftVersion = self.profile[@"lastVersionId"];
+    [PocketJInstanceLayout writeMetadataInInstance:instancePath
+                                              name:name
+                                  minecraftVersion:minecraftVersion ?: @""
+                                           loader:self.profile[@"pocketjLoader"] ?: @"vanilla"
+                                    loaderVersion:self.profile[@"pocketjLoaderVersion"] ?: @""
+                                            error:nil];
 }
 
 - (BOOL)isPickFieldAtSection:(NSString *)section key:(NSString *)key {

@@ -196,7 +196,19 @@
             [issues addObject:[[PJVerificationIssue alloc]
                 initWithReason:@"empty-library" path:absolute
                         message:[NSString stringWithFormat:@"运行库为空：%@", path]]];
+            continue;
         }
+        // A library the source does not publish a hash for can only be
+        // checked for its presence. That is reported as unverified and never
+        // as passed.
+        NSDictionary *hashes = [artifact[@"sha1"] isKindOfClass:NSString.class]
+            ? artifact[@"sha1"] : nil;
+        if (![artifact[@"sha1"] length] && ![artifact[@"sha256"] length]) {
+            [issues addObject:[[PJVerificationIssue alloc]
+                initWithReason:@"unverified-library" path:absolute
+                        message:[NSString stringWithFormat:@"运行库没有校验值，只检查了是否存在：%@", path]]];
+        }
+        (void)hashes;
     }
 
     // The client jar.
@@ -229,6 +241,187 @@
         }
     }
 
+    return issues;
+}
+
+
+#pragma mark - Instance verification
+
+static NSString *const PocketJVerificationCacheKey = @"pocketj.verification.cache";
+
++ (NSString *)verificationCachePath {
+    NSString *home = @(PocketJGetEnv("POCKETJ_HOME"));
+    return [home stringByAppendingPathComponent:@"cache/verification.json"];
+}
+
+/// The state of the files an instance is made of. A change of this value
+/// invalidates the cached result.
++ (NSString *)fingerprintForInstance:(NSString *)instancePath
+                       gameDirectory:(NSString *)gameDirectory {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSMutableString *fingerprint = [NSMutableString string];
+    NSArray<NSString *> *roots = @[instancePath ?: @"", gameDirectory ?: @""];
+    for (NSString *root in roots) {
+        if (!root.length) continue;
+        for (NSString *name in @[@"versions", @"libraries", @"assets", @"manifest.json",
+                                 @"modrinth.index.json", @"mmc-pack.json", @"mods"]) {
+            NSString *path = [root stringByAppendingPathComponent:name];
+            NSDictionary *attributes = [manager attributesOfItemAtPath:path error:NULL];
+            if (!attributes) continue;
+            [fingerprint appendFormat:@"%@:%@:%lld;", root.lastPathComponent, name,
+                (long long)[attributes[NSFileModificationDate] timeIntervalSince1970]];
+        }
+    }
+    return fingerprint;
+}
+
++ (NSDictionary *)verificationCache {
+    NSData *data = [NSData dataWithContentsOfFile:[self verificationCachePath]];
+    if (!data.length) return @{};
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [parsed isKindOfClass:NSDictionary.class] ? parsed : @{};
+}
+
++ (void)writeVerificationCache:(NSDictionary *)cache {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:cache options:0 error:NULL];
+    if (!data.length) return;
+    NSString *path = [self verificationCachePath];
+    [NSFileManager.defaultManager createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                             withIntermediateDirectories:YES attributes:nil error:NULL];
+    [data writeToFile:path options:NSDataWritingAtomic error:NULL];
+}
+
++ (void)clearVerificationCache {
+    [NSFileManager.defaultManager removeItemAtPath:[self verificationCachePath] error:NULL];
+}
+
++ (NSArray<PJVerificationIssue *> *)verifyInstanceAtPath:(NSString *)instancePath
+                                           gameDirectory:(NSString *)gameDirectory {
+    if (!instancePath.length) return @[];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSString *fingerprint = [self fingerprintForInstance:instancePath gameDirectory:gameDirectory];
+    NSDictionary *cache = [self verificationCache];
+    NSDictionary *entry = [cache[instancePath] isKindOfClass:NSDictionary.class]
+        ? cache[instancePath] : nil;
+    if (entry && [entry[@"fingerprint"] isEqualToString:fingerprint]) {
+        NSMutableArray<PJVerificationIssue *> *issues = [NSMutableArray array];
+        for (NSDictionary *row in entry[@"issues"] ?: @[]) {
+            if (![row isKindOfClass:NSDictionary.class]) continue;
+            [issues addObject:[[PJVerificationIssue alloc]
+                initWithReason:row[@"reason"] ?: @"unknown"
+                        path:row[@"path"] ?: @""
+                     message:row[@"message"] ?: @""]];
+        }
+        return issues;
+    }
+
+    NSMutableArray<PJVerificationIssue *> *issues = [NSMutableArray array];
+    NSString *versionsRoot = [gameDirectory stringByAppendingPathComponent:@"versions"];
+    NSDictionary *manifest = nil;
+    for (NSString *entry in [manager contentsOfDirectoryAtPath:versionsRoot error:NULL] ?: @[]) {
+        NSString *path = [[versionsRoot stringByAppendingPathComponent:entry]
+            stringByAppendingPathComponent:[entry stringByAppendingPathExtension:@"json"]];
+        NSDictionary *parsed = [self parseJSONAtPath:path];
+        if (!parsed) continue;
+        manifest = parsed;
+        break;
+    }
+    if (manifest) {
+        [issues addObjectsFromArray:[self verifyVersionManifest:manifest gameDirectory:gameDirectory]];
+    }
+
+    // A pack with a manifest declares the files it expects.
+    for (NSString *name in @[@"manifest.json", @"modrinth.index.json"]) {
+        NSString *path = [instancePath stringByAppendingPathComponent:name];
+        NSDictionary *pack = [self parseJSONAtPath:path];
+        if (!pack) continue;
+        NSArray *files = [pack[@"files"] isKindOfClass:NSArray.class] ? pack[@"files"] : @[];
+        for (NSDictionary *file in files) {
+            if (![file isKindOfClass:NSDictionary.class]) continue;
+            NSString *relative = [file[@"path"] isKindOfClass:NSString.class] ? file[@"path"] : @"";
+            if (!relative.length) continue;
+            NSString *absolute = [instancePath stringByAppendingPathComponent:relative];
+            if (![manager fileExistsAtPath:absolute]) {
+                [issues addObject:[[PJVerificationIssue alloc]
+                    initWithReason:@"missing-pack-file" path:absolute
+                            message:[NSString stringWithFormat:@"整合包缺少文件：%@", relative]]];
+            }
+        }
+    }
+
+    // The components of the instance have to describe the same instance as the
+    // profile that starts it.
+    NSDictionary *pack = [self parseJSONAtPath:
+        [instancePath stringByAppendingPathComponent:@"mmc-pack.json"]];
+    NSDictionary *components = [pack[@"components"] isKindOfClass:NSArray.class]
+        ? pack[@"components"] : @[];
+    NSString *packVersion = @"";
+    NSString *packLoader = @"";
+    NSString *packLoaderVersion = @"";
+    NSDictionary *uids = @{
+        @"net.fabricmc.fabric-loader": @"fabric",
+        @"org.quiltmc.quilt-loader": @"quilt",
+        @"net.minecraftforge": @"forge",
+        @"net.neoforged": @"neoforge",
+    };
+    for (NSDictionary *component in components) {
+        if (![component isKindOfClass:NSDictionary.class]) continue;
+        NSString *uid = [component[@"uid"] isKindOfClass:NSString.class] ? component[@"uid"] : @"";
+        NSString *version = [component[@"version"] isKindOfClass:NSString.class] ? component[@"version"] : @"";
+        if ([uid isEqualToString:@"net.minecraft"]) packVersion = version;
+        else if (uids[uid]) {
+            packLoader = uids[uid];
+            packLoaderVersion = version;
+        }
+    }
+    NSDictionary *database = [self parseJSONAtPath:
+        [instancePath stringByAppendingPathComponent:@"launcher_profiles.json"]];
+    NSString *selected = [database[@"selectedProfile"] isKindOfClass:NSString.class]
+        ? database[@"selectedProfile"] : @"";
+    NSDictionary *profile = [database[@"profiles"][selected] isKindOfClass:NSDictionary.class]
+        ? database[@"profiles"][selected] : nil;
+    NSString *profileVersion = [profile[@"pocketjMinecraftVersion"] isKindOfClass:NSString.class]
+        ? profile[@"pocketjMinecraftVersion"] : @"";
+    NSString *profileLoader = [profile[@"pocketjLoader"] isKindOfClass:NSString.class]
+        ? profile[@"pocketjLoader"] : @"";
+    NSString *profileLoaderVersion = [profile[@"pocketjLoaderVersion"] isKindOfClass:NSString.class]
+        ? profile[@"pocketjLoaderVersion"] : @"";
+    if (profileVersion.length && packVersion.length && ![profileVersion isEqualToString:packVersion]) {
+        [issues addObject:[[PJVerificationIssue alloc]
+            initWithReason:@"component-mismatch" path:instancePath
+                    message:[NSString stringWithFormat:
+                        @"实例组件写的是 %@，启动配置写的是 %@。", packVersion, profileVersion]]];
+    }
+    if (profileLoaderVersion.length && packLoaderVersion.length &&
+        ![profileLoaderVersion isEqualToString:packLoaderVersion]) {
+        [issues addObject:[[PJVerificationIssue alloc]
+            initWithReason:@"component-mismatch" path:instancePath
+                    message:[NSString stringWithFormat:
+                        @"实例组件写的是 %@ %@，启动配置写的是 %@ %@。",
+                        packLoader, packLoaderVersion, profileLoader, profileLoaderVersion]]];
+    }
+
+    // A bare directory still needs the folders the game writes into.
+    if (!manifest) {
+        for (NSString *name in @[@"mods", @"config", @"saves"]) {
+            NSString *path = [instancePath stringByAppendingPathComponent:name];
+            BOOL isDirectory = NO;
+            BOOL exists = [manager fileExistsAtPath:path isDirectory:&isDirectory];
+            if (exists && !isDirectory) {
+                [issues addObject:[[PJVerificationIssue alloc]
+                    initWithReason:@"invalid-folder" path:path
+                            message:[NSString stringWithFormat:@"%@ 不是一个文件夹。", name]]];
+            }
+        }
+    }
+
+    NSMutableArray *rows = [NSMutableArray array];
+    for (PJVerificationIssue *issue in issues) {
+        [rows addObject:@{@"reason": issue.reason, @"path": issue.path, @"message": issue.message}];
+    }
+    NSMutableDictionary *updated = cache.mutableCopy ?: [NSMutableDictionary dictionary];
+    updated[instancePath] = @{@"fingerprint": fingerprint, @"issues": rows};
+    [self writeVerificationCache:updated];
     return issues;
 }
 

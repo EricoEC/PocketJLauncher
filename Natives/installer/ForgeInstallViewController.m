@@ -2,6 +2,8 @@
 #import "AFNetworking.h"
 #import "../PocketJSymbols.h"
 #import "ForgeInstallViewController.h"
+#import "PocketJDownloadManager.h"
+#import "PocketJSourceRegistry.h"
 #import "LauncherNavigationController.h"
 #import "JavaLauncher.h"
 #import "WFWorkflowProgressView.h"
@@ -838,25 +840,29 @@ static LauncherNavigationController *PocketJLauncherNavigationController(UIViewC
     NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"tmp.jar"];
     NSDebugLog(@"[%@ Installer] Downloading %@", self.currentVendor, jarURL);
 
-    self.afManager = [AFURLSessionManager new];
-    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:jarURL]];
-    NSURLSessionDownloadTask *downloadTask = [self.afManager downloadTaskWithRequest:request progress:^(NSProgress * _Nonnull progress){
+    // The installer is fetched by the shared download manager, so the mirrors
+    // of the same logical source are tried as well.
+    PJDownloadRequest *downloadRequest = [[PJDownloadRequest alloc]
+        initWithIdentifier:[NSString stringWithFormat:@"installer:%@", jarURL]
+                  remoteURL:jarURL
+                  localPath:outPath
+            sourceIdentifier:[PocketJSourceRegistry.shared identifierForURL:[NSURL URLWithString:jarURL]]];
+    __weak typeof(self) weakSelf = self;
+    downloadRequest.progress = ^(double fraction) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.progressView.fractionCompleted = progress.fractionCompleted;
+            weakSelf.progressView.fractionCompleted = fraction;
         });
-    } destination:^NSURL *(NSURL *targetPath, NSURLResponse *response) {
-        [NSFileManager.defaultManager removeItemAtPath:outPath error:nil];
-        return [NSURL fileURLWithPath:outPath];
-    } completionHandler:^(NSURLResponse *response, NSURL *filePath, NSError *error) {
+    };
+    downloadRequest.completion = ^(BOOL succeeded, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             tableView.allowsSelection = YES;
             [self resetCellAppearance:indexPath];
             self.currentDownloadIndexPath = nil;
             
-            if (error) {
+            if (error || !succeeded) {
                 if (error.code != NSURLErrorCancelled) {
                     NSDebugLog(@"Error: %@", error);
-                    showDialog(localize(@"Error", nil), error.localizedDescription);
+                    showDialog(localize(@"Error", nil), error.localizedDescription ?: localize(@"安装器下载失败。", nil));
                 }
                 [self switchToReadyState];
                 return;
@@ -902,10 +908,10 @@ static LauncherNavigationController *PocketJLauncherNavigationController(UIViewC
                 }];
             }
         });
-    }];
-    
+    };
+
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [downloadTask resume];
+        [PocketJDownloadManager.shared enqueueRequest:downloadRequest];
     });
 }
 

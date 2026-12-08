@@ -131,7 +131,9 @@ static BOOL PJArchiveName(NSString *name) {
         if (![text writeToURL:output atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil; return output;
     }
     UZKArchive *archive=[[UZKArchive alloc] initWithURL:output error:error]; if (!archive) return nil;
-    NSString *prefix=[format isEqual:@"multimc"] ? @".minecraft":(( [format isEqual:@"mrpack"] || [format isEqual:@"curseforge"]) ? @"overrides":@"");
+    // A Prism instance keeps the game files in minecraft/, the pack files next to
+// them. The mrpack and CurseForge formats use overrides/ instead.
+NSString *prefix=[format isEqual:@"multimc"] ? @"minecraft":(( [format isEqual:@"mrpack"] || [format isEqual:@"curseforge"]) ? @"overrides":@"");
     NSSet *include=[NSSet setWithArray:@[@"mods",@"config",@"defaultconfigs",@"resourcepacks",@"shaderpacks",@"saves",@"datapacks",@"options.txt",@"servers.dat"]];
     if (![self addTree:path archive:archive prefix:prefix included:include excluded:exclude error:error]) return nil;
     NSDictionary *manifest; NSString *manifestName;

@@ -114,8 +114,13 @@
     NSString *overrides=manifest[@"overrides"] ?: @"overrides";
     if (![overrides isKindOfClass:NSString.class] || [overrides containsString:@".."] || [overrides hasPrefix:@"/"]) { [downloader finishDownloadWithErrorString:@"Invalid overrides path."]; return; }
     if (self.archiveRootPrefix.length) overrides=[self.archiveRootPrefix stringByAppendingPathComponent:overrides];
-    [ModpackUtils archive:archive extractDirectory:overrides toPath:path error:&error];
-    if (error) { [downloader finishDownloadWithErrorString:error.localizedDescription]; return; }
+    // The overrides are written after the files, so a file that is still
+    // downloading cannot overwrite them.
+    downloader.batchCompletion = ^{
+        NSError *overrideError = nil;
+        [ModpackUtils archive:archive extractDirectory:overrides toPath:path error:&overrideError];
+        if (overrideError) { [downloader finishDownloadWithErrorString:overrideError.localizedDescription]; }
+    };
     NSMutableDictionary *profile=PLProfiles.current.selectedProfile; NSString *mc=manifest[@"minecraft"][@"version"];
     profile[@"lastVersionId"]=mc; profile[@"pocketjMinecraftVersion"]=mc; profile[@"pocketjLoader"]=@"vanilla";
     if (manualImports.count) {

@@ -44,6 +44,11 @@ typedef NS_ENUM(NSInteger, PJCompatSeverity) {
 
 /// The LWJGL the launcher actually loads for that release.
 + (NSString *)activeLWJGLVersionForMinecraftVersion:(NSString *)minecraftVersion;
+/// The LWJGL version an instance uses. A pinned version of the instance wins
+/// over the manifest, and the manifest wins over the mapping table.
++ (NSString *)resolvedLWJGLVersionForMinecraftVersion:(NSString *)minecraftVersion
+                                    declaredInManifest:(nullable NSDictionary *)manifest
+                                        pinnedVersion:(nullable NSString *)pinnedVersion;
 
 /// The Java version the given Minecraft release needs.
 + (NSInteger)requiredJavaVersionForMinecraftVersion:(NSString *)minecraftVersion;
@@ -54,7 +59,8 @@ typedef NS_ENUM(NSInteger, PJCompatSeverity) {
 /// YES when Sodium is installed and the active LWJGL does not match the one
 /// Sodium requires. The launcher then disables Sodium's own version check.
 + (BOOL)needsSodiumLWJGLBypassInGameDirectory:(NSString *)gameDirectory
-                              minecraftVersion:(NSString *)minecraftVersion;
+                              minecraftVersion:(NSString *)minecraftVersion
+                                pinnedVersion:(nullable NSString *)pinnedVersion;
 
 /// Every finding for an instance. An empty result means nothing is known to
 /// be wrong.

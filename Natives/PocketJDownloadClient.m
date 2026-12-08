@@ -1,30 +1,45 @@
 #import "PocketJDownloadClient.h"
+#import "PocketJDownloadManager.h"
+#import "PocketJSourceRegistry.h"
 #include <CommonCrypto/CommonDigest.h>
 
 static NSError *PJDownloadError(NSInteger code, NSString *text) {
     return [NSError errorWithDomain:@"PocketJ.Download" code:code userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(text,nil)}];
 }
-@interface PJDownloadJob : NSObject <NSURLSessionDownloadDelegate>
-@property(nonatomic) NSDictionary *descriptor;
-@property(nonatomic) NSString *identifier;
-@property(nonatomic) NSString *directory;
-@property(nonatomic) NSURLSession *session;
-@property(nonatomic) NSURLSessionDownloadTask *task;
+
+@interface PJDownloadJob : NSObject
+@property(nonatomic, copy) NSDictionary *descriptor;
+@property(nonatomic, copy) NSString *identifier;
+@property(nonatomic, copy) NSString *directory;
 @property(nonatomic, copy) PJDownloadCompletion completion;
 @property(nonatomic, copy) void (^progress)(double);
-@property(nonatomic) NSUInteger attempt;
+@property(nonatomic, copy) void (^cleanup)(void);
+@property(nonatomic, strong) PJDownloadRequest *request;
 @property(nonatomic) BOOL stopped;
 @property(nonatomic) BOOL finished;
-@property(nonatomic, copy) void (^cleanup)(void);
-- (void)start;
 - (void)finish:(NSURL *)file error:(NSError *)error;
 @end
+
 @interface PocketJDownloadClient ()
-@property(nonatomic) NSMutableDictionary<NSString *, PJDownloadJob *> *jobs;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, PJDownloadJob *> *jobs;
+@property(nonatomic, strong) PocketJDownloadManager *manager;
 @end
+
 @implementation PocketJDownloadClient
+
 + (instancetype)shared { static id shared; static dispatch_once_t once; dispatch_once(&once, ^{ shared = [self new]; }); return shared; }
-- (instancetype)init { if ((self = [super init])) _jobs = [NSMutableDictionary dictionary]; return self; }
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _jobs = [NSMutableDictionary dictionary];
+        // The add-on downloads share one manager, so the concurrency limit and
+        // the source list are the same as for every other download.
+        _manager = [PocketJDownloadManager new];
+        _manager.maxConcurrentDownloads = 4;
+    }
+    return self;
+}
+
 - (NSString *)download:(NSDictionary *)descriptor instanceID:(NSString *)identity progress:(void (^)(double))progress completion:(PJDownloadCompletion)completion {
     // Content identity, not the instance's editable name, owns restart/resume data.
     NSString *input = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@", identity, descriptor[@"url"], descriptor[@"filename"], descriptor[@"hashes"][@"sha512"] ?: @"", descriptor[@"hashes"][@"sha256"] ?: @"", descriptor[@"hashes"][@"sha1"] ?: @""];
@@ -46,26 +61,96 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
         // A descriptor can rebuild a request after process termination; opaque
         // NSURLSession resume data is an optional optimization, not the identity.
         [descriptor writeToFile:[job.directory stringByAppendingPathComponent:@"request.plist"] atomically:YES];
-        [job start];
+        [self startJob:job];
     }
     return taskID;
 }
+
+- (void)startJob:(PJDownloadJob *)job {
+    NSDictionary *descriptor = job.descriptor;
+    NSArray<NSString *> *explicit = [descriptor[@"urls"] isKindOfClass:NSArray.class] ? descriptor[@"urls"] : @[];
+    if (!explicit.count) {
+        NSString *single = [descriptor[@"url"] isKindOfClass:NSString.class] ? descriptor[@"url"] : @"";
+        explicit = single.length ? @[single] : @[];
+    }
+    NSURL *first = explicit.firstObject ? [NSURL URLWithString:explicit.firstObject] : nil;
+    if (!first || ![first.scheme.lowercaseString isEqual:@"https"] || !first.host.length) {
+        [self finishJob:job file:nil error:PJDownloadError(400, @"A valid HTTPS download URL is required.")];
+        return;
+    }
+    // The mirrors of the same logical source join the addresses the caller
+    // already knows, so a slow host does not fail the download.
+    NSString *source = [PocketJSourceRegistry.shared identifierForURL:first];
+    NSMutableArray<NSURL *> *candidates = [NSMutableArray array];
+    for (NSURL *candidate in [PocketJSourceRegistry.shared candidateURLsForURL:first identifier:source]) {
+        [candidates addObject:candidate];
+    }
+    for (NSString *string in explicit) {
+        NSURL *candidate = [NSURL URLWithString:string];
+        if (candidate && ![candidates containsObject:candidate]) [candidates addObject:candidate];
+    }
+    if (!candidates.count) {
+        [self finishJob:job file:nil error:PJDownloadError(400, @"A valid HTTPS download URL is required.")];
+        return;
+    }
+
+    NSString *target = [job.directory stringByAppendingPathComponent:@"verified.part"];
+    PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:job.identifier
+                                                                      remoteURL:candidates.firstObject.absoluteString
+                                                                      localPath:target
+                                                                sourceIdentifier:source];
+    request.expectedSize = descriptor[@"size"] ?: @0;
+    NSDictionary *hashes = [descriptor[@"hashes"] isKindOfClass:NSDictionary.class] ? descriptor[@"hashes"] : @{};
+    request.sha512 = [hashes[@"sha512"] isKindOfClass:NSString.class] ? hashes[@"sha512"] : @"";
+    request.sha256 = [hashes[@"sha256"] isKindOfClass:NSString.class] ? hashes[@"sha256"] : @"";
+    request.sha1 = [hashes[@"sha1"] isKindOfClass:NSString.class] ? hashes[@"sha1"] : @"";
+    request.customVerifier = ^BOOL(NSString *path) {
+        NSError *error = nil;
+        return [PocketJDownloadClient verifyFile:[NSURL fileURLWithPath:path]
+                                       descriptor:descriptor
+                                            error:&error];
+    };
+    __weak PJDownloadJob *weakJob = job;
+    request.progress = ^(double fraction) {
+        PJDownloadJob *strongJob = weakJob;
+        if (!strongJob || strongJob.finished || !strongJob.progress) return;
+        strongJob.progress(fraction);
+    };
+    request.completion = ^(BOOL success, NSError *error) {
+        PJDownloadJob *strongJob = weakJob;
+        if (!strongJob) return;
+        if (success) {
+            [NSFileManager.defaultManager removeItemAtPath:[strongJob.directory stringByAppendingPathComponent:@"resume.data"] error:nil];
+            [strongJob finish:[NSURL fileURLWithPath:target] error:nil];
+        } else {
+            [strongJob finish:nil error:error ?: PJDownloadError(500, @"The download failed.")];
+        }
+    };
+    job.request = request;
+    [self.manager enqueueRequest:request];
+}
+
 - (void)pause:(NSString *)taskID {
     @synchronized (self) {
         PJDownloadJob *job = self.jobs[taskID]; if (!job) return; job.stopped = YES;
-        [job.task cancelByProducingResumeData:^(NSData *resumeData) {
-            if (resumeData) [resumeData writeToFile:[job.directory stringByAppendingPathComponent:@"resume.data"] atomically:YES];
-            [job finish:nil error:PJDownloadError(NSURLErrorCancelled, @"Download paused. Retry to resume.")];
-        }];
+        [self.manager cancelRequest:job.request];
+        [job finish:nil error:PJDownloadError(NSURLErrorCancelled, @"Download paused. Retry to resume.")];
     }
 }
+
 - (void)cancel:(NSString *)taskID {
     @synchronized (self) {
-        PJDownloadJob *job = self.jobs[taskID]; if (!job) return; job.stopped = YES; [job.task cancel];
+        PJDownloadJob *job = self.jobs[taskID]; if (!job) return; job.stopped = YES;
+        [self.manager cancelRequest:job.request];
         [NSFileManager.defaultManager removeItemAtPath:job.directory error:nil];
         [job finish:nil error:PJDownloadError(NSURLErrorCancelled, @"Download cancelled.")];
     }
 }
+
+- (void)finishJob:(PJDownloadJob *)job file:(NSURL *)file error:(NSError *)error {
+    [job finish:file error:error];
+}
+
 + (BOOL)verifyFile:(NSURL *)file descriptor:(NSDictionary *)descriptor error:(NSError **)error {
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:file.path error:error];
     if (!attributes) return NO;
@@ -105,59 +190,14 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
 @end
 
 @implementation PJDownloadJob
-- (void)start {
-    if (self.stopped || self.finished) return;
-    NSArray *candidates = self.descriptor[@"urls"] ?: @[self.descriptor[@"url"] ?: @""];
-    NSString *string = candidates[self.attempt % MAX(candidates.count, 1)];
-    NSURL *URL = [NSURL URLWithString:string];
-    if (![URL.scheme.lowercaseString isEqual:@"https"] || !URL.host.length) {
-        [self finish:nil error:PJDownloadError(400, @"A valid HTTPS download URL is required.")]; return;
-    }
-    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.timeoutIntervalForRequest = 30; config.timeoutIntervalForResource = 600;
-    config.HTTPAdditionalHeaders = @{@"User-Agent":@"PocketJLauncher/1.7 (Erico; add-on downloads)"};
-    self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
-    NSData *resumeData = [NSData dataWithContentsOfFile:[self.directory stringByAppendingPathComponent:@"resume.data"]];
-    self.task = resumeData.length && self.attempt == 0 ? [self.session downloadTaskWithResumeData:resumeData] : [self.session downloadTaskWithURL:URL];
-    [self.task resume];
-}
-- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didWriteData:(int64_t)bytes totalBytesWritten:(int64_t)written totalBytesExpectedToWrite:(int64_t)expected {
-    if (!self.progress) return;
-    double fraction = expected > 0 ? MIN(1, (double)written / expected) : 0;
-    dispatch_async(dispatch_get_main_queue(), ^{ if (!self.finished) self.progress(fraction); });
-}
-- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didFinishDownloadingToURL:(NSURL *)location {
-    if (self.stopped || self.finished) return;
-    NSInteger status = [(NSHTTPURLResponse *)task.response statusCode]; NSError *error;
-    if (status < 200 || status >= 300) {
-        [self retry:PJDownloadError(status, [NSString stringWithFormat:NSLocalizedString(@"Download server returned HTTP %ld.",nil), (long)status])]; return;
-    }
-    if (![PocketJDownloadClient verifyFile:location descriptor:self.descriptor error:&error]) { [self retry:error]; return; }
-    NSURL *target = [NSURL fileURLWithPath:[self.directory stringByAppendingPathComponent:@"verified.part"]];
-    [NSFileManager.defaultManager removeItemAtURL:target error:nil];
-    if (![NSFileManager.defaultManager moveItemAtURL:location toURL:target error:&error]) { [self finish:nil error:error]; return; }
-    [NSFileManager.defaultManager removeItemAtPath:[self.directory stringByAppendingPathComponent:@"resume.data"] error:nil];
-    [self finish:target error:nil];
-}
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    if (!error || self.finished || self.stopped || session != self.session) return;
-    NSData *resume = error.userInfo[NSURLSessionDownloadTaskResumeData];
-    if (resume) [resume writeToFile:[self.directory stringByAppendingPathComponent:@"resume.data"] atomically:YES];
-    [self retry:error];
-}
-- (void)retry:(NSError *)error {
-    if (self.stopped || self.finished) return;
-    // Retry transient HTTP/transport failures and corrupt downloads, not permission/not-found errors.
-    if (self.attempt >= 2 || error.code == 403 || error.code == 404) { [self finish:nil error:error]; return; }
-    [self.session invalidateAndCancel]; self.session = nil;
-    NSTimeInterval delay = 1 << self.attempt; self.attempt++;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self start]; });
-}
+
 - (void)finish:(NSURL *)file error:(NSError *)error {
     @synchronized (self) {
         if (self.finished) return; self.finished = YES;
-        [self.session finishTasksAndInvalidate]; self.session = nil;
-        dispatch_async(dispatch_get_main_queue(), ^{ self.completion(file, error); if (self.cleanup) self.cleanup(); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.completion) self.completion(file, error);
+            if (self.cleanup) self.cleanup();
+        });
     }
 }
 @end
