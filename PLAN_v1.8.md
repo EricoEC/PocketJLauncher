@@ -650,6 +650,20 @@ profile 里没有 loader 而版本目录里有 `1.20.1-forge-47.4.20` 这类目�
 Modrinth 的整合包在 `cdn.modrinth.com`，不属于任何镜像路径 → 只有官方一个候选，
 `candidateURLsForURL:` 会原样返回。30 MB 实测 54 s / 550 KB/s，SHA-1 与清单一致。
 
+**回归测试**（`node Tests/v18-download-tests.mjs`，真实网络）：
+
+```
+[harness] asset success=1 error=none
+[harness] verified success=1 error=none          ← 断言 customVerifier 收到的是 .part
+[harness] bad success=0 error=所有下载源都失败：文件校验失败，已丢弃。
+[harness] missing success=0 error=所有下载源都失败：下载失败（HTTP 404）
+[harness] resume success=1 error=none
+PASS: source candidates, hashes, real download, rejected hash, missing file, resume and stored state.
+```
+
+`verified` 这条断言的正是这次的根因：校验器拿到的路径必须以 `.part` 结尾，
+并且下载结束后最终文件必须存在。
+
 ### 9.6 下载详情 sheet 拉不长
 
 `UISheetPresentationController.detents` 只有 `.mediumDetent`，且

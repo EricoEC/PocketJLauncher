@@ -111,6 +111,29 @@ int main(void) {
         assert([PocketJDownloadManager verifyFileAtPath:target sha1:assetHash sha256:@""]);
         assert(![NSFileManager.defaultManager fileExistsAtPath:[target stringByAppendingString:@".part"]]);
 
+        /* --- the custom verifier is handed the .part file, not the final one
+           A verifier that reads the final path never finds the bytes, which
+           made every fresh download fail with "all sources failed". --- */
+        NSString *verifiedTarget = [root stringByAppendingPathComponent:@"out/verified.bin"];
+        PJDownloadRequest *verified = [[PJDownloadRequest alloc] initWithIdentifier:@"verified"
+                                                                          remoteURL:assetURL
+                                                                          localPath:verifiedTarget
+                                                                    sourceIdentifier:@"minecraft-assets"];
+        __block NSString *seenPath = nil;
+        verified.customVerifier = ^BOOL(NSString *path) {
+            seenPath = path;
+            NSDictionary *attributes =
+                [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+            return [attributes[NSFileSize] unsignedLongLongValue] > 0;
+        };
+        [manager registerRequests:@[verified]];
+        [manager start];
+        assert(waitFor(manager, 1, 60));
+        assert(manager.finishedCount == 1);
+        assert([seenPath hasSuffix:@".part"]);
+        assert([seenPath isEqualToString:[verifiedTarget stringByAppendingString:@".part"]]);
+        assert([NSFileManager.defaultManager fileExistsAtPath:verifiedTarget]);
+
         /* --- a wrong hash is rejected and the file is not kept --- */
         NSString *badTarget = [root stringByAppendingPathComponent:@"out/bad.bin"];
         PJDownloadRequest *bad = [[PJDownloadRequest alloc] initWithIdentifier:@"bad"
