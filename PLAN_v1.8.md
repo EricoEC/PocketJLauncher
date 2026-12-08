@@ -644,7 +644,11 @@ profile 里没有 loader 而版本目录里有 `1.20.1-forge-47.4.20` 这类目�
 | Fabric 元数据 | `meta.fabricmc.net` | — | 200（8.9 s，偏慢） |
 | Fabric 运行库 | `maven.fabricmc.net` | `bmclapi2…/maven` | 206 / 206 |
 | Quilt 元数据 | `meta.quiltmc.org` | — | 206 |
-| CurseForge | `api.curseforge.com` | `mod.mcimirror.top/curseforge` | 403（要 API key）/ **206** |
+| CurseForge | `api.curseforge.com` | `mod.mcimirror.top/curseforge` | 200（0.95 s）/ **200（0.27 s）** |
+CurseForge 的探针必须带 `x-api-key`。第一次用裸 `curl` 测出 403，于是误判成「源不可用」——
+实际上 Key 一直在 `Natives/CurseForgeSecrets.local.h`（该文件在 `.gitignore` 里，不进仓库）。
+`PocketJCurseForgeProbeHeaders()` 会把 Key 带进探针，所以源列表里 CurseForge 是绿的。
+
 | Modrinth | `api.modrinth.com` | `mod.mcimirror.top/modrinth` | 200 / 206 |
 
 Modrinth 的整合包在 `cdn.modrinth.com`，不属于任何镜像路径 → 只有官方一个候选，
