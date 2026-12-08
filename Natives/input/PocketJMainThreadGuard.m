@@ -142,10 +142,17 @@ static void *PocketJHookedSDLGetProcAddress(const char *name) {
         rebind_symbols(guarded, sizeof(guarded) / sizeof(struct rebinding));
 
         // 2. Games may resolve SDL through dlsym instead of a direct import.
-        struct rebinding lookups[] = {
-            {"dlsym", (void *)PocketJHookedDlsym, (void *)&pjRealDlsym},
-        };
-        rebind_symbols(lookups, sizeof(lookups) / sizeof(struct rebinding));
+        //    Without a working dlsym the hook would break every lookup, so the
+        //    interception is only installed when the original was found.
+        if (pjRealDlsym) {
+            struct rebinding lookups[] = {
+                {"dlsym", (void *)PocketJHookedDlsym, (void *)&pjRealDlsym},
+            };
+            rebind_symbols(lookups, sizeof(lookups) / sizeof(struct rebinding));
+        } else {
+            NSLog(@"[PocketJ SDL3] dlsym could not be resolved. The SDL text input "
+                @"guard is limited to the responder swizzle.");
+        }
 
         NSLog(@"[PocketJ SDL3] Main-thread guard installed (dlsym=%@, GetProcAddress=%@).",
             pjRealDlsym ? @"hooked" : @"native",
