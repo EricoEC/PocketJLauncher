@@ -183,13 +183,51 @@ int main(void) {
         assert([PocketJDownloadManager verifyFileAtPath:resumeTarget sha1:assetHash sha256:@""]);
         assert(![NSFileManager.defaultManager fileExistsAtPath:partial]);
 
+        /* --- files registered from several threads at once ---
+           The modpack importer queues every file of a pack one by one while
+           the scheduler walks the same array. That race raised
+           "collection was mutated while being enumerated" and killed the
+           process, so the batch state has to survive it. */
+        {
+            PocketJDownloadManager *racer = PocketJDownloadManager.shared;
+            [racer registerRequests:@[]];
+            dispatch_group_t producers = dispatch_group_create();
+            for (int t = 0; t < 4; t++) {
+                dispatch_group_enter(producers);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    for (int i = 0; i < 400; i++) {
+                        NSString *name = [NSString stringWithFormat:@"race-%d-%d", t, i];
+                        PJDownloadRequest *request = [[PJDownloadRequest alloc]
+                            initWithIdentifier:name
+                            remoteURL:@"https://127.0.0.1:1/race"
+                            localPath:[root stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"out/race-%d-%d", t, i]]
+                            sourceIdentifier:@"minecraft-libraries"];
+                        request.optional = YES;
+                        [racer enqueueRequest:request];
+                    }
+                    dispatch_group_leave(producers);
+                });
+            }
+            dispatch_group_wait(producers, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            /* The scheduler ran at the same time and read the progress of the
+               batch. Neither side may corrupt the other. */
+            for (int i = 0; i < 50; i++) {
+                (void)racer.overallProgress;
+                (void)racer.requests.count;
+            }
+            assert(racer.requests.count == 1600);
+            [racer registerRequests:@[]];
+            assert(racer.requests.count == 0);
+        }
+
         /* --- a finished batch leaves nothing to resume --- */
         assert([PocketJDownloadManager restorableRequests].count == 0);
         [PocketJDownloadManager clearStoredState];
 
         /* --- the batch state survives a restart --- */
 
-        puts("PASS: source candidates, hashes, real download, rejected hash, missing file, resume and stored state.");
+        puts("PASS: source candidates, hashes, real download, rejected hash, missing file, resume, concurrent registration and stored state.");
     }
     return 0;
 }

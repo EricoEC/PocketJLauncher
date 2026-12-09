@@ -848,6 +848,79 @@ Team：`Q42CQ5VP5A`。证书源：`/Volumes/苹果开发密钥/开发证书/Appl
 校验：`codesign --verify --deep --strict` 通过，`Authority=Apple Development: Fei Chen (T8WRXVGJF9)`，
 `TeamIdentifier=Q42CQ5VP5A`，`application-identifier=Q42CQ5VP5A.com.Erico.PocketJLauncher`。
 
+## 十二、崩溃修复：下载批次状态的并发修改（2026-12-09）
+
+### 12.1 现场证据
+
+用户在 LiveContainer 里跑 1.8，下载整合包时崩溃。崩溃日志 `LiveContainer-2026-12-09-105145.ips`：
+
+```
+legacyInfo.threadTriggered: {"queue": "net.pocketj.download"}
+exception: EXC_CRASH / SIGABRT
+termination: Abort trap: 6
+asi: libsystem_c.dylib: abort() called
+
+CoreFoundation  __NSFastEnumerationMutationHandler+116
+PocketJLauncher off=690724
+PocketJLauncher off=690072
+libdispatch      _dispatch_call_block_and_release+32
+```
+
+`__NSFastEnumerationMutationHandler` = 「集合在枚举过程中被修改」。
+我们的 dylib 是**在宿主进程里 in-process 运行**的，未捕获的 ObjC 异常 → `std::terminate` → `abort`
+→ 整个 LiveContainer 闪退。
+
+### 12.2 根因
+
+`PocketJDownloadManager.registered` 是一个 `NSMutableArray`，**五处**无锁 fast-enumeration：
+
+| 行 | 位置 | 线程 |
+| --- | --- | --- |
+| 358 | `pumpQueue` 找下一个任务 | `net.pocketj.download` 串行队列 ← 崩在这里 |
+| 284 | `enqueueRequest:` 查重 | 生产者线程 |
+| 686 | `storeState` 存批次状态 | 生产者线程 + 工作队列 |
+| 259 | `overallProgress` | UI 线程 |
+| 329 | `cancel` | 调用线程 |
+
+而 `enqueueRequest:` / `registerRequests:` 里的 `addObject:` / `replaceObjectAtIndex:` /
+`removeAllObjects` **一把锁都没有**。`MinecraftResourceDownloadTask` 在
+`dispatch_get_global_queue` 上**一个文件一个文件**地登记整合包内容，
+每次登记都撞上工作队列的遍历 → 几百个文件时几乎必崩。
+
+`progressByIdentifier` 同样是无锁的 `NSMutableDictionary`：主线程写（`didReceiveData`），
+工作队列读。
+
+### 12.3 修复
+
+| 编号 | 修复 |
+| --- | --- |
+| X-01 | 新增 `stateLock`（`NSRecursiveLock`），所有批次状态的读写都在锁内 |
+| X-02 | 新增 `registeredSnapshot`：**永远不对活数组做 fast-enumeration**，一律遍历锁内的快照 |
+| X-03 | `progressByIdentifier` 的写入也进锁 |
+| X-04 | `PocketJSourceRegistry` 的延迟表加锁 |
+| X-05 | 探针改成 ephemeral session，`timeoutIntervalForResource = 12 s`，再加一道看门狗，超时即按失败计 |
+| X-06 | 测速结果**逐个逻辑源发布**，一个镜像挂住不再拖住另外九个 |
+| X-07 | 冷启动没有缓存时，**镜像优先、官方兜底**，国内第一次下载不再撞慢的官方源 |
+
+### 12.4 回归测试
+
+`Tests/v18-download-tests.mjs` 新增一段：4 个线程各登记 400 个文件，同时读进度，
+断言 1600 个请求都在、批量重置后清空。
+
+**这条测试在修复前必崩**（同一条 `NSGenericException`），修复后通过。
+
+### 12.5 那条英文弹窗
+
+用户截图里的 "A CurseForge file is unavailable for third-party distribution." 从 v1.5 就在代码里，
+`d83c4708` 已经删掉，换成「跳过禁分发文件 + 记入 manualImports」。时间线：
+
+| commit | 事件 |
+| --- | --- |
+| `d83c4708` | 删掉英文文案，改成降级处理 |
+| `f1397628` | 才引入 `PocketJDownloadManager` 和 `net.pocketj.download` 队列 |
+
+带下载队列的版本不可能还有那句英文 → 用户手上的 1.8 是两个不同版本。
+
 ## 附录 A：Forge 无界面安装实测
 
 ```

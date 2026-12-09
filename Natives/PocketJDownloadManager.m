@@ -80,6 +80,13 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 /// Running transfers, keyed by task identifier.
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, PJTransfer *> *transfers;
 @property(nonatomic, strong) NSOperationQueue *delegateQueue;
+/// Guards the batch state.
+///
+/// The producer of the files (the download task registers every file of a
+/// modpack one by one) runs on its own thread while the scheduler walks the
+/// same array on the work queue. Without a lock the fast enumeration raised
+/// "collection was mutated while being enumerated" and killed the process.
+@property(nonatomic, strong) NSRecursiveLock *stateLock;
 @end
 
 @implementation PocketJDownloadManager
@@ -101,6 +108,7 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
         _activeIdentifiers = [NSMutableSet set];
         _tasks = [NSMutableSet set];
         _transfers = [NSMutableDictionary dictionary];
+        _stateLock = [NSRecursiveLock new];
         _maxConcurrentDownloads = 5;
         _workQueue = dispatch_queue_create("net.pocketj.download", DISPATCH_QUEUE_SERIAL);
         _delegateQueue = [NSOperationQueue new];
@@ -119,7 +127,19 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 }
 
 - (NSArray<PJDownloadRequest *> *)requests {
-    return [self.registered copy];
+    [self.stateLock lock];
+    NSArray<PJDownloadRequest *> *snapshot = [self.registered copy];
+    [self.stateLock unlock];
+    return snapshot;
+}
+
+/// A snapshot of the batch. The live array is never enumerated: the producer
+/// thread may add or replace entries at any moment.
+- (NSArray<PJDownloadRequest *> *)registeredSnapshot {
+    [self.stateLock lock];
+    NSArray<PJDownloadRequest *> *snapshot = [self.registered copy];
+    [self.stateLock unlock];
+    return snapshot;
 }
 
 - (BOOL)running {
@@ -236,6 +256,7 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 #pragma mark - Batch
 
 - (void)registerRequests:(NSArray<PJDownloadRequest *> *)requests {
+    [self.stateLock lock];
     [self.registered removeAllObjects];
     [self.progressByIdentifier removeAllObjects];
     [self.finishedIdentifiers removeAllObjects];
@@ -250,24 +271,34 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
         [self.registered addObject:request];
         self.progressByIdentifier[request.identifier] = @0;
     }
+    [self.stateLock unlock];
     [self storeState];
 }
 
 - (double)overallProgress {
-    if (!self.registered.count) return 1.0;
+    NSArray<PJDownloadRequest *> *snapshot = [self registeredSnapshot];
+    if (!snapshot.count) return 1.0;
+    [self.stateLock lock];
     double total = 0;
-    for (PJDownloadRequest *request in self.registered) {
+    for (PJDownloadRequest *request in snapshot) {
         total += self.progressByIdentifier[request.identifier].doubleValue;
     }
-    return total / (double)self.registered.count;
+    [self.stateLock unlock];
+    return total / (double)snapshot.count;
 }
 
 - (NSInteger)finishedCount {
-    return (NSInteger)self.finishedIdentifiers.count;
+    [self.stateLock lock];
+    NSInteger count = (NSInteger)self.finishedIdentifiers.count;
+    [self.stateLock unlock];
+    return count;
 }
 
 - (NSInteger)failedCount {
-    return (NSInteger)self.failedIdentifiers.count;
+    [self.stateLock lock];
+    NSInteger count = (NSInteger)self.failedIdentifiers.count;
+    [self.stateLock unlock];
+    return count;
 }
 
 - (void)start {
@@ -278,6 +309,7 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 
 - (void)enqueueRequest:(PJDownloadRequest *)request {
     if (!request.identifier.length) return;
+    [self.stateLock lock];
     // Two objects for the same file are one file. Appending both downloaded
     // it twice and reported the batch finished only after the second copy.
     PJDownloadRequest *existing = nil;
@@ -295,6 +327,7 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
         [self.registered addObject:request];
     }
     self.progressByIdentifier[request.identifier] = @0;
+    [self.stateLock unlock];
     @synchronized (self) {
         // A file that is queued again has to run again.
         [self.handledIdentifiers removeObject:request.identifier];
@@ -326,7 +359,7 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 
 - (void)cancel {
     self.cancelled = YES;
-    for (PJDownloadRequest *request in self.registered) {
+    for (PJDownloadRequest *request in [self registeredSnapshot]) {
         request.cancelled = YES;
     }
     @synchronized (self) {
@@ -355,7 +388,9 @@ static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
     dispatch_async(self.workQueue, ^{
         while (!self.cancelled && self.activeCount < self.maxConcurrentDownloads) {
             PJDownloadRequest *next = nil;
-            for (PJDownloadRequest *request in self.registered) {
+            // The snapshot is taken under the lock, so the producer thread
+            // can register new files while this loop runs.
+            for (PJDownloadRequest *request in [self registeredSnapshot]) {
                 @synchronized (self) {
                     if ([self.handledIdentifiers containsObject:request.identifier]) continue;
                     if ([self.activeIdentifiers containsObject:request.identifier]) continue;
@@ -550,7 +585,9 @@ didReceiveResponse:(NSURLResponse *)response
         ? MIN(1.0, (double)transfer.written / (double)transfer.total) : 0.0;
     PJDownloadRequest *request = transfer.request;
     dispatch_async(dispatch_get_main_queue(), ^{
+        [self.stateLock lock];
         self.progressByIdentifier[request.identifier] = @(fraction);
+        [self.stateLock unlock];
         if (request.progress) request.progress(fraction);
         if (self.progressHandler) self.progressHandler(request, fraction);
     });
@@ -655,6 +692,7 @@ didCompleteWithError:(NSError *)error {
         [self.activeIdentifiers removeObject:request.identifier];
     }
     dispatch_async(self.workQueue, ^{
+        [self.stateLock lock];
         if (success) {
             request.finished = YES;
             [self.finishedIdentifiers addObject:request.identifier];
@@ -663,6 +701,7 @@ didCompleteWithError:(NSError *)error {
             [self.failedIdentifiers addObject:request.identifier];
         }
         self.activeCount = MAX(0, self.activeCount - 1);
+        [self.stateLock unlock];
         // The state is written before the caller is notified, so a crash
         // right after the notification cannot lose the batch.
         [self storeState];
@@ -683,7 +722,7 @@ didCompleteWithError:(NSError *)error {
 
 - (void)storeState {
     NSMutableArray *entries = [NSMutableArray array];
-    for (PJDownloadRequest *request in self.registered) {
+    for (PJDownloadRequest *request in [self registeredSnapshot]) {
         if ([self.finishedIdentifiers containsObject:request.identifier]) continue;
         [entries addObject:@{
             @"identifier": request.identifier,

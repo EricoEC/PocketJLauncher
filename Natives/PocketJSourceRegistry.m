@@ -120,6 +120,8 @@ didCompleteWithError:(NSError *)error {
 /// Probes that are running, so their session is not deallocated.
 @property(nonatomic, strong) NSMutableSet<PJProbe *> *probes;
 @property(nonatomic) BOOL probing;
+/// Guards the latency table, which the probe writes from its own threads.
+@property(nonatomic, strong) NSRecursiveLock *stateLock;
 @end
 
 @implementation PocketJSourceRegistry
@@ -137,6 +139,7 @@ didCompleteWithError:(NSError *)error {
         _throughput = @{};
         _latency = [NSMutableDictionary dictionary];
         _probes = [NSMutableSet set];
+        _stateLock = [NSRecursiveLock new];
         [self loadCachedRanking];
     }
     return self;
@@ -255,11 +258,37 @@ didCompleteWithError:(NSError *)error {
     NSMutableDictionary *fallback = [NSMutableDictionary dictionary];
     NSMutableDictionary *speed = [NSMutableDictionary dictionary];
     for (PJSourceEndpoint *endpoint in self.endpoints) {
-        fallback[endpoint.identifier] = endpoint.allBases;
+        // Without a measurement the mirrors come first and the upstream host
+        // is the last candidate. The upstream address is the slowest one
+        // almost everywhere outside North America, and the probe replaces
+        // this order as soon as it has an answer.
+        NSMutableArray<NSString *> *order = [endpoint.mirrorBases mutableCopy];
+        [order addObject:endpoint.officialBase];
+        fallback[endpoint.identifier] = order;
         speed[endpoint.identifier] = @{};
     }
     self.ranking = fallback;
     self.throughput = speed;
+}
+
+/// Merge one measured source into the live result and cache it.
+- (void)publishRankingForIdentifier:(NSString *)identifier
+                            ordered:(NSArray<NSString *> *)ordered
+                             speed:(NSDictionary<NSString *, NSNumber *> *)speed
+                           latency:(NSDictionary<NSString *, NSNumber *> *)latency {
+    NSMutableDictionary *liveRanking = [self.ranking mutableCopy];
+    liveRanking[identifier] = ordered;
+    self.ranking = liveRanking;
+    NSMutableDictionary *liveSpeed = [self.throughput mutableCopy];
+    liveSpeed[identifier] = speed;
+    self.throughput = liveSpeed;
+    [self.stateLock lock];
+    NSMutableDictionary *liveLatency = [self.latency mutableCopy];
+    liveLatency[identifier] = latency;
+    [self.latency removeAllObjects];
+    [self.latency addEntriesFromDictionary:liveLatency];
+    [self.stateLock unlock];
+    [self saveRanking];
 }
 
 - (void)saveRanking {
@@ -326,11 +355,17 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (double)measuredLatencyForBase:(NSString *)base identifier:(NSString *)identifier {
-    return [self.latency[identifier][base] doubleValue];
+    [self.stateLock lock];
+    double value = [self.latency[identifier][base] doubleValue];
+    [self.stateLock unlock];
+    return value;
 }
 
 - (BOOL)didRespondForBase:(NSString *)base identifier:(NSString *)identifier {
-    return self.latency[identifier][base] != nil;
+    [self.stateLock lock];
+    BOOL answered = self.latency[identifier][base] != nil;
+    [self.stateLock unlock];
+    return answered;
 }
 
 - (NSString *)identifierForURL:(NSURL *)url {
@@ -466,6 +501,13 @@ didCompleteWithError:(NSError *)error {
             ranking[endpoint.identifier] = ordered;
             speed[endpoint.identifier] = endpointSpeed;
             latency[endpoint.identifier] = endpointLatency;
+            // Publish this source right away. One mirror that never answers
+            // must not keep the other nine from being cached, otherwise the
+            // launcher measures again on every start.
+            [self publishRankingForIdentifier:endpoint.identifier
+                                     ordered:ordered
+                                     speed:endpointSpeed
+                                   latency:endpointLatency];
             dispatch_group_leave(outer);
         });
     }
@@ -504,6 +546,25 @@ didCompleteWithError:(NSError *)error {
     PJProbe *probe = [PJProbe new];
     probe.data = [NSMutableData data];
     probe.start = [NSDate date].timeIntervalSince1970;
+    // The watchdog is the last line of defence. A mirror that trickles bytes
+    // keeps the session alive longer than any timeout, and one slow mirror
+    // must not keep the whole measurement from finishing.
+    __block BOOL finished = NO;
+    NSObject *lock = [NSObject new];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(PocketJSourceProbeTimeout * 3 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized (lock) {
+            if (finished) return;
+            finished = YES;
+        }
+        NSLog(@"[PocketJ Source] The probe of %@ did not answer in time.", base);
+        if (probe.completion) {
+            void (^done)(double, double) = probe.completion;
+            probe.completion = nil;
+            done(0, 0);
+        }
+    });
     NSURLSessionConfiguration *configuration =
         [NSURLSessionConfiguration ephemeralSessionConfiguration];
     configuration.timeoutIntervalForRequest = PocketJSourceProbeTimeout;
@@ -515,6 +576,9 @@ didCompleteWithError:(NSError *)error {
     __weak typeof(self) weakSelf = self;
     __weak typeof(probe) weakProbe = probe;
     probe.completion = ^(double latency, double bytesPerSecond) {
+        @synchronized (lock) {
+            finished = YES;
+        }
         typeof(self) strongSelf = weakSelf;
         typeof(probe) strongProbe = weakProbe;
         if (strongSelf && strongProbe) [strongSelf.probes removeObject:strongProbe];
