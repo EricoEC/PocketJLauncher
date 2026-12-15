@@ -5,6 +5,8 @@
 @interface MinecraftResourceDownloadTask : NSObject
 + (NSDictionary *)versionManifest;
 @property(nonatomic) BOOL maintenance, coreOnly;
+/// Claims the terminal failure UI for an installer-generated dependency.
+@property(atomic, copy) void (^installerProductFailure)(NSString *coordinate);
 @property NSProgress *progress, *textProgress;
 @property NSMutableArray *fileList, *progressList;
 @property NSMutableDictionary* metadata;

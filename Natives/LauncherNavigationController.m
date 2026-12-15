@@ -712,6 +712,11 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)installPendingLoaderForProfile:(NSMutableDictionary *)profile sender:(UIButton *)sender {
     if (self.loaderInstallTask || self.task) return;
+    [self installPendingLoaderForProfile:profile sender:sender forceInstaller:NO];
+}
+
+- (void)installPendingLoaderForProfile:(NSMutableDictionary *)profile sender:(UIButton *)sender forceInstaller:(BOOL)forceInstaller {
+    if (self.loaderInstallTask || self.task) return;
     NSString *loader = profile[@"pocketjLoader"] ?: @"vanilla";
     NSString *minecraftVersion = profile[@"pocketjMinecraftVersion"] ?: profile[@"lastVersionId"];
     if ([minecraftVersion isEqualToString:@"latest-release"]) {
@@ -729,7 +734,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     // Migrated instances may already contain the requested loader while the
     // old profile still points at Vanilla. Reuse that installation first.
     NSString *versionsRoot = [NSString stringWithFormat:@"%s/versions", PocketJGetEnv("POCKETJ_GAME_DIR")];
-    for (NSString *candidate in [NSFileManager.defaultManager contentsOfDirectoryAtPath:versionsRoot error:nil] ?: @[]) {
+    if (!forceInstaller) for (NSString *candidate in [NSFileManager.defaultManager contentsOfDirectoryAtPath:versionsRoot error:nil] ?: @[]) {
         NSString *lower = candidate.lowercaseString;
         if (![lower containsString:loader.lowercaseString] ||
             ![lower containsString:loaderVersion.lowercaseString]) continue;
@@ -739,6 +744,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         NSDictionary *metadata = parseJSONFromFile(jsonPath);
         NSString *base = metadata[@"inheritsFrom"];
         if (![metadata[@"id"] isEqual:candidate] || ![base isEqual:minecraftVersion] || ![metadata[@"mainClass"] length]) continue;
+        if ([@[@"forge", @"neoforge"] containsObject:loader] &&
+            ![PocketJInstanceVerifier verifyLoaderProductsForVersion:candidate minecraftVersion:minecraftVersion
+                loader:loader loaderVersion:loaderVersion gameDirectory:@(PocketJGetEnv("POCKETJ_GAME_DIR")) missing:NULL]) continue;
         profile[@"lastVersionId"] = candidate;
         profile[@"pocketjLoaderInstallPending"] = @NO;
         [PLProfiles.current save];
@@ -1054,6 +1062,39 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self bindStageCompletion:downloadTask];
     [self markSelectedDownloadInterrupted];
     __weak typeof(self) weakSelf = self;
+    NSString *repairIdentity = self.selectedDownloadIdentifier;
+    if (!coreOnly) downloadTask.installerProductFailure = ^(NSString *coordinate) {
+        typeof(self) owner = weakSelf;
+        if (!owner || ![repairIdentity isEqual:owner.selectedDownloadIdentifier] || owner.task || owner.loaderInstallTask) return;
+        NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
+        NSMutableDictionary *installerProfile = [profile mutableCopy];
+        NSArray<NSString *> *parts = [coordinate componentsSeparatedByString:@":"];
+        // Use the exact Forge artifact from the failed manifest; migrated profiles
+        // may still carry an old or missing loader version.
+        if (parts.count >= 3 && [parts[0] isEqual:@"net.minecraftforge"] && [parts[1] isEqual:@"forge"]) {
+            NSRange separator = [parts[2] rangeOfString:@"-"];
+            if (separator.location != NSNotFound) {
+                installerProfile[@"pocketjLoader"] = @"forge";
+                installerProfile[@"pocketjMinecraftVersion"] = [parts[2] substringToIndex:separator.location];
+                installerProfile[@"pocketjLoaderVersion"] = parts[2];
+            }
+        } else if (parts.count >= 3 && [parts[0] isEqual:@"net.neoforged"] && [parts[1] isEqual:@"neoforge"]) {
+            installerProfile[@"pocketjLoader"] = @"neoforge";
+            installerProfile[@"pocketjLoaderVersion"] = parts[2];
+        }
+        NSString *loader = installerProfile[@"pocketjLoader"];
+        NSString *message = [NSString stringWithFormat:localize(@"此文件必须由加载器安装器生成，不能从镜像单独下载。\n%@", nil), coordinate];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"需要重新运行加载器安装器", nil)
+            message:message preferredStyle:UIAlertControllerStyleAlert];
+        if ([@[@"forge", @"neoforge"] containsObject:loader ?: @""]) {
+            [alert addAction:[UIAlertAction actionWithTitle:localize(@"运行安装器", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                if (![repairIdentity isEqual:owner.selectedDownloadIdentifier] || owner.jitEnabling || owner.auditBusy) return;
+                [owner installPendingLoaderForProfile:installerProfile sender:nil forceInstaller:YES];
+            }]];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:localize(@"关闭", nil) style:UIAlertActionStyleCancel handler:nil]];
+        [owner presentViewController:alert animated:YES completion:nil];
+    };
     downloadTask.downloadPlanReady = ^(BOOL needsDownload) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (weakSelf.task != downloadTask) return;

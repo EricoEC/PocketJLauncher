@@ -6,6 +6,7 @@
 #import "MinecraftResourceDownloadTask.h"
 #import "MinecraftResourceUtils.h"
 #import "Core/PJLaunchCoordinator.h"
+#import "Core/PJInstallerProduct.h"
 #import "PocketJSharedResources.h"
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
@@ -326,8 +327,10 @@
     for (NSDictionary *library in self.metadata[@"libraries"]) {
         NSString *name = library[@"name"];
 
+        if ([library[@"skip"] boolValue]) continue;
+        BOOL installerProduct = PJIsInstallerProduct(library);
         NSMutableDictionary *artifact = [library[@"downloads"][@"artifact"] mutableCopy];
-        if ((artifact == nil || ![artifact[@"url"] length]) && [name containsString:@":"]) {
+        if (!installerProduct && (artifact == nil || ![artifact[@"url"] length]) && [name containsString:@":"]) {
             NSLog(@"[MCDL] Unknown artifact object for %@, attempting to generate one", name);
             artifact = artifact ?: [[NSMutableDictionary alloc] init];
             NSString *prefix = library[@"url"] == nil ? @"https://libraries.minecraft.net/" : [library[@"url"] stringByReplacingOccurrencesOfString:@"http://" withString:@"https://"];
@@ -352,7 +355,6 @@
             }
         }
 
-        if ([library[@"skip"] boolValue]) continue;
         NSString *relative = artifact[@"path"];
         NSString *clientID = self.metadata[@"pocketjClientID"];
         BOOL client = library == [self.metadata[@"libraries"] lastObject];
@@ -367,6 +369,15 @@
         NSString *sha = artifact[@"sha1"];
         NSUInteger size = [artifact[@"size"] unsignedLongLongValue];
         NSString *url = artifact[@"url"];
+
+        if (installerProduct) {
+            if (![PocketJDownloadManager verifyFileAtPath:path sha1:sha sha256:nil sha512:nil expectedSize:size verifier:nil]) {
+                [self finishDownloadWithErrorString:[NSString stringWithFormat:
+                    localize(@"加载器生成的文件缺失或损坏：%@。", nil), name] installerProduct:name];
+                return nil;
+            }
+            continue;
+        }
 
         NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:name toPath:path success:nil];
         if (task) {
@@ -542,6 +553,7 @@
     self.batchCompletion = nil;
     self.downloadPlanReady = nil;
     self.handleError = nil;
+    self.installerProductFailure = nil;
     @synchronized (self) {
         for (PJDownloadRequest *request in self.requestsByName.allValues) {
             request.completion = nil;
@@ -572,6 +584,10 @@
 }
 
 - (void)finishDownloadWithErrorString:(NSString *)error {
+    [self finishDownloadWithErrorString:error installerProduct:nil];
+}
+
+- (void)finishDownloadWithErrorString:(NSString *)error installerProduct:(NSString *)coordinate {
     @synchronized (self) {
         if (self.stopped || self.terminalFailureDelivered) return;
         self.terminalFailureDelivered = YES;
@@ -579,9 +595,13 @@
     [self.progress cancel];
     // The batch is over, so the shared manager stops as well.
     [PocketJDownloadManager.shared cancel];
-    dispatch_async(dispatch_get_main_queue(), ^{ showDialog(localize(@"安装失败", nil), error); });
+    void (^repair)(NSString *) = coordinate.length ? self.installerProductFailure : nil;
     dispatch_block_t failure = self.handleError;
     if (failure) failure();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (repair) repair(coordinate);
+        else showDialog(localize(@"安装失败", nil), error);
+    });
     [self clearCallbacks];
 }
 

@@ -1,5 +1,6 @@
 #include "PocketJEnvironment.h"
 #import "PocketJInstanceVerifier.h"
+#import "Core/PJInstallerProduct.h"
 
 @interface PJVerificationIssue ()
 - (instancetype)initWithReason:(NSString *)reason path:(NSString *)path message:(NSString *)message;
@@ -74,37 +75,35 @@
         [absent addObject:manifestPath];
     }
 
-    // 2. The loader jar itself.
-    NSString *loaderPath = nil;
-    if ([loader isEqualToString:@"forge"]) {
-        loaderPath = [NSString stringWithFormat:@"libraries/net/minecraftforge/forge/%@-%@/forge-%@-%@.jar",
-                      minecraftVersion, loaderVersion, minecraftVersion, loaderVersion];
-    } else if ([loader isEqualToString:@"neoforge"]) {
-        loaderPath = [NSString stringWithFormat:@"libraries/net/neoforged/neoforge/%@/neoforge-%@.jar",
-                      loaderVersion, loaderVersion];
-    }
-    if (loaderPath.length) {
-        NSString *absolute = [gameDirectory stringByAppendingPathComponent:loaderPath];
-        if (![manager fileExistsAtPath:absolute]) [absent addObject:absolute];
-    }
-
-    // 3. The processor outputs. The installer produces them under the
-    //    decompiled client folder; without them the game aborts in
-    //    MinecraftLocator.scanMods.
-    NSDictionary *manifest = [self manifestForVersion:versionID
-                                          versionsRoot:versionsRoot];
-    NSArray *libraries = [manifest[@"libraries"] isKindOfClass:NSArray.class]
-        ? manifest[@"libraries"] : @[];
-    for (NSDictionary *library in libraries) {
+    // Modern installers may produce a classified client JAR instead of a
+    // plain Maven loader JAR. The installed manifest is authoritative.
+    NSDictionary *manifest = [self manifestForVersion:versionID versionsRoot:versionsRoot];
+    BOOL declaresProducts = NO;
+    for (NSDictionary *library in manifest[@"libraries"] ?: @[]) {
         if (![library isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary *artifact = library[@"artifact"];
-        NSString *path = [artifact[@"path"] isKindOfClass:NSString.class] ? artifact[@"path"] : nil;
-        if (!path.length) continue;
-        NSString *absolute = [gameDirectory stringByAppendingPathComponent:
-            [@"libraries" stringByAppendingPathComponent:path]];
-        NSDictionary *attributes = [manager attributesOfItemAtPath:absolute error:NULL];
-        if (!attributes || [attributes[NSFileSize] longLongValue] <= 0) {
-            [absent addObject:absolute];
+        BOOL product = PJIsInstallerProduct(library);
+        NSDictionary *artifact = product ? library[@"downloads"][@"artifact"] : library[@"artifact"];
+        NSString *path = artifact[@"path"];
+        if (!path.length || path.isAbsolutePath || [path.pathComponents containsObject:@".."]) continue;
+        declaresProducts |= product;
+        NSString *absolute = [gameDirectory stringByAppendingPathComponent:[@"libraries" stringByAppendingPathComponent:path]];
+        NSDictionary *attributes = [manager attributesOfItemAtPath:absolute.stringByResolvingSymlinksInPath error:NULL];
+        unsigned long long size = [artifact[@"size"] unsignedLongLongValue];
+        if (![attributes.fileType isEqual:NSFileTypeRegular] || !attributes.fileSize ||
+            (product && size && attributes.fileSize != size)) [absent addObject:absolute];
+    }
+    if (!declaresProducts) {
+        NSString *loaderPath = nil;
+        if ([loader isEqualToString:@"forge"]) {
+            NSString *coordinate = [minecraftVersion stringByAppendingString:@"-"];
+            coordinate = [loaderVersion hasPrefix:coordinate] ? loaderVersion : [coordinate stringByAppendingString:loaderVersion];
+            loaderPath = [NSString stringWithFormat:@"libraries/net/minecraftforge/forge/%1$@/forge-%1$@.jar", coordinate];
+        } else if ([loader isEqualToString:@"neoforge"]) {
+            loaderPath = [NSString stringWithFormat:@"libraries/net/neoforged/neoforge/%1$@/neoforge-%1$@.jar", loaderVersion];
+        }
+        if (loaderPath.length) {
+            NSString *absolute = [gameDirectory stringByAppendingPathComponent:loaderPath];
+            if (![manager fileExistsAtPath:absolute]) [absent addObject:absolute];
         }
     }
 
