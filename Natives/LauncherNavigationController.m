@@ -13,6 +13,10 @@
 #import "ModernLaunchViewController.h"
 #import "PocketJInstanceVerifier.h"
 #import "PocketJSharedResources.h"
+#import "PocketJDownloadManager.h"
+#import "PocketJSourceRegistry.h"
+#import "installer/modpack/ModpackUtils.h"
+#import "UnzipKit.h"
 #import "LauncherPreferences.h"
 #import "installer/FabricUtils.h"
 #import "installer/modpack/ModpackAPI.h"
@@ -20,6 +24,7 @@
 #import "installer/modpack/CurseForgeAPI.h"
 #import "MinecraftResourceDownloadTask.h"
 #import "MinecraftResourceUtils.h"
+#import "Core/PJLaunchCoordinator.h"
 #import "PickTextField.h"
 #import "PLPickerView.h"
 #import "PLProfiles.h"
@@ -65,12 +70,16 @@ static NSString *const LauncherVerifiedCompletesKey =
 @property(nonatomic) BOOL currentTaskPaused;
 @property(nonatomic) BOOL activeTaskRequiresDownload;
 @property(nonatomic, copy) NSString *activeDownloadIdentifier;
-@property(nonatomic, strong) NSURLSessionTask *loaderInstallTask;
+@property(nonatomic, strong) PJDownloadRequest *loaderInstallTask;
+@property(nonatomic, weak) UIDocumentPickerViewController *manualPicker;
+@property(nonatomic, copy) NSString *manualIdentity;
 @property(nonatomic) BOOL jitEnabling;
 @property(nonatomic) BOOL jitReadyFeedback;
 @property(nonatomic) BOOL deferGameLaunchAfterJITEnable;
 @property(nonatomic, copy) NSString *launchTaskPhase;
 @property(nonatomic) BOOL downloadPlanResolved;
+@property(nonatomic) NSTimeInterval sampleTime;
+@property(nonatomic) NSInteger sampleBytes;
 
 @end
 
@@ -116,7 +125,9 @@ static NSString *const LauncherVerifiedCompletesKey =
     }
     NSString *phase = localize(@"正在下载 Minecraft", nil);
     NSString *lower = activeFile.lowercaseString ?: @"";
-    if ([lower containsString:@"/assets/"] || [lower containsString:@"\\assets\\"]) {
+    if (task.installingPackage) {
+        phase = [lower hasSuffix:@".zip"] ? localize(@"正在下载整合包", nil) : localize(@"正在处理整合包依赖", nil);
+    } else if ([lower containsString:@"/assets/"] || [lower containsString:@"\\assets\\"]) {
         phase = localize(@"正在下载资源文件", nil);
     } else if ([lower containsString:@"/libraries/"] || [lower containsString:@"\\libraries\\"]) {
         phase = localize(@"正在下载依赖库", nil);
@@ -253,10 +264,8 @@ static NSString *const LauncherVerifiedCompletesKey =
             isKindOfClass:NSDictionary.class]) {
         return YES;
     }
-    if ([PLProfiles.current.selectedProfile[@"pocketjResourcesVerified"]
-            isEqual:@NO]) {
-        return YES;
-    }
+    id verified = PLProfiles.current.selectedProfile[@"pocketjResourcesVerified"];
+    if ([verified isKindOfClass:NSNumber.class]) return ![verified boolValue];
     if ([[self downloadStatesForKey:LauncherVerifiedCompletesKey]
             [self.selectedDownloadIdentifier] boolValue]) {
         return NO;
@@ -297,7 +306,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 
 - (void)cancelCurrentLaunchTask {
     MinecraftResourceDownloadTask *task = self.task;
-    NSURLSessionTask *loaderTask = self.loaderInstallTask;
+    PJDownloadRequest *loaderTask = self.loaderInstallTask;
     if (!task && !loaderTask && !self.jitEnabling) {
         return;
     }
@@ -305,7 +314,7 @@ static NSString *const LauncherVerifiedCompletesKey =
     if (self.jitEnabling) return;
 
     if (loaderTask) {
-        [loaderTask cancel];
+        [PocketJDownloadManager.shared cancelRequest:loaderTask];
         self.loaderInstallTask = nil;
         self.currentTaskPaused = NO;
         self.activeTaskRequiresDownload = NO;
@@ -462,9 +471,8 @@ static NSString *const LauncherVerifiedCompletesKey =
 
 - (BOOL)isVersionInstalled:(NSString *)versionId {
     NSString *localPath = [NSString stringWithFormat:@"%s/versions/%@", PocketJGetEnv("POCKETJ_GAME_DIR"), versionId];
-    BOOL isDirectory;
-    [NSFileManager.defaultManager fileExistsAtPath:localPath isDirectory:&isDirectory];
-    return isDirectory;
+    BOOL isDirectory = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:localPath isDirectory:&isDirectory] && isDirectory;
 }
 
 - (void)fetchLocalVersionList {
@@ -486,24 +494,20 @@ static NSString *const LauncherVerifiedCompletesKey =
 }
 
 - (void)fetchRemoteVersionList {
-    [(id)(self.buttonInstall ?: self.buttonInstallItem) setEnabled:NO];
     remoteVersionList = @[
         @{@"id": @"latest-release", @"type": @"release"},
         @{@"id": @"latest-snapshot", @"type": @"snapshot"}
     ].mutableCopy;
 
-    AFHTTPSessionManager *manager = [AFHTTPSessionManager manager];
-    [manager GET:@"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" parameters:nil headers:nil progress:^(NSProgress * _Nonnull progress) {
-        self.progressViewMain.progress = progress.fractionCompleted;
-    } success:^(NSURLSessionTask *task, NSDictionary *responseObject) {
-        [remoteVersionList addObjectsFromArray:responseObject[@"versions"]];
-        NSDebugLog(@"[VersionList] Got %d versions", remoteVersionList.count);
-        setPrefObject(@"internal.latest_version", responseObject[@"latest"]);
-        [(id)(self.buttonInstall ?: self.buttonInstallItem) setEnabled:YES];
-    } failure:^(NSURLSessionTask *operation, NSError *error) {
-        NSDebugLog(@"[VersionList] Warning: Unable to fetch version list: %@", error.localizedDescription);
-        [(id)(self.buttonInstall ?: self.buttonInstallItem) setEnabled:YES];
-    }];
+    NSMutableArray *destination = remoteVersionList;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *manifest = [MinecraftResourceDownloadTask versionManifest];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (destination != remoteVersionList || !manifest) return;
+            [destination addObjectsFromArray:manifest[@"versions"]];
+            if ([manifest[@"latest"] isKindOfClass:NSDictionary.class]) setPrefObject(@"internal.latest_version", manifest[@"latest"]);
+        });
+    });
 }
 
 // Invoked by: startup, instance change event
@@ -574,12 +578,63 @@ static NSString *const LauncherVerifiedCompletesKey =
     }];
 }
 
+- (void)showManualImports:(NSArray<NSDictionary *> *)entries {
+    NSString *identity = self.selectedDownloadIdentifier;
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSDictionary *entry in entries) {
+        [lines addObject:[NSString stringWithFormat:@"%@ · %@", entry[@"fileName"] ?: entry[@"displayName"], entry[@"reasonText"] ?: @""]];
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"需要手动补齐文件", nil)
+        message:[lines componentsJoinedByString:@"\n"] preferredStyle:UIAlertControllerStyleAlert];
+    NSURL *page = [NSURL URLWithString:entries.firstObject[@"downloadPageUrl"] ?: @""];
+    if ([page.scheme isEqual:@"https"] && ([page.host isEqual:@"curseforge.com"] || [page.host hasSuffix:@".curseforge.com"])) {
+        [alert addAction:[UIAlertAction actionWithTitle:localize(@"打开首个缺失文件的官方页面", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"选择文件并校验", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        if (![identity isEqual:self.selectedDownloadIdentifier]) return;
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+        picker.allowsMultipleSelection = YES;
+        picker.delegate = self;
+        self.manualPicker = picker;
+        self.manualIdentity = identity;
+        [self presentViewController:picker animated:YES completion:nil];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"稍后补齐", nil) style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentAtURL:(NSURL *)url {
-    [self enterModInstallerWithPath:url.path hitEnterAfterWindowShown:NO];
+    [self documentPicker:controller didPickDocumentsAtURLs:@[url]];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
 didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if (controller == self.manualPicker) {
+        NSString *identity = self.manualIdentity;
+        if (![identity isEqual:self.selectedDownloadIdentifier]) return;
+        NSString *root = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
+        NSArray *entries = [PLProfiles.current.selectedProfile[@"pocketjManualImports"] copy];
+        NSArray *paths = [urls valueForKey:@"path"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *result = [CurseForgeAPI matchAndImportLocalFiles:paths againstManualImports:entries
+                toGameDirectory:root cacheRoot:[ModpackUtils defaultContentCacheRootForGameRoot:root]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![identity isEqual:self.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) return;
+                NSArray *remaining = result[@"remaining"] ?: entries;
+                NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
+                profile[@"pocketjManualImports"] = remaining;
+                profile[@"pocketjManualImportsCount"] = @(remaining.count);
+                if (!remaining.count) [profile removeObjectForKey:@"pocketjPendingModpack"];
+                NSError *error = saveJSONToFile(PLProfiles.current.profileDict, PLProfiles.current.profilePath);
+                if (error) { [PLProfiles updateCurrent]; showDialog(localize(@"保存失败", nil), error.localizedDescription); return; }
+                if (remaining.count) [self showManualImports:remaining];
+                else [self launchMinecraft:nil];
+            });
+        });
+        return;
+    }
     NSURL *url = urls.firstObject;
     if (url) [self enterModInstallerWithPath:url.path hitEnterAfterWindowShown:NO];
 }
@@ -640,7 +695,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         minecraftVersion = getPrefObject(@"internal.latest_version.snapshot") ?: minecraftVersion;
     }
     NSString *loaderVersion = profile[@"pocketjLoaderVersion"] ?: @"";
-    if (!minecraftVersion.length || !loaderVersion.length) {
+    if (![PJLaunchCoordinator validIdentifier:minecraftVersion] || ![PJLaunchCoordinator validIdentifier:loaderVersion] ||
+        ![@[@"forge", @"neoforge", @"fabric", @"quilt"] containsObject:loader]) {
         showDialog(localize(@"加载器配置不完整", nil),
             localize(@"请在编辑实例中选择 Minecraft 版本和加载器版本。", nil));
         return;
@@ -657,7 +713,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             stringByAppendingPathComponent:[candidate stringByAppendingPathExtension:@"json"]];
         NSDictionary *metadata = parseJSONFromFile(jsonPath);
         NSString *base = metadata[@"inheritsFrom"];
-        if (base.length && ![base isEqualToString:minecraftVersion]) continue;
+        if (![metadata[@"id"] isEqual:candidate] || ![base isEqual:minecraftVersion] || ![metadata[@"mainClass"] length]) continue;
         profile[@"lastVersionId"] = candidate;
         profile[@"pocketjLoaderInstallPending"] = @NO;
         [PLProfiles.current save];
@@ -669,118 +725,75 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
     self.activeTaskRequiresDownload = YES;
     self.progressText.text = [NSString stringWithFormat:localize(@"正在安装 %@…", nil), loader.capitalizedString];
+    NSString *root = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
+    NSString *identity = self.selectedDownloadIdentifier;
+    BOOL json = [loader isEqual:@"fabric"] || [loader isEqual:@"quilt"];
+    NSString *artifact = loaderVersion;
+    NSString *urlString;
+    if (json) {
+        NSString *vendor = [loader isEqual:@"quilt"] ? @"Quilt" : @"Fabric";
+        urlString = [NSString stringWithFormat:[FabricUtils endpoints][vendor][@"json"], minecraftVersion, loaderVersion];
+        artifact = [NSString stringWithFormat:@"%@-%@", minecraftVersion, loaderVersion];
+    } else if ([loader isEqual:@"forge"]) {
+        NSString *prefix = [minecraftVersion stringByAppendingString:@"-"];
+        if (![artifact hasPrefix:prefix]) artifact = [prefix stringByAppendingString:artifact];
+        urlString = [NSString stringWithFormat:@"https://maven.minecraftforge.net/net/minecraftforge/forge/%1$@/forge-%1$@-installer.jar", artifact];
+    } else {
+        urlString = [NSString stringWithFormat:@"https://maven.neoforged.net/releases/net/neoforged/neoforge/%1$@/neoforge-%1$@-installer.jar", artifact];
+    }
+    NSString *target = [root stringByAppendingPathComponent:[NSString stringWithFormat:
+        @".pocketj-cache/loaders/%@-%@-installer.%@", loader, artifact, json ? @"json" : @"jar"]];
+    PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:[@"loader:" stringByAppendingString:target]
+        remoteURL:urlString localPath:target sourceIdentifier:[PocketJSourceRegistry.shared identifierForURL:[NSURL URLWithString:urlString]]];
+    request.customVerifier = ^BOOL(NSString *path) {
+        if (!json) {
+            UZKArchive *archive = [[UZKArchive alloc] initWithPath:path error:nil];
+            NSData *data = [archive extractDataFromFile:@"install_profile.json" error:nil];
+            return data.length && [[NSJSONSerialization JSONObjectWithData:data options:0 error:nil] isKindOfClass:NSDictionary.class];
+        }
+        NSDictionary *metadata = parseJSONFromFile(path);
+        return [PJLaunchCoordinator validIdentifier:metadata[@"id"]] && [metadata[@"inheritsFrom"] isEqual:minecraftVersion] &&
+            [metadata[@"mainClass"] isKindOfClass:NSString.class] && [metadata[@"mainClass"] length] &&
+            [metadata[@"libraries"] isKindOfClass:NSArray.class] && [metadata[@"libraries"] count];
+    };
     __weak typeof(self) weakSelf = self;
-    if ([loader isEqualToString:@"fabric"] || [loader isEqualToString:@"quilt"]) {
-        NSString *vendor = [loader isEqualToString:@"quilt"] ? @"Quilt" : @"Fabric";
-        NSString *format = [FabricUtils endpoints][vendor][@"json"];
-        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:format, minecraftVersion, loaderVersion]];
-        __block NSURLSessionDataTask *task = nil;
-        task = [[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class]
-                ? (NSHTTPURLResponse *)response : nil;
-            BOOL validResponse = !http || http.statusCode == 200;
-            NSDictionary *metadata = data.length && validResponse
-                ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-            NSString *versionID = [metadata isKindOfClass:NSDictionary.class] ? metadata[@"id"] : nil;
-            NSError *saveError = nil;
-            if (versionID.length) {
-                NSString *path = [NSString stringWithFormat:@"%s/versions/%@/%@.json", PocketJGetEnv("POCKETJ_GAME_DIR"), versionID, versionID];
-                [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&saveError];
-                if (!saveError) saveError = saveJSONToFile(metadata, path);
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (weakSelf.loaderInstallTask != task) return;
-                weakSelf.loaderInstallTask = nil;
-                weakSelf.activeDownloadIdentifier = nil;
-                weakSelf.activeTaskRequiresDownload = NO;
-                if (error || saveError || !versionID.length) {
-                    [weakSelf setInteractionEnabled:YES forDownloading:YES];
-                    [weakSelf postTaskActive:NO];
-                    NSString *detail = error.localizedDescription ?: saveError.localizedDescription;
-                    if (!detail.length && http.statusCode != 200) {
-                        detail = [NSString stringWithFormat:@"HTTP %ld", (long)http.statusCode];
-                    }
-                    showDialog(localize(@"加载器安装失败", nil),
-                        detail ?: localize(@"服务器返回了无效的加载器信息。", nil));
-                    return;
-                }
-                profile[@"lastVersionId"] = versionID;
-                profile[@"pocketjLoaderInstallPending"] = @NO;
-                profile[@"pocketjResourcesVerified"] = @NO;
-                [PLProfiles.current save];
-                [NSNotificationCenter.defaultCenter postNotificationName:@"LauncherProfilesDidChangeNotification" object:nil];
-                [weakSelf setInteractionEnabled:YES forDownloading:YES];
-                [weakSelf postTaskActive:NO];
-                [weakSelf launchMinecraft:sender];
-            });
-        }];
-        self.loaderInstallTask = task;
-        self.launchTaskPhase = localize(@"正在下载模组加载器…", nil);
-        [self postTaskActive:YES];
-        [task resume];
-        return;
-    }
-
-    NSString *forgePrefix = [minecraftVersion stringByAppendingString:@"-"];
-    NSString *artifactVersion = [loader isEqualToString:@"forge"]
-        ? ([loaderVersion hasPrefix:forgePrefix]
-            ? loaderVersion
-            : [NSString stringWithFormat:@"%@-%@", minecraftVersion, loaderVersion])
-        : loaderVersion;
-    NSString *urlString = [loader isEqualToString:@"forge"]
-        ? [NSString stringWithFormat:@"https://maven.minecraftforge.net/net/minecraftforge/forge/%1$@/forge-%1$@-installer.jar", artifactVersion]
-        : [NSString stringWithFormat:@"https://maven.neoforged.net/releases/net/neoforged/neoforge/%1$@/neoforge-%1$@-installer.jar", artifactVersion];
-    NSString *cacheRoot = [@(PocketJGetEnv("POCKETJ_GAME_DIR"))
-        stringByAppendingPathComponent:@".pocketj-cache/loaders"];
-    [NSFileManager.defaultManager createDirectoryAtPath:cacheRoot
-        withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *target = [cacheRoot stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"%@-%@-installer.jar", loader, artifactVersion]];
-    unsigned long long cachedSize = [[NSFileManager.defaultManager
-        attributesOfItemAtPath:target error:nil][NSFileSize] unsignedLongLongValue];
-    if (cachedSize > 65536) {
-        NSLog(@"[Loader Installer] Reusing cached installer %@", target.lastPathComponent);
-        self.activeDownloadIdentifier = nil;
-        self.activeTaskRequiresDownload = NO;
-        [self presentPendingLoaderInstallerAtPath:target loader:loader
-            minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
-        return;
-    }
-    __block NSURLSessionDownloadTask *task = nil;
-    task = [[NSURLSession sharedSession] downloadTaskWithURL:[NSURL URLWithString:urlString]
-        completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
-        NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class]
-            ? (NSHTTPURLResponse *)response : nil;
-        if (!error && http && http.statusCode != 200) {
-            error = [NSError errorWithDomain:@"PocketJLoaderDownload"
-                code:http.statusCode userInfo:@{NSLocalizedDescriptionKey:
-                    [NSString stringWithFormat:localize(@"加载器服务器返回 HTTP %ld。", nil),
-                        (long)http.statusCode]}];
+    __weak PJDownloadRequest *weakRequest = request;
+    request.completion = ^(BOOL success, NSError *error) {
+        typeof(self) owner = weakSelf;
+        if (!owner || !weakRequest || owner.loaderInstallTask != weakRequest) return;
+        owner.loaderInstallTask = nil;
+        owner.activeDownloadIdentifier = nil;
+        owner.activeTaskRequiresDownload = NO;
+        [owner setInteractionEnabled:YES forDownloading:YES];
+        [owner postTaskActive:NO];
+        if (![identity isEqual:owner.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) return;
+        if (!success) {
+            showDialog(localize(@"加载器安装失败", nil), error.localizedDescription ?: localize(@"加载器文件校验失败。", nil));
+            return;
         }
-        NSError *moveError = nil;
-        if (location && !error) {
-            [NSFileManager.defaultManager removeItemAtPath:target error:nil];
-            [NSFileManager.defaultManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:target] error:&moveError];
+        if (!json) {
+            [owner presentPendingLoaderInstallerAtPath:target loader:loader minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
+            return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (weakSelf.loaderInstallTask != task) return;
-            weakSelf.loaderInstallTask = nil;
-            weakSelf.activeDownloadIdentifier = nil;
-            weakSelf.activeTaskRequiresDownload = NO;
-            if (error || moveError) {
-                [weakSelf setInteractionEnabled:YES forDownloading:YES];
-                [weakSelf postTaskActive:NO];
-                showDialog(localize(@"加载器安装失败", nil), error.localizedDescription ?: moveError.localizedDescription);
-                return;
-            }
-            [weakSelf presentPendingLoaderInstallerAtPath:target loader:loader
-                minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
-        });
-    }];
-    self.loaderInstallTask = task;
+        NSDictionary *metadata = parseJSONFromFile(target);
+        NSString *versionID = metadata[@"id"];
+        if (![PJLaunchCoordinator validIdentifier:versionID]) {
+            showDialog(localize(@"加载器安装失败", nil), localize(@"加载器版本无效。", nil));
+            return;
+        }
+        NSString *path = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"versions/%1$@/%1$@.json", versionID]];
+        NSError *saveError = nil;
+        [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&saveError];
+        if (!saveError) saveError = saveJSONToFile(metadata, path);
+        if (saveError) { showDialog(localize(@"加载器安装失败", nil), saveError.localizedDescription); return; }
+        [PLProfiles.current updateSelectedProfileWithValues:@{@"lastVersionId":versionID, @"pocketjLoaderInstallPending":@NO, @"pocketjResourcesVerified":@NO}];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"LauncherProfilesDidChangeNotification" object:nil];
+        [owner launchMinecraft:nil];
+    };
+    self.loaderInstallTask = request;
     self.launchTaskPhase = localize(@"正在下载模组加载器…", nil);
     [self postTaskActive:YES];
-    [task resume];
+    [PocketJDownloadManager.shared enqueueRequest:request];
 }
 
 - (void)launchMinecraft:(UIButton *)sender {
@@ -801,6 +814,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSDictionary *pendingModpack = [selectedProfile[@"pocketjPendingModpack"]
         isKindOfClass:NSDictionary.class]
         ? (NSDictionary *)selectedProfile[@"pocketjPendingModpack"] : nil;
+    if ([selectedProfile[@"pocketjManualImports"] count]) {
+        [self showManualImports:selectedProfile[@"pocketjManualImports"]];
+        return;
+    }
     if (pendingModpack) {
         [self downloadPendingModpack:pendingModpack];
         return;
@@ -810,14 +827,93 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
 
-    // One tap owns the complete launch pipeline. Resource preparation runs
-    // first; when it finishes, invokeAfterJITEnabled enables JIT if needed and
-    // immediately continues into the Minecraft surface.
+    NSString *versionId = selectedProfile[@"lastVersionId"];
+    if ([versionId isEqual:@"latest-release"] || [versionId isEqual:@"latest-snapshot"]) {
+        versionId = selectedProfile[@"pocketjPinnedVersion"] ?: getPrefObject(
+            [versionId isEqual:@"latest-release"] ? @"internal.latest_version.release" : @"internal.latest_version.snapshot");
+    }
+    if (![PJLaunchCoordinator validIdentifier:versionId]) {
+        showDialog(localize(@"无法启动此实例", nil), localize(@"请先选择有效的游戏版本。", nil));
+        return;
+    }
     self.deferGameLaunchAfterJITEnable = !isJITEnabled(NO);
+    NSString *identity = self.selectedDownloadIdentifier;
+    if (!self.selectedProfileNeedsDownload || [self isVersionInstalled:versionId]) {
+        NSError *error = nil;
+        NSDictionary *metadata = [PJLaunchCoordinator resolveVersion:versionId
+            root:@(PocketJGetEnv("POCKETJ_GAME_DIR")) error:&error];
+        if (metadata && ![selectedProfile[@"pocketjResourcesVerified"] isEqual:@NO]) {
+            [self invokeAfterJITEnabledForGame:YES handler:^{
+                if ([identity isEqual:self.selectedDownloadIdentifier])
+                    UIKit_launchMinecraftSurfaceVC(self.view.window, metadata);
+            }];
+            return;
+        }
+        if (![selectedProfile[@"pocketjResourcesVerified"] isEqual:@NO]) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"无法启动此实例", nil)
+                message:localize(@"缺少必要的游戏文件，或本地版本配置无效。", nil) preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:localize(@"查看详情", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                showDialog(versionId, error.localizedDescription);
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:localize(@"修复实例", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                if ([identity isEqual:self.selectedDownloadIdentifier] && !self.task) [self installVersion:versionId];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+    }
+    [self installVersion:versionId];
+}
+
+- (void)presentMaintenanceFrom:(UIViewController *)presenter {
+    NSDictionary *profile = PLProfiles.current.selectedProfile;
+    NSString *version = profile[@"lastVersionId"];
+    if ([version hasPrefix:@"latest-"]) version = profile[@"pocketjPinnedVersion"];
+    if (![PJLaunchCoordinator validIdentifier:version] || self.task || self.loaderInstallTask || self.jitEnabling || profile[@"pocketjPendingModpack"]) {
+        showDialog(localize(@"暂时无法检查", nil), localize(@"请先选择已安装的实例，完成或取消当前任务。", nil));
+        return;
+    }
+    NSString *identity = self.selectedDownloadIdentifier;
+    NSString *root = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:version
+        message:localize(@"检查只读取本地文件。修复会下载缺失或损坏的文件，完成后不会自动启动。", nil) preferredStyle:UIAlertControllerStyleAlert];
+    for (NSString *title in @[localize(@"快速检查", nil), localize(@"完整校验", nil)]) {
+        BOOL full = [title isEqual:localize(@"完整校验", nil)];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *error = nil;
+                NSDictionary *metadata = [PJLaunchCoordinator resolveVersion:version root:root error:&error];
+                NSArray *issues = metadata && full ? [MinecraftResourceDownloadTask auditMetadata:metadata root:root] : @[];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (![identity isEqual:self.selectedDownloadIdentifier]) return;
+                    NSString *detail = issues.count ? [NSString stringWithFormat:localize(@"发现 %lu 项异常或无法校验的文件：\n%@", nil), (unsigned long)issues.count,
+                        [[issues subarrayWithRange:NSMakeRange(0, MIN(issues.count, 20))] componentsJoinedByString:@"\n"]] :
+                        (full ? localize(@"清单校验未发现异常。", nil) : localize(@"版本配置和客户端文件可用。", nil));
+                    showDialog(title, error.localizedDescription ?: detail);
+                });
+            });
+        }]];
+    }
+    for (NSString *title in @[localize(@"修复实例", nil), localize(@"重新下载游戏核心", nil)]) {
+        BOOL core = [title isEqual:localize(@"重新下载游戏核心", nil)];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (![identity isEqual:self.selectedDownloadIdentifier] || self.task || self.loaderInstallTask || self.jitEnabling) return;
+            presenter.tabBarController.selectedIndex = 0;
+            [self installVersion:version maintenance:YES coreOnly:core];
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+    [presenter presentViewController:menu animated:YES completion:nil];
+}
+
+- (void)installVersion:(NSString *)versionId {
+    [self installVersion:versionId maintenance:NO coreOnly:NO];
+}
+
+- (void)installVersion:(NSString *)versionId maintenance:(BOOL)maintenance coreOnly:(BOOL)coreOnly {
 
     [self setInteractionEnabled:NO forDownloading:YES];
-
-    NSString *versionId = PLProfiles.current.profiles[self.versionTextField.text][@"lastVersionId"];
     NSDictionary *object = [remoteVersionList filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"(id == %@)", versionId]].firstObject;
     if (!object) {
         object = @{
@@ -826,27 +922,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         };
     }
 
-    BOOL interruptedDownload = self.selectedProfileHasInterruptedDownload;
-    BOOL needsInitialDownload = self.selectedProfileNeedsDownload;
     self.task = [MinecraftResourceDownloadTask new];
-    // Explicit download and resume both need to resolve missing files before
-    // launch. For normal launches the preference controls hashing existing files.
-    self.task.forceIntegrityCheck = needsInitialDownload || interruptedDownload;
+    self.task.maintenance = maintenance;
+    self.task.coreOnly = coreOnly;
     self.downloadPlanResolved = NO;
-    BOOL checksIntegrity = getPrefBool(@"general.check_sha") ||
-        self.task.forceIntegrityCheck;
-    self.launchTaskPhase = checksIntegrity
-        ? localize(@"正在检查完整性…", nil)
-        : localize(@"正在读取本地游戏文件…", nil);
+    self.launchTaskPhase = localize(@"正在检查完整性…", nil);
     self.currentTaskPaused = NO;
     self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
-    self.activeTaskRequiresDownload = needsInitialDownload || interruptedDownload;
+    self.activeTaskRequiresDownload = YES;
     MinecraftResourceDownloadTask *downloadTask = self.task;
-    if (self.activeTaskRequiresDownload) {
-        [self markSelectedDownloadInterrupted];
-    } else {
-        [self clearSelectedDownloadInterrupted];
-    }
+    [self bindStageCompletion:downloadTask];
+    [self markSelectedDownloadInterrupted];
     __weak typeof(self) weakSelf = self;
     downloadTask.downloadPlanReady = ^(BOOL needsDownload) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -855,16 +941,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             weakSelf.downloadPlanResolved = YES;
             weakSelf.launchTaskPhase = needsDownload
                 ? localize(@"正在下载 Minecraft…", nil)
-                : (checksIntegrity ? localize(@"完整性检查完成", nil)
-                                   : localize(@"本地游戏文件已就绪", nil));
-            if (needsDownload) {
-                [weakSelf markSelectedDownloadInterrupted];
-            } else {
-                [weakSelf setDownloadState:YES
-                                identifier:weakSelf.activeDownloadIdentifier
-                                       key:LauncherVerifiedCompletesKey];
-                [weakSelf clearSelectedDownloadInterrupted];
-            }
+                : localize(@"完整性检查完成", nil);
             // Refresh pause/details visibility from the kernel's actual plan.
             [weakSelf postTaskActive:YES];
         });
@@ -891,7 +968,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         // The libraries and the assets are shared by every instance. An
         // instance that still keeps its own copy is migrated once, before the
         // files are used. A failed migration leaves the instance as it was.
-        [self migrateSelectedInstanceToSharedResources];
+        if (!maintenance) [self migrateInstanceToSharedResources:downloadTask.gameRoot];
         [downloadTask downloadVersion:object];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.task != downloadTask || downloadTask.progress.cancelled) {
@@ -908,10 +985,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 /// Move the libraries and the assets of the selected instance into the shared
 /// root. The instance keeps working when the migration is not possible.
-- (void)migrateSelectedInstanceToSharedResources {
-    NSString *instance = getPrefObject(@"general.game_directory");
-    if (!instance.length) return;
-    NSString *path = [PocketJInstanceLayout instanceRootForName:instance];
+- (void)migrateInstanceToSharedResources:(NSString *)path {
     if (!path.length) return;
     if (![PocketJSharedResources instanceNeedsSharedMigration:path]) return;
     NSError *error = nil;
@@ -944,6 +1018,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self markSelectedDownloadInterrupted];
     [self postTaskActive:YES];
     MinecraftResourceDownloadTask *downloadTask = self.task;
+    [self bindStageCompletion:downloadTask];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         downloadTask.handleError = ^{
@@ -961,7 +1036,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         if (local) {
             NSString *package=pending[@"package"];
             if (![package isEqual:@".pocketj-cache/imported.zip"]) { [downloadTask finishDownloadWithErrorString:@"Invalid local modpack package path."]; return; }
-            [downloadTask installLocalModpackFromAPI:api package:[@(PocketJGetEnv("POCKETJ_GAME_DIR")) stringByAppendingPathComponent:package]];
+            [downloadTask installLocalModpackFromAPI:api package:[downloadTask.gameRoot stringByAppendingPathComponent:package]];
         } else [downloadTask downloadModpackFromAPI:api detail:detail atIndex:0];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (weakSelf.task != downloadTask || downloadTask.progress.cancelled) return;
@@ -1049,27 +1124,22 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
 
-    // Calculate download speed and ETA
-    static CGFloat lastMsTime;
-    static NSUInteger lastSecTime, lastCompletedUnitCount;
-    NSProgress *progress = self.task.textProgress;
-    struct timeval tv;
-    gettimeofday(&tv, NULL); 
-    NSInteger completedUnitCount = self.task.progress.totalUnitCount * self.task.progress.fractionCompleted;
-    progress.completedUnitCount = completedUnitCount;
-    if (lastSecTime < tv.tv_sec) {
-        CGFloat currentTime = tv.tv_sec + tv.tv_usec / 1000000.0;
-        NSInteger throughput = lastMsTime > 0
-            ? (completedUnitCount - lastCompletedUnitCount) / (currentTime - lastMsTime) : 0;
-        progress.throughput = throughput > 0 ? @(throughput) : nil;
-        progress.estimatedTimeRemaining = throughput > 0
-            ? @((progress.totalUnitCount - completedUnitCount) / throughput) : nil;
-        lastCompletedUnitCount = completedUnitCount;
-        lastSecTime = tv.tv_sec;
-        lastMsTime = currentTime;
-    }
-
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (object != self.task.progress) return;
+        NSProgress *progress = self.task.textProgress;
+        NSInteger completed = self.task.progress.totalUnitCount * self.task.progress.fractionCompleted;
+        progress.completedUnitCount = completed;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (!self.sampleTime || completed < self.sampleBytes) {
+            self.sampleTime = now;
+            self.sampleBytes = completed;
+        } else if (now - self.sampleTime >= 1) {
+            NSInteger throughput = (completed - self.sampleBytes) / (now - self.sampleTime);
+            progress.throughput = throughput > 0 ? @(throughput) : nil;
+            progress.estimatedTimeRemaining = throughput > 0 ? @((progress.totalUnitCount - completed) / throughput) : nil;
+            self.sampleBytes = completed;
+            self.sampleTime = now;
+        }
         self.progressText.text = progress.localizedAdditionalDescription;
         // Keep the home tab in step, otherwise the download looks like it runs
         // somewhere in the background.
@@ -1090,49 +1160,100 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         }
         [self postTaskActive:YES];
 
-        if (!progress.finished) return;
-        [self.progressVC dismissModalViewControllerAnimated:NO];
-
-        self.progressViewMain.observedProgress = nil;
-        NSDictionary *metadata = self.task.metadata;
-        NSMutableDictionary *completedProfile = nil;
-        BOOL continueWithLoaderInstall = NO;
-        if (!metadata) {
-            NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
-            if ([profile[@"pocketjPendingModpack"] isKindOfClass:NSDictionary.class]) {
-                [profile removeObjectForKey:@"pocketjPendingModpack"];
-                [PLProfiles.current save];
-                completedProfile = profile;
-                continueWithLoaderInstall = [profile[@"pocketjLoaderInstallPending"] boolValue];
-            }
-            [self reloadProfileList];
-        }
-        self.task = nil;
-        self.currentTaskPaused = NO;
-        self.activeTaskRequiresDownload = NO;
-        [self clearSelectedDownloadInterrupted];
-        self.activeDownloadIdentifier = nil;
-        [self setInteractionEnabled:YES forDownloading:YES];
-        [self postTaskActive:NO];
-        if (metadata) {
-            NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
-            profile[@"pocketjResourcesVerified"] = @YES;
-            [PLProfiles.current save];
-            [self setDownloadState:YES identifier:self.selectedDownloadIdentifier
-                key:LauncherVerifiedCompletesKey];
-            [self invokeAfterJITEnabledForGame:YES handler:^{
-                UIKit_launchMinecraftSurfaceVC(self.view.window, metadata);
-            }];
-        } else if (continueWithLoaderInstall && completedProfile) {
-            // Modpack acquisition and loader installation are separate stages.
-            // The package/dependencies stay cached, so retrying after an
-            // installer failure starts here instead of downloading them again.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self installPendingLoaderForProfile:completedProfile sender:nil];
-            });
-        }
     });
+}
+
+// KVO only paints the progress view. Only the sealed batch can advance installation.
+- (void)bindStageCompletion:(MinecraftResourceDownloadTask *)task {
+    __weak typeof(self) weakSelf = self;
+    self.sampleTime = 0;
+    __weak MinecraftResourceDownloadTask *weakTask = task;
+    NSString *identity = self.activeDownloadIdentifier;
+    task.stageCompletion = ^{
+        MinecraftResourceDownloadTask *finished = weakTask;
+        typeof(self) owner = weakSelf;
+        if (!finished || owner.task != finished || finished.progress.cancelled) return;
+        if (![identity isEqual:owner.selectedDownloadIdentifier] ||
+            ![finished.gameRoot isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))] ||
+            ![finished.profileName isEqual:PLProfiles.current.selectedProfileName]) {
+            [owner cancelCurrentLaunchTask];
+            return;
+        }
+        [owner completeInstallStage:finished];
+    };
+}
+
+- (void)completeInstallStage:(MinecraftResourceDownloadTask *)finished {
+    NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
+    BOOL package = finished.metadata == nil;
+    NSError *error = nil;
+    NSDictionary *metadata = nil;
+    NSMutableDictionary *next = [profile mutableCopy];
+    if (package) {
+        if (!next[@"pocketjPendingModpack"]) {
+            [finished finishDownloadWithErrorString:localize(@"整合包配置已改变，请重新选择实例。", nil)];
+            return;
+        }
+        for (NSString *key in @[@"lastVersionId", @"pocketjLoader", @"pocketjLoaderVersion", @"pocketjLoaderInstallPending",
+            @"pocketjMinecraftVersion", @"pocketjManualImports", @"pocketjManualImportsCount", @"icon"]) {
+            next[key] = finished.targetProfile[key];
+        }
+        next[@"pocketjResourcesVerified"] = @NO;
+        if (![next[@"pocketjManualImports"] count]) [next removeObjectForKey:@"pocketjPendingModpack"];
+    } else {
+        metadata = [PJLaunchCoordinator resolveVersion:finished.metadata[@"id"] root:finished.gameRoot error:&error];
+        if (!metadata) {
+            [finished finishDownloadWithErrorString:error.localizedDescription];
+            return;
+        }
+        if ([next[@"lastVersionId"] hasPrefix:@"latest-"]) next[@"pocketjPinnedVersion"] = metadata[@"id"];
+        if (!finished.coreOnly) next[@"pocketjResourcesVerified"] = @YES;
+    }
+    PLProfiles *profiles = PLProfiles.current;
+    profiles.profiles[finished.profileName] = next;
+    error = saveJSONToFile(profiles.profileDict, profiles.profilePath);
+    if (error) {
+        profiles.profiles[finished.profileName] = profile;
+        [finished finishDownloadWithErrorString:error.localizedDescription];
+        return;
+    }
+    if (self.progressViewMain.observedProgress == finished.progress)
+        [finished.progress removeObserver:self forKeyPath:@"fractionCompleted" context:ProgressObserverContext];
+    self.progressViewMain.observedProgress = nil;
+    [self.progressVC dismissViewControllerAnimated:NO completion:nil];
+    self.progressVC = nil;
+    self.task = nil;
+    self.currentTaskPaused = NO;
+    self.activeTaskRequiresDownload = NO;
+    [self clearSelectedDownloadInterrupted];
+    self.activeDownloadIdentifier = nil;
+    [self setInteractionEnabled:YES forDownloading:YES];
+    [self postTaskActive:NO];
+    if (package) {
+        [self reloadProfileList];
+        if ([next[@"pocketjManualImports"] count]) {
+            [self showManualImports:next[@"pocketjManualImports"]];
+            return;
+        }
+        [self launchMinecraft:nil];
+        return;
+    }
+    NSString *identity = self.selectedDownloadIdentifier;
+    if (!finished.coreOnly) [self setDownloadState:YES identifier:identity key:LauncherVerifiedCompletesKey];
+    NSString *baseID = metadata[@"pocketjClientID"];
+    if ([PJLaunchCoordinator validIdentifier:baseID] && ![PocketJSharedResources hasInstalledCoreVersion:baseID]) {
+        NSString *root = finished.gameRoot;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [PocketJSharedResources registerCoreVersion:baseID fromInstancePath:root inHome:nil error:nil];
+        });
+    }
+    if (finished.maintenance) {
+        showDialog(localize(@"操作完成", nil), finished.coreOnly ? localize(@"已重新下载客户端文件。", nil) : localize(@"实例修复完成。", nil));
+        return;
+    }
+    [self invokeAfterJITEnabledForGame:YES handler:^{
+        if ([identity isEqual:self.selectedDownloadIdentifier]) UIKit_launchMinecraftSurfaceVC(self.view.window, metadata);
+    }];
 }
 
 - (void)receiveNotification:(NSNotification *)notification {
@@ -1188,6 +1309,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         @"mcVersionNames": @[valueAt(@"mcVersionNames") ?: @""],
         @"versionSizes": @[valueAt(@"versionSizes") ?: @0],
         @"versionUrls": @[valueAt(@"versionUrls") ?: @""],
+        @"versionSha512s": @[valueAt(@"versionSha512s") ?: @""],
         @"versionHashes": @[valueAt(@"versionHashes") ?: @""]
     };
     NSString *minecraftVersion = valueAt(@"mcVersionNames");

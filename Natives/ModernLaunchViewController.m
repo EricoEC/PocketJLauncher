@@ -734,7 +734,7 @@
     // A profile that names a loader is authoritative. Only when it says
     // vanilla is the disk asked, because an imported pack writes its loader
     // into the version folder first and into the profile later.
-    if (explicit.length && ![explicit isEqualToString:@"vanilla"]) {
+    if (explicit.length) {
         return names[explicit] ?: explicit.capitalizedString;
     }
     NSDictionary *detected = [self detectedComponentsForProfile:profile
@@ -755,31 +755,6 @@
     if (!preferred.length) preferred = profile[@"lastVersionId"];
     return [PocketJInstanceVerifier detectComponentsFromVersionsRoot:versionsRoot
                                             preferredMinecraftVersion:preferred];
-}
-
-/// Repair the profile of an instance that was imported before the loader was
-/// stored. The version folders know the loader, so they are copied into the
-/// profile once. A profile that already names a loader, or one the user picked
-/// by hand, is never overridden.
-- (void)repairComponentsIfNeededForInstancePath:(NSString *)instancePath {
-    if (!instancePath.length) return;
-    NSDictionary *values = [PocketJInstanceVerifier
-        repairedProfileValuesForProfile:PLProfiles.current.selectedProfile
-                           instancePath:instancePath];
-    if (!values.count) {
-        if (getPrefBool(@"general.debug_logging")) {
-            NSString *versionsRoot = [instancePath stringByAppendingPathComponent:@"versions"];
-            NSArray *folders = [NSFileManager.defaultManager
-                contentsOfDirectoryAtPath:versionsRoot error:NULL];
-            NSLog(@"[Home] Components of %@ are unchanged (versions: %@)",
-                instancePath.lastPathComponent, folders ?: @[]);
-        }
-        return;
-    }
-    NSLog(@"[Home] Repaired the components of %@ from its version folders: %@ %@",
-        instancePath.lastPathComponent, values[@"pocketjLoader"],
-        values[@"pocketjLoaderVersion"] ?: @"");
-    [PLProfiles.current updateSelectedProfileWithValues:values];
 }
 
 - (void)updateStatusIcon {
@@ -836,10 +811,7 @@
         return;
     }
 
-    // The profile is read first, then repaired from the version folders, so a
-    // stale singleton is never repaired instead of the selected instance.
     [PLProfiles updateCurrent];
-    [self repairComponentsIfNeededForInstancePath:instancePath];
     NSDictionary *profile = PLProfiles.current.selectedProfile;
     NSString *name = profile[@"name"];
     NSString *version = profile[@"pocketjMinecraftVersion"] ?: profile[@"lastVersionId"];
@@ -1126,7 +1098,13 @@
     NSString *title;
     UIColor *color;
     UIImage *image;
-    if (interrupted) {
+    NSDictionary *selected = PLProfiles.current.selectedProfile;
+    if ([selected[@"pocketjManualImports"] count]) {
+        title = localize(@"补齐文件", nil);
+        color = UIColor.systemOrangeColor;
+        image = [UIImage pj_symbolNamed:@"folder.badge.plus"];
+        self.statusLabel.text = localize(@"整合包需要手动补齐文件", nil);
+    } else if (interrupted) {
         title = localize(@"继续下载", nil);
         color = UIColor.systemOrangeColor;
         image = [UIImage pj_symbolNamed:@"arrow.clockwise"];

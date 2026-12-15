@@ -198,10 +198,8 @@ assert.ok(microsoft.includes('login.msa.progress.acquireMCToken'),
     'the authenticator reports the Minecraft token step');
 
 const home = readFileSync(join(root, 'Natives/ModernLaunchViewController.m'), 'utf8');
-assert.ok(home.includes('repairComponentsIfNeededForInstancePath:'),
-    'an imported instance has to be repaired from its version folders');
-assert.ok(home.includes('repairedProfileValuesForProfile:'),
-    'the repair is the shared, tested implementation');
+assert.ok(!home.includes('repairedProfileValuesForProfile:'),
+    'opening the home page must not rewrite the selected loader');
 assert.ok(/runJarButton.hidden/.test(home),
     'running a loose jar is not offered while the instance still has to be downloaded');
 

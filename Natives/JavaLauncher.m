@@ -680,6 +680,8 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     }
 
     if ([launchTarget isKindOfClass:NSDictionary.class]) {
+        NSString *client = launchTarget[@"pocketjClientID"];
+        if (client.length) margv[++margc] = [@"-Dpocketj.client.id=" stringByAppendingString:client].UTF8String;
         for (NSString *arg in launchTarget[@"arguments"][@"jvm_processed"]) {
             margv[++margc] = arg.UTF8String;
         }

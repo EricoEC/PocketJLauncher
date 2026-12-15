@@ -57,12 +57,6 @@
         @[
             // General settings
             @{@"icon": @"cube"},
-            @{@"key": @"check_sha",
-              @"hasDetail": @YES,
-              @"icon": @"lock.shield",
-              @"type": self.typeSwitch,
-              @"enableCondition": whenNotInGame
-            },
             @{@"key": @"cosmetica",
               @"hasDetail": @YES,
               @"icon": @"eyeglasses",

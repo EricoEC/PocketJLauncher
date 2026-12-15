@@ -221,7 +221,10 @@ public final class Tools {
             }
             libStr.append(perJar + ":");
         }
-        libStr.append(DIR_HOME_VERSION + "/" + info.id + "/" + info.id + ".jar");
+        String client = System.getProperty("pocketj.client.id", info.id);
+        if (client.contains("/") || client.contains("\\") || client.equals(".") || client.equals(".."))
+            throw new IllegalArgumentException("Invalid client version");
+        libStr.append(DIR_HOME_VERSION + "/" + client + "/" + client + ".jar");
 
         return libStr.toString();
     }
@@ -320,12 +323,20 @@ createLibraryInfo(libItem);
     }
 
     public static JMinecraftVersionList.Version getVersionInfo(String versionName) {
+        return getVersionInfo(versionName, new java.util.HashSet<String>());
+    }
+
+    private static JMinecraftVersionList.Version getVersionInfo(String versionName, java.util.Set<String> seen) {
+        if (versionName == null || versionName.isEmpty() || versionName.contains("/") || versionName.contains("\\")
+                || versionName.equals("..") || versionName.equals(".") || seen.size() >= 32 || !seen.add(versionName))
+            throw new IllegalArgumentException("Invalid version chain");
         try {
             JMinecraftVersionList.Version customVer = Tools.GLOBAL_GSON.fromJson(read(DIR_HOME_VERSION + "/" + versionName + "/" + versionName + ".json"), JMinecraftVersionList.Version.class);
             if (customVer.inheritsFrom == null || customVer.inheritsFrom.equals(customVer.id)) {
                 return customVer;
             } else {
-                JMinecraftVersionList.Version inheritsVer = Tools.GLOBAL_GSON.fromJson(read(DIR_HOME_VERSION + "/" + customVer.inheritsFrom + "/" + customVer.inheritsFrom + ".json"), JMinecraftVersionList.Version.class);
+                JMinecraftVersionList.Version inheritsVer = getVersionInfo(customVer.inheritsFrom, seen);
+                if (customVer.libraries == null) customVer.libraries = new DependentLibrary[0];
                 inheritsVer.inheritsFrom = inheritsVer.id;
                 
                 insertSafety(inheritsVer, customVer,
@@ -360,7 +371,7 @@ createLibraryInfo(libItem);
                 preProcessLibraries(inheritsVer.libraries);
 
                 // Inheriting Minecraft 1.13+ with append custom args
-                if (inheritsVer.arguments != null && customVer.arguments != null) {
+                if (inheritsVer.arguments != null && customVer.arguments != null && customVer.arguments.game != null && inheritsVer.arguments.game != null) {
                     List totalArgList = new ArrayList();
                     totalArgList.addAll(Arrays.asList(inheritsVer.arguments.game));
                     
@@ -375,7 +386,7 @@ createLibraryInfo(libItem);
                         if (perCustomArg instanceof String) {
                             String perCustomArgStr = (String) perCustomArg;
                             // Check if there is a duplicate argument on combine
-                            if (perCustomArgStr.startsWith("--") && totalArgList.contains(perCustomArgStr)) {
+                            if (perCustomArgStr.startsWith("--") && totalArgList.contains(perCustomArgStr) && i + 1 < customVer.arguments.game.length) {
                                 perCustomArg = customVer.arguments.game[i + 1];
                                 if (perCustomArg instanceof String) {
                                     perCustomArgStr = (String) perCustomArg;

@@ -1,12 +1,7 @@
 #include "PocketJEnvironment.h"
-#include <CommonCrypto/CommonDigest.h>
-
-#import "authenticator/BaseAuthenticator.h"
-#import "LauncherNavigationController.h"
-#import "LauncherPreferences.h"
 #import "MinecraftResourceUtils.h"
-#import "ios_uikit_bridge.h"
-#import "utils.h"
+extern NSMutableArray<NSDictionary *> *remoteVersionList;
+extern NSMutableDictionary *parseJSONFromFile(NSString *path);
 
 // Identity of a Maven library for inheritsFrom merging: group:artifact plus the
 // optional classifier, never the version. Prefix matching is wrong here:
@@ -33,7 +28,7 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
         @"mainClass", @"minecraftArguments",
         @"optifineLib", @"releaseTime", @"time", @"type"
     ]];
-    inheritsFrom[@"arguments"] = json[@"arguments"];
+    if (json[@"arguments"]) inheritsFrom[@"arguments"] = json[@"arguments"];
 
     for (NSMutableDictionary *lib in json[@"libraries"]) {
         NSString *libName = PocketJLibraryIdentity(lib[@"name"]);
@@ -99,6 +94,7 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
             // Special handling for LabyMod 1.8.9 and Forge 1.12.2(?)
             // we have libjnidispatch 5.13.0 in Frameworks directory
             uint32_t bundledVer = 5 << 16 | 13 << 8 | 0;
+            if (version.count < 3) continue;
             uint32_t requiredVer = (char)version[0].intValue << 16 | (char)version[1].intValue << 8 | (char)version[2].intValue;
             if (requiredVer > bundledVer) {
                 // Keep the established behavior for releases before 26.3.
@@ -121,6 +117,7 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
                 }
                 NSLog(@"[MCDL] %@ requests JNA %@; using bundled iOS-compatible 5.13.0", minecraftVersion, versionStr);
             }
+            if (![versionStr isEqual:@"5.13.0"]) [library[@"downloads"][@"artifact"] removeObjectForKey:@"size"];
             library[@"name"] = @"net.java.dev.jna:jna:5.13.0";
             library[@"downloads"][@"artifact"][@"path"] = @"net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar";
             library[@"downloads"][@"artifact"][@"url"] = @"https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar";
@@ -130,6 +127,7 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
             // Java 8, which is not supported by old ASM versions. Mod loaders like Forge, which depend on this
             // library, often include lwjgl in their class transformations, which causes errors with old ASM versions.
             if(version[0].intValue >= 5) continue;
+            [library[@"downloads"][@"artifact"] removeObjectForKey:@"size"];
             library[@"name"] = @"org.ow2.asm:asm-all:5.0.4";
             library[@"downloads"][@"artifact"][@"path"] = @"org/ow2/asm/asm-all/5.0.4/asm-all-5.0.4.jar";
             library[@"downloads"][@"artifact"][@"sha1"] = @"e6244859997b3d4237a552669279780876228909";
@@ -146,7 +144,7 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
     } else {
         client[@"downloads"][@"artifact"] = json[@"downloads"][@"client"];
     }
-    client[@"downloads"][@"artifact"][@"path"] = [NSString stringWithFormat:@"../versions/%1$@/%1$@.jar", json[@"id"]];
+    client[@"downloads"][@"artifact"][@"path"] = [NSString stringWithFormat:@"../versions/%1$@/%1$@.jar", json[@"pocketjClientID"] ?: json[@"id"]];
     client[@"name"] = [NSString stringWithFormat:@"%@.jar", json[@"id"]];
     [json[@"libraries"] addObject:client];
 
@@ -191,6 +189,7 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
         @"${library_directory}": [loaderGameDirectory stringByAppendingPathComponent:@"libraries"],
         @"${version_name}": json[@"id"]
     };
+    if (![json[@"arguments"][@"jvm"] isKindOfClass:NSArray.class]) return;
     int argsToSkip = 0;
     for (NSString *arg in json[@"arguments"][@"jvm"]) {
         if (argsToSkip == 0) {

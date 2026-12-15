@@ -6,6 +6,7 @@
 #import <MessageUI/MessageUI.h>
 
 #import "LauncherPreferences.h"
+#import "LauncherNavigationController.h"
 #import "LauncherPrefContCfgViewController.h"
 #import "LauncherPrefManageJREViewController.h"
 #import "ModernUITheme.h"
@@ -272,12 +273,13 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
                 type:ModernSettingTypePicker
                 icon:@"arrow.up.arrow.down.circle"] mutableCopy];
     downloadSource[@"title"] = localize(@"下载源", nil);
-    downloadSource[@"detail"] = localize(@"自动模式实测后选最快。", nil);
-    downloadSource[@"values"] = @[@"automatic", @"official", @"mirror"];
+    downloadSource[@"detail"] = localize(@"根据实际下载表现选择可用来源。", nil);
+    downloadSource[@"values"] = @[@"automatic", @"official_preferred", @"mirror", @"official"];
     downloadSource[@"labels"] = @[
-        localize(@"自动（测速选择）", nil),
+        localize(@"自动", nil),
+        localize(@"官方优先", nil),
+        localize(@"镜像优先", nil),
         localize(@"仅官方源", nil),
-        localize(@"仅镜像源", nil),
     ];
 
     NSMutableDictionary *retestSource =
@@ -309,7 +311,8 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
         @{
             @"title": localize(@"preference.section.general", nil),
             @"items": @[
-                [self item:@"check_sha" section:@"general" type:ModernSettingTypeSwitch icon:@"lock.shield"],
+                @{@"title":localize(@"检查与修复实例", nil), @"type":ModernSettingTypeAction,
+                  @"action":@"maintainInstance", @"key":@"maintainInstance", @"icon":@"wrench.and.screwdriver"},
                 legacyCompatibility,
                 [self item:@"cosmetica" section:@"general" type:ModernSettingTypeSwitch icon:@"eyeglasses"],
                 [self item:@"debug_logging" section:@"general" type:ModernSettingTypeSwitch icon:@"doc.badge.gearshape"],
@@ -1202,19 +1205,11 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
         return;
     }
 
-    if ([action isEqualToString:@"retestSource"]) {
-        cell.userInteractionEnabled = NO;
-        UIView *previousAccessoryView = cell.accessoryView;
-        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
-            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-        [spinner startAnimating];
-        cell.accessoryView = spinner;
-        [PocketJSourceRegistry.shared probeWithCompletion:^{
-            cell.userInteractionEnabled = YES;
-            cell.accessoryView = previousAccessoryView;
-            [self.tableView reloadData];
-            showDialog(localize(@"测速完成", nil), PocketJSourceRegistry.shared.summary);
-        }];
+    if ([action isEqual:@"maintainInstance"]) {
+        LauncherNavigationController *play = (id)self.tabBarController.viewControllers.firstObject;
+        if ([play isKindOfClass:LauncherNavigationController.class]) {
+            [play presentMaintenanceFrom:self];
+        }
         return;
     }
 

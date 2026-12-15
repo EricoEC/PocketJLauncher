@@ -1,4 +1,4 @@
-#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
 
 #define TYPE_INSTALLED 0
 #define TYPE_RELEASE 1

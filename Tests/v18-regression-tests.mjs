@@ -183,8 +183,8 @@ assert.ok(sources.includes('mod.mcimirror.top'), 'MCIM must be a candidate');
 assert.ok(sources.includes('bytes=0-65535'), 'the probe must use a ranged request');
 
 const settings = read('Natives/ModernSettingsViewController.m');
-assert.ok(settings.includes('@"automatic", @"official", @"mirror"'),
-    'the settings must offer automatic, official and mirror selection');
+assert.ok(settings.includes('@"automatic", @"official_preferred", @"mirror", @"official"'),
+    'the settings must offer automatic, both preference modes and strict official-only');
 
 const importer = read('Natives/PocketJModpackImporter.m');
 for (const marker of ['manifest.json', 'modrinth.index.json', 'mmc-pack.json',

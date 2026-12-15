@@ -15,6 +15,7 @@ FOUNDATION_EXPORT NSNotificationName const
 - (void)enterModInstallerWithPath:(NSString *)path hitEnterAfterWindowShown:(BOOL)hitEnter requiredJavaVersion:(int)requiredJavaVersion;
 - (void)fetchLocalVersionList;
 - (void)reloadProfileList;
+- (void)presentMaintenanceFrom:(UIViewController *)presenter;
 - (void)setInteractionEnabled:(BOOL)enable forDownloading:(BOOL)downloading;
 - (BOOL)hasActiveLaunchTask;
 - (BOOL)isCurrentLaunchTaskPaused;

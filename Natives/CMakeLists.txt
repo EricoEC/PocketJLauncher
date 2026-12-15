@@ -177,6 +177,13 @@ add_executable(PocketJLauncher
   MinecraftOptionUtils.m
   MinecraftResourceDownloadTask.m
   MinecraftResourceUtils.m
+  Core/PJLaunchCoordinator.m
+  Core/PJInstanceManager.m
+  Core/PJComponentResolver.m
+  Core/PJInstanceSnapshot.m
+  Core/PJResourceStore.m
+  PJInstanceCopyViewController.m
+  PJInstanceVariantsViewController.m
   ModManagerViewController.m
   PocketJModStore.m
   PocketJDownloadClient.m
