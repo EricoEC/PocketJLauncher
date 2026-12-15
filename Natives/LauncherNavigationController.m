@@ -19,6 +19,7 @@
 #import "UnzipKit.h"
 #import "LauncherPreferences.h"
 #import "installer/FabricUtils.h"
+#import "installer/PJLoaderDependencies.h"
 #import "installer/modpack/ModpackAPI.h"
 #import "installer/modpack/ModrinthAPI.h"
 #import "installer/modpack/CurseForgeAPI.h"
@@ -73,6 +74,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 @property(nonatomic) BOOL activeTaskRequiresDownload;
 @property(nonatomic, copy) NSString *activeDownloadIdentifier;
 @property(nonatomic, strong) PJDownloadRequest *loaderInstallTask;
+@property(nonatomic, strong) NSMutableSet<PJDownloadRequest *> *loaderDependencyRequests;
 @property(nonatomic, weak) UIDocumentPickerViewController *manualPicker;
 @property(nonatomic, copy) NSString *manualIdentity;
 @property(nonatomic) BOOL jitEnabling;
@@ -323,8 +325,11 @@ static NSString *const LauncherVerifiedCompletesKey =
     if (self.jitEnabling) return;
 
     if (loaderTask) {
-        [PocketJDownloadManager.shared cancelRequest:loaderTask];
         self.loaderInstallTask = nil;
+        NSSet *dependencies = self.loaderDependencyRequests;
+        self.loaderDependencyRequests = nil;
+        [PocketJDownloadManager.shared cancelRequest:loaderTask];
+        for (PJDownloadRequest *dependency in dependencies) [PocketJDownloadManager.shared cancelRequest:dependency];
         self.currentTaskPaused = NO;
         self.activeTaskRequiresDownload = NO;
         self.activeDownloadIdentifier = nil;
@@ -710,6 +715,80 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             requiredJavaVersion:requiredJava];
 }
 
+- (void)prepareLoaderDependenciesForInstaller:(NSString *)installer root:(NSString *)root
+                                       identity:(NSString *)identity task:(PJDownloadRequest *)task
+                                     completion:(void (^)(NSString *failure))completion {
+    self.launchTaskPhase = localize(@"正在准备加载器依赖…", nil);
+    self.progressText.text = self.launchTaskPhase;
+    [self postTaskActive:YES];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UZKArchive *archive = [[UZKArchive alloc] initWithPath:installer error:nil];
+        NSDictionary *profile = PJLoaderJSONDictionary([archive extractDataFromFile:@"install_profile.json" error:nil]);
+        NSString *versionEntry = [profile[@"json"] isKindOfClass:NSString.class] ? profile[@"json"] : @"version.json";
+        if ([versionEntry hasPrefix:@"/"]) versionEntry = [versionEntry substringFromIndex:1];
+        NSDictionary *version = PJLoaderJSONDictionary([archive extractDataFromFile:versionEntry error:nil]);
+        NSArray<NSString *> *files = [archive listFilenames:nil];
+        NSArray *plan = profile && files ? PJLoaderDependencyPlan(@[profile, version ?: @{}], [NSSet setWithArray:files]) : nil;
+        NSString *instance = root.stringByResolvingSymlinksInPath;
+        NSString *local = [instance stringByAppendingPathComponent:@"libraries"];
+        NSString *shared = [PocketJSharedResources sharedLibraryRoot].stringByResolvingSymlinksInPath;
+        NSString *libraries = local.stringByResolvingSymlinksInPath;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        BOOL managedRoot = [libraries isEqual:shared] || ([libraries isEqual:local] &&
+            ![fm destinationOfSymbolicLinkAtPath:local error:nil]);
+        NSMutableArray<PJDownloadRequest *> *requests = [NSMutableArray array];
+        NSString *failure = nil;
+        if (!plan) failure = localize(@"无法读取加载器的依赖清单。", nil);
+        else if (plan.count && !managedRoot) failure = localize(@"加载器的依赖目录不是实例目录或 PocketJ 共享目录。", nil);
+        for (NSDictionary *entry in plan) {
+            if (failure) break;
+            NSString *target = libraries;
+            for (NSString *component in [entry[@"path"] pathComponents]) {
+                target = [target stringByAppendingPathComponent:component];
+                if ([fm destinationOfSymbolicLinkAtPath:target error:nil]) {
+                    failure = [NSString stringWithFormat:localize(@"加载器依赖路径包含符号链接：%@", nil), entry[@"name"]];
+                    break;
+                }
+            }
+            if (failure) break;
+            NSURL *url = entry[@"url"];
+            PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:[@"loader-dependency:" stringByAppendingString:target]
+                remoteURL:url.absoluteString localPath:target sourceIdentifier:[PocketJSourceRegistry.shared identifierForURL:url]];
+            request.sha1 = entry[@"sha1"];
+            request.expectedSize = entry[@"size"];
+            if (entry[@"alternate"]) request.candidateURLs = @[url, entry[@"alternate"]];
+            [requests addObject:request];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.loaderInstallTask != task) return;
+            if (failure || !requests.count || ![identity isEqual:self.selectedDownloadIdentifier] ||
+                ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) { completion(failure); return; }
+            self.loaderDependencyRequests = [NSMutableSet setWithArray:requests];
+            __weak typeof(self) weakSelf = self;
+            for (PJDownloadRequest *request in requests) {
+                __weak PJDownloadRequest *weakRequest = request;
+                request.completion = ^(BOOL ok, NSError *error) {
+                    typeof(self) owner = weakSelf;
+                    PJDownloadRequest *finished = weakRequest;
+                    if (!finished || owner.loaderInstallTask != task || ![owner.loaderDependencyRequests containsObject:finished]) return;
+                    [owner.loaderDependencyRequests removeObject:finished];
+                    if (!ok) {
+                        NSSet *remaining = owner.loaderDependencyRequests;
+                        owner.loaderDependencyRequests = nil;
+                        completion([NSString stringWithFormat:@"%@\n%@", finished.localPath.lastPathComponent,
+                            error.localizedDescription ?: localize(@"依赖文件下载或校验失败。", nil)]);
+                        for (PJDownloadRequest *other in remaining) [PocketJDownloadManager.shared cancelRequest:other];
+                    } else if (!owner.loaderDependencyRequests.count) {
+                        owner.loaderDependencyRequests = nil;
+                        completion(nil);
+                    }
+                };
+            }
+            for (PJDownloadRequest *request in requests) [PocketJDownloadManager.shared enqueueRequest:request];
+        });
+    });
+}
+
 - (void)installPendingLoaderForProfile:(NSMutableDictionary *)profile sender:(UIButton *)sender {
     if (self.loaderInstallTask || self.task) return;
     [self installPendingLoaderForProfile:profile sender:sender forceInstaller:NO];
@@ -794,6 +873,25 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     request.completion = ^(BOOL success, NSError *error) {
         typeof(self) owner = weakSelf;
         if (!owner || !weakRequest || owner.loaderInstallTask != weakRequest) return;
+        if (success && !json && [identity isEqual:owner.selectedDownloadIdentifier] &&
+            [root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) {
+            [owner prepareLoaderDependenciesForInstaller:target root:root identity:identity task:weakRequest completion:^(NSString *failure) {
+                typeof(self) current = weakSelf;
+                if (!current || current.loaderInstallTask != weakRequest) return;
+                current.loaderInstallTask = nil;
+                current.activeDownloadIdentifier = nil;
+                current.activeTaskRequiresDownload = NO;
+                [current setInteractionEnabled:YES forDownloading:YES];
+                [current postTaskActive:NO];
+                if (![identity isEqual:current.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) return;
+                if (failure) {
+                    showDialog(localize(@"加载器依赖准备失败", nil), failure);
+                    return;
+                }
+                [current presentPendingLoaderInstallerAtPath:target loader:loader minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
+            }];
+            return;
+        }
         owner.loaderInstallTask = nil;
         owner.activeDownloadIdentifier = nil;
         owner.activeTaskRequiresDownload = NO;
@@ -802,10 +900,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         if (![identity isEqual:owner.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) return;
         if (!success) {
             showDialog(localize(@"加载器安装失败", nil), error.localizedDescription ?: localize(@"加载器文件校验失败。", nil));
-            return;
-        }
-        if (!json) {
-            [owner presentPendingLoaderInstallerAtPath:target loader:loader minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
             return;
         }
         NSDictionary *metadata = parseJSONFromFile(target);
