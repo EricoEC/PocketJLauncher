@@ -276,7 +276,7 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
     downloadSource[@"detail"] = localize(@"根据实际下载表现选择可用来源。", nil);
     downloadSource[@"values"] = @[@"automatic", @"official_preferred", @"mirror", @"official"];
     downloadSource[@"labels"] = @[
-        localize(@"自动", nil),
+        localize(@"自动选择", nil),
         localize(@"官方优先", nil),
         localize(@"镜像优先", nil),
         localize(@"仅官方源", nil),
@@ -314,6 +314,8 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
                 @{@"title":localize(@"检查与修复实例", nil), @"type":ModernSettingTypeAction,
                   @"action":@"maintainInstance", @"key":@"maintainInstance", @"icon":@"wrench.and.screwdriver"},
                 legacyCompatibility,
+                @{@"key":@"audit_on_launch", @"section":@"general", @"type":ModernSettingTypeSwitch, @"icon":@"checkmark.shield",
+                  @"title":localize(@"启动前检查游戏文件", nil), @"detail":localize(@"读取核心、依赖和资源并校验哈希，耗时较长。不会自动覆盖文件。", nil)},
                 [self item:@"cosmetica" section:@"general" type:ModernSettingTypeSwitch icon:@"eyeglasses"],
                 [self item:@"debug_logging" section:@"general" type:ModernSettingTypeSwitch icon:@"doc.badge.gearshape"],
                 appIcon,
@@ -434,11 +436,16 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
     return localize([NSString stringWithFormat:@"preference.title.%@", item[@"key"]], nil);
 }
 
+- (BOOL)isDownloadSourceItem:(NSDictionary *)item {
+    return [item[@"key"] isEqualToString:@"source"] &&
+           [item[@"section"] isEqualToString:@"network"];
+}
+
 - (NSString *)detailForItem:(NSDictionary *)item {
     NSString *key = item[@"key"];
     // The source row reports the measured result, so it must not use the
     // static description.
-    if ([key isEqualToString:@"source"] && [item[@"section"] isEqualToString:@"network"]) {
+    if ([self isDownloadSourceItem:item]) {
         return PocketJSourceRegistry.shared.summary;
     }
     NSString *explicitDetail = item[@"detail"];
@@ -451,9 +458,17 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
 }
 
 - (NSString *)detailForItem:(NSDictionary *)item value:(NSString *)value {
+    if ([self isDownloadSourceItem:item]) {
+        // PocketJSourceRegistry.summary already carries the active mode
+        // (e.g. "自动选择", "自动 · host · speed", "官方优先", "镜像优先",
+        // "仅官方（严格）"); never prepend the picker label a second time.
+        NSString *summary = PocketJSourceRegistry.shared.summary;
+        return summary.length ? summary : value;
+    }
     NSString *detail = [self detailForItem:item];
     if (!detail.length) return value;
     if (!value.length) return detail;
+    if ([detail isEqualToString:value]) return value;
     return [NSString stringWithFormat:@"%@\n%@", value, detail];
 }
 

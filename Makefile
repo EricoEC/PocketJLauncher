@@ -9,7 +9,7 @@ OUTPUTDIR   := $(SOURCEDIR)/artifacts
 WORKINGDIR  := $(SOURCEDIR)/Natives/build
 DETECTPLAT  := $(shell uname -s)
 DETECTARCH  := $(shell uname -m)
-VERSION     := 1.7
+VERSION     := 1.8
 LDID        ?= $(or $(POCKETJ_LDID),ldid)
 BRANCH      := $(shell git branch --show-current 2>/dev/null)
 COMMIT      := $(shell git log --oneline 2>/dev/null | sed '2,10000000d' | cut -b 1-7)
@@ -453,4 +453,4 @@ clean:
 
 		
 
-.PHONY: all clean check native java jre package dsym deploy help
+.PHONY: all assets payload clean check native java jre package dsym deploy help

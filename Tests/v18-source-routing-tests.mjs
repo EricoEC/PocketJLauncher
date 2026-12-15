@@ -154,8 +154,16 @@ int main(void) {
         assert([mirrorFirst.firstObject containsString:@"bmclapi2.bangbang93.com"]);
         assert([mirrorFirst.lastObject isEqualToString:@"https://libraries.minecraft.net"]);
         NSArray<NSString *> *cdnOnly = [reg candidateBasesFor:@"modrinth-cdn"];
-        assert(cdnOnly.count == 1);
-        assert([cdnOnly.firstObject isEqualToString:@"https://cdn.modrinth.com"]);
+        assert(cdnOnly.count == 2);
+        assert([cdnOnly.firstObject isEqualToString:@"https://mod.mcimirror.top"]);
+        NSURL *jar = [NSURL URLWithString:@"https://cdn.modrinth.com/data/a/versions/b/sodium%2Bmc.jar"];
+        NSArray *files = [reg candidateURLsForURL:jar identifier:nil];
+        assert([[[files firstObject] absoluteString] isEqual:@"https://mod.mcimirror.top/data/a/versions/b/sodium%2Bmc.jar"]);
+        assert([[files lastObject] isEqual:jar]);
+        NSURL *cf = [NSURL URLWithString:@"https://mediafilez.forgecdn.net/files/123/456/a.jar"];
+        assert([reg candidateURLsForURL:cf identifier:nil].count == 2);
+        NSURL *versionJSON = [NSURL URLWithString:@"https://piston-meta.mojang.com/v1/packages/abc/29.json"];
+        assert([reg candidateURLsForURL:versionJSON identifier:nil].count == 2);
 
         /* 5. Automatic cold-start uses reliable baseline (official first, not blind mirror-first)
               while keeping mirrors in pool for fallback (7.1). */

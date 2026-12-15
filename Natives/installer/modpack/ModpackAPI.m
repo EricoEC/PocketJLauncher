@@ -224,10 +224,10 @@ static NSArray<NSURL *> *PJResolveCandidateURLs(NSURL *rawURL, NSString *sourceI
     NSMutableArray<NSDictionary *> *deferredRateLimited = [NSMutableArray array];
 
     id (^executeAttempt)(NSURL *, BOOL, BOOL, NSHTTPURLResponse **, NSError **) =
-        ^id(NSURL *candidateURL, BOOL isOfficialHost, BOOL allowSwitchOn429, NSHTTPURLResponse **outResponse, NSError **outError) {
+        ^id(NSURL *candidateURL, BOOL isOfficialHost, BOOL hasAlternate, NSHTTPURLResponse **outResponse, NSError **outError) {
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:candidateURL];
         request.HTTPMethod = httpMethod;
-        request.timeoutInterval = 20;
+        request.timeoutInterval = hasAlternate ? 6 : 20;
         [request setValue:@"PocketJLauncher/1.8 (modpacks)" forHTTPHeaderField:@"User-Agent"];
         [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
@@ -256,14 +256,23 @@ static NSArray<NSURL *> *PJResolveCandidateURLs(NSURL *rawURL, NSString *sourceI
             transportError = error;
             dispatch_semaphore_signal(done);
         }];
+        NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
         [task resume];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC))) {
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (hasAlternate ? 8 : 25) * NSEC_PER_SEC))) {
             [task cancel];
-            transportError = [NSError errorWithDomain:NSURLErrorDomain
+            NSError *timeout = [NSError errorWithDomain:NSURLErrorDomain
                                                  code:NSURLErrorTimedOut
                                              userInfo:@{NSLocalizedDescriptionKey: @"Modpack API request timed out."}];
+            // The cancelled completion may still run. Do not read its captures.
+            if (outError) *outError = timeout;
+            [PocketJSourceRegistry.shared recordTransferFailureForURL:candidateURL identifier:sourceIdentifier httpStatus:0 error:timeout hashMismatch:NO];
+            return nil;
         }
-        (void)allowSwitchOn429;
+        NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - start;
+        if (transportError || httpResponse.statusCode < 200 || httpResponse.statusCode >= 300 || !responseData.length) {
+            [PocketJSourceRegistry.shared recordTransferFailureForURL:candidateURL identifier:sourceIdentifier
+                httpStatus:httpResponse.statusCode error:transportError hashMismatch:NO];
+        }
         if (outResponse) *outResponse = httpResponse;
         if (outError) *outError = transportError;
         if (!transportError && httpResponse.statusCode >= 200 && httpResponse.statusCode < 300) {
@@ -278,8 +287,12 @@ static NSArray<NSURL *> *PJResolveCandidateURLs(NSURL *rawURL, NSString *sourceI
             NSError *jsonError = nil;
             id parsed = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:&jsonError];
             if (parsed && !jsonError) {
+                [PocketJSourceRegistry.shared recordTransferSuccessForURL:candidateURL identifier:sourceIdentifier
+                    firstByteLatency:elapsed throughputBytesPerSecond:0 httpStatus:httpResponse.statusCode hashVerified:NO];
                 return parsed;
             }
+            [PocketJSourceRegistry.shared recordTransferFailureForURL:candidateURL identifier:sourceIdentifier
+                httpStatus:httpResponse.statusCode error:jsonError hashMismatch:NO];
             if (outError) {
                 *outError = jsonError ?: [NSError errorWithDomain:PJModpackErrorDomain
                                                              code:422

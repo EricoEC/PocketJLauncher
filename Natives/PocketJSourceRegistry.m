@@ -609,6 +609,8 @@ didCompleteWithError:(NSError *)error {
 @property(nonatomic, strong) NSMutableSet<NSString *> *probingProviders;
 @property(nonatomic, strong) NSMutableSet<PJProbe *> *activeProbes;
 @property(nonatomic, strong) NSRecursiveLock *stateLock;
+@property(nonatomic) NSTimeInterval nextNetworkRefresh;
+@property(nonatomic) BOOL healthSavePending;
 @property(nonatomic, copy) NSString *activeNetworkKey;
 @property(nonatomic) BOOL activeNetworkCellular;
 @property(nonatomic, copy, nullable) NSString *networkOverrideKey;
@@ -665,7 +667,7 @@ didCompleteWithError:(NSError *)error {
                                              displayName:@"Minecraft 版本元数据"
                                             officialBase:@"https://piston-meta.mojang.com/v1/packages"
                                  additionalOfficialBases:@[@"https://launchermeta.mojang.com/v1/packages"]
-                                             mirrorBases:@[]
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/v1/packages"]]
                                                probePath:@""
                                             probeHeaders:nil
                                            isAPIEndpoint:YES
@@ -676,7 +678,7 @@ didCompleteWithError:(NSError *)error {
                                             officialBase:@"https://piston-data.mojang.com/v1/objects"
                                  additionalOfficialBases:@[@"https://launcher.mojang.com/v1/objects"]
                                              mirrorBases:@[[bmcl stringByAppendingString:@"/v1/objects"]]
-                                               probePath:@"0c3ec587af28e5a785c0b4a7b8a30f9a8f78f838/client.jar"
+                                               probePath:@"ba2df812c2d12e0219c489c4cd9a5e1f0760f5bd/client.jar"
                                             probeHeaders:nil
                                            isAPIEndpoint:NO
                                              providerKey:@"minecraft"
@@ -685,7 +687,7 @@ didCompleteWithError:(NSError *)error {
                                              displayName:@"Minecraft 运行库"
                                             officialBase:@"https://libraries.minecraft.net"
                                  additionalOfficialBases:nil
-                                             mirrorBases:@[[bmcl stringByAppendingString:@"/maven"]]
+                                             mirrorBases:@[[bmcl stringByAppendingString:@"/libraries"], [bmcl stringByAppendingString:@"/maven"]]
                                                probePath:@"com/mojang/brigadier/1.0.18/brigadier-1.0.18.jar"
                                             probeHeaders:nil
                                            isAPIEndpoint:NO
@@ -805,12 +807,12 @@ didCompleteWithError:(NSError *)error {
                                              displayName:@"Modrinth 文件 CDN"
                                             officialBase:@"https://cdn.modrinth.com"
                                  additionalOfficialBases:nil
-                                             mirrorBases:@[]
+                                             mirrorBases:@[mcim]
                                                probePath:@""
                                             probeHeaders:nil
                                            isAPIEndpoint:NO
                                              providerKey:@"modrinth"
-                                    requiredPathPrefixes:nil],
+                                    requiredPathPrefixes:@[@"/data"]],
         ];
     });
     return endpoints;
@@ -909,6 +911,13 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (void)refreshNetworkContextIfNeeded {
+    // A resource batch can contain thousands of small objects. Avoid walking
+    // every network interface for each enqueue, candidate and completion.
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    [self.stateLock lock];
+    if (now < self.nextNetworkRefresh) { [self.stateLock unlock]; return; }
+    self.nextNetworkRefresh = now + 1;
+    [self.stateLock unlock];
     NSString *detectedKey = @"other";
     BOOL detectedCellular = NO;
     PJDetectNetworkEnvironment(&detectedKey, &detectedCellular);
@@ -970,6 +979,20 @@ didCompleteWithError:(NSError *)error {
     [self.stateLock unlock];
 }
 
+- (void)scheduleHealthSave {
+    [self.stateLock lock];
+    BOOL pending = self.healthSavePending;
+    self.healthSavePending = YES;
+    [self.stateLock unlock];
+    if (pending) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self.stateLock lock];
+        self.healthSavePending = NO;
+        [self.stateLock unlock];
+        [self savePersistedHealth];
+    });
+}
+
 - (void)savePersistedHealth {
     [self.stateLock lock];
     NSMutableDictionary *serialized = [NSMutableDictionary dictionary];
@@ -988,11 +1011,11 @@ didCompleteWithError:(NSError *)error {
         if (epOut.count) serialized[netKey] = epOut;
     }
     NSArray<NSString *> *disabled = self.disabledProviders.allObjects;
-    [self.stateLock unlock];
 
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setObject:serialized forKey:PocketJSourceHealthKey];
     [defaults setObject:disabled forKey:PocketJSourceDisabledProvidersKey];
+    [self.stateLock unlock];
 }
 
 - (void)resetHealthStateForTesting {
@@ -1261,7 +1284,7 @@ didCompleteWithError:(NSError *)error {
         }
     }
     [self.stateLock unlock];
-    [self savePersistedHealth];
+    [self scheduleHealthSave];
 }
 
 - (void)recordProbeOrTransferFailureForBase:(NSString *)base
@@ -1297,7 +1320,7 @@ didCompleteWithError:(NSError *)error {
     // do not trip whole-source cooldown over a single 404.
     if (statusCode == 404 && !hashMismatch) {
         [self.stateLock unlock];
-        [self savePersistedHealth];
+        [self scheduleHealthSave];
         return;
     }
 
@@ -1315,7 +1338,7 @@ didCompleteWithError:(NSError *)error {
         rec.cooldownUntil = [NSDate dateWithTimeIntervalSinceNow:cooldown];
     }
     [self.stateLock unlock];
-    [self savePersistedHealth];
+    [self scheduleHealthSave];
 }
 
 - (void)recordTransferSuccessForURL:(NSURL *)url
@@ -1373,7 +1396,7 @@ didCompleteWithError:(NSError *)error {
                     endpoint:(PJSourceEndpoint *)endpoint
                     snapshot:(nullable PJSourceHealthSnapshot *)snap
                   isOfficial:(BOOL)isOfficial {
-    if (!snap || !snap.hasMeasuredData) {
+    if (!snap || !snap.hasMeasuredData || (!snap.successCount && !snap.failureCount)) {
         // Without real or measured data, prefer the reliable official baseline
         // instead of blindly pushing mirrors ahead on cold start (7.1 / 7.4).
         NSArray<NSString *> *legacyOrder = self.legacyRanking[endpoint.identifier];
@@ -1595,6 +1618,15 @@ didCompleteWithError:(NSError *)error {
         NSURL *rewritten = PJBuildCandidateURL(base, relativeEncodedPath ?: @"", srcComp);
         if (rewritten && ![candidates containsObject:rewritten]) {
             [candidates addObject:rewritten];
+        }
+    }
+    // Public file URLs supplied by the API only. Keep signed links intact,
+    // and never manufacture links from a restricted project's file ID.
+    if ([resolvedId isEqual:@"curseforge-cdn"] && [relativeEncodedPath hasPrefix:@"files/"] &&
+        !srcComp.query.length && !srcComp.user && !srcComp.password && [srcComp.scheme isEqual:@"https"]) {
+        for (NSString *base in [@[endpoint.officialBase] arrayByAddingObjectsFromArray:endpoint.additionalOfficialBases]) {
+            NSURL *alternate = PJBuildCandidateURL(base, relativeEncodedPath, srcComp);
+            if (alternate && ![candidates containsObject:alternate]) [candidates addObject:alternate];
         }
     }
     if (!candidates.count) return @[url];
@@ -1830,9 +1862,8 @@ didCompleteWithError:(NSError *)error {
 
 - (void)warmUpIfNeeded {
     // 13.2: Never launch an automatic full-scale speed test on app launch.
-    // Refresh the network context and persisted health cache only.
+    // init loaded the cache. Do not overwrite newer, not-yet-flushed results.
     [self refreshNetworkContextIfNeeded];
-    [self loadPersistedState];
 }
 
 - (NSUInteger)estimatedProbeBytesForProviderKey:(nullable NSString *)providerKey {
@@ -2141,20 +2172,7 @@ didCompleteWithError:(NSError *)error {
         default:
             break;
     }
-    PJSourceEndpoint *endpoint = [self endpointForIdentifier:@"minecraft-libraries"] ?: self.endpoints.firstObject;
-    NSArray<NSString *> *ordered = [self candidateBasesFor:endpoint.identifier];
-    NSString *best = ordered.firstObject;
-    if (!best.length) return @"自动选择";
-    NSURL *url = [NSURL URLWithString:best];
-    NSString *host = url.host ?: best;
-    double speed = [self measuredThroughputForBase:best identifier:endpoint.identifier];
-    double latency = [self measuredLatencyForBase:best identifier:endpoint.identifier];
-    if (speed > 0) {
-        return [NSString stringWithFormat:@"自动 · %@ · %.1f MB/s", host, speed / 1048576.0];
-    }
-    if (latency > 0) {
-        return [NSString stringWithFormat:@"自动 · %@ · %d ms", host, (int)llround(latency * 1000.0)];
-    }
+    // Routing is per resource. A previous library host is not the current source.
     return @"自动选择";
 }
 

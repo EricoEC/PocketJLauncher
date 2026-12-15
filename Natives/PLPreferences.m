@@ -13,7 +13,9 @@
 + (id)defaultPrefForGlobal:(BOOL)global {
     // Preferences that can be isolated
     NSMutableDictionary<NSString *, NSMutableDictionary *> *defaults = @{
+        @"compat": @{@"dismissed_warnings": @[]}.mutableCopy,
         @"general": @{
+            @"audit_on_launch": @NO,
             @"check_sha": @YES,
             @"cosmetica": @YES,
             @"debug_logging": @(!CONFIG_RELEASE),

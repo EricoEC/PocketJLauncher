@@ -178,6 +178,7 @@ add_executable(PocketJLauncher
   MinecraftResourceDownloadTask.m
   MinecraftResourceUtils.m
   Core/PJLaunchCoordinator.m
+  Core/PJResourceAudit.m
   Core/PJInstanceManager.m
   Core/PJComponentResolver.m
   Core/PJInstanceSnapshot.m

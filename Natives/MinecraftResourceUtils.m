@@ -53,11 +53,10 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
 
 + (void)insertSafety:(NSMutableDictionary *)targetVer from:(NSDictionary *)fromVer arr:(NSArray *)arr {
     for (NSString *key in arr) {
-        if (([fromVer[key] isKindOfClass:NSString.class] && [fromVer[key] length] > 0) || targetVer[key] == nil) {
-            targetVer[key] = fromVer[key];
-        } else {
-            NSLog(@"[MCDL] insertSafety: how to insert %@?", key);
-        }
+        id value = fromVer[key];
+        if ([value isKindOfClass:NSString.class] && [value length]) targetVer[key] = value;
+        else if ([key isEqual:@"assetIndex"] && [value isKindOfClass:NSDictionary.class] &&
+                 [value[@"id"] isKindOfClass:NSString.class] && [value[@"id"] length]) targetVer[key] = value;
     }
 }
 

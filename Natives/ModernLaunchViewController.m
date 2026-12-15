@@ -51,8 +51,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // Measure the built-in mirrors in the background so the first download
-    // already knows which host is the fastest one.
+    // Read cached routing state only; probes are initiated by the user.
     [PocketJSourceRegistry.shared warmUpIfNeeded];
     self.title = localize(@"启动", nil);
     [ModernUITheme styleController:self];
@@ -408,6 +407,7 @@
     self.statusIcon = check;
     self.statusLabel = [self label:localize(@"准备就绪", nil) style:UIFontTextStyleSubheadline];
     self.statusLabel.textColor = UIColor.secondaryLabelColor;
+    [self.statusLabel addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showDownloadDetails)]];
     [statusRow addArrangedSubview:self.statusLabel];
 
     self.progressView = [UIProgressView new];
@@ -963,6 +963,7 @@
         self.directLaunchWithoutDownload =
             ![notification.userInfo[@"downloading"] boolValue];
     }
+    self.statusLabel.userInteractionEnabled = active && [notification.userInfo[@"downloading"] boolValue] && !loaderInstalling && !jitEnabling;
     [self setLaunchRunning:active];
     [self setLaunchPaused:paused];
     if (active) {
@@ -1163,7 +1164,7 @@
 - (void)showDownloadDetails {
     LauncherNavigationController *navigation =
         (LauncherNavigationController *)self.navigationController;
-    [navigation performInstallOrShowDetails:self.detailsButton];
+    if (navigation.hasActiveLaunchTask && !self.directLaunchWithoutDownload) [navigation performInstallOrShowDetails:self.detailsButton];
 }
 
 - (void)runJar {

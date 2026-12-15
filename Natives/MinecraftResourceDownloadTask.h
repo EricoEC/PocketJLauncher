@@ -1,10 +1,9 @@
 #import <UIKit/UIKit.h>
 
-@class ModpackAPI;
+@class ModpackAPI, PJDownloadSourceInfo;
 
 @interface MinecraftResourceDownloadTask : NSObject
 + (NSDictionary *)versionManifest;
-+ (NSArray<NSString *> *)auditMetadata:(NSDictionary *)metadata root:(NSString *)root;
 @property(nonatomic) BOOL maintenance, coreOnly;
 @property NSProgress *progress, *textProgress;
 @property NSMutableArray *fileList, *progressList;
@@ -28,6 +27,10 @@
 - (void)cancel;
 - (void)pause;
 - (void)resume;
+
+/// Match only this task's requests, not other instances with the same filenames.
+- (PJDownloadSourceInfo *)sourceForFileName:(NSString *)name;
+- (NSArray *)sourceSnapshotForNames:(NSArray<NSString *> *)names;
 
 /// Returns matching immutable snapshots for progress UI consumption.
 - (void)snapshotFileList:(NSArray **)files progressList:(NSArray **)progresses;

@@ -2,6 +2,7 @@
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
 #include <CommonCrypto/CommonDigest.h>
+#include <unistd.h>
 
 static NSError *PJDownloadError(NSInteger code, NSString *text) {
     return [NSError errorWithDomain:@"PocketJ.Download" code:code userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(text,nil)}];
@@ -29,6 +30,28 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
 
 + (instancetype)shared { static id shared; static dispatch_once_t once; dispatch_once(&once, ^{ shared = [self new]; }); return shared; }
 
+// Only our content-addressed staging files, never installed mods or instances.
+// Leave recent partial transfers available for resume and ignore unfamiliar files.
+- (void)pruneStagingAtRoot:(NSString *)root before:(NSDate *)cutoff {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet;
+    if (![[fm attributesOfItemAtPath:root error:NULL].fileType isEqual:NSFileTypeDirectory]) return;
+    for (NSString *key in [fm contentsOfDirectoryAtPath:root error:NULL]) @autoreleasepool {
+        if (key.length != 64 || [key rangeOfCharacterFromSet:invalid].location != NSNotFound) continue;
+        NSString *dir = [root stringByAppendingPathComponent:key];
+        @synchronized (self) {
+            if (self.jobs[key] || ![[fm attributesOfItemAtPath:dir error:NULL].fileType isEqual:NSFileTypeDirectory]) continue;
+            for (NSString *name in @[@"verified.part", @"verified.part.part", @"resume.data", @"request.plist"]) {
+                NSString *file = [dir stringByAppendingPathComponent:name];
+                NSDictionary *attrs = [fm attributesOfItemAtPath:file error:NULL];
+                if ([attrs.fileType isEqual:NSFileTypeRegular] && [attrs.fileModificationDate compare:cutoff] == NSOrderedAscending)
+                    unlink(file.fileSystemRepresentation);
+            }
+            rmdir(dir.fileSystemRepresentation); // only empty directories
+        }
+    }
+}
+
 - (instancetype)init {
     if ((self = [super init])) {
         _jobs = [NSMutableDictionary dictionary];
@@ -36,6 +59,11 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
         // the source list are the same as for every other download.
         _manager = [PocketJDownloadManager new];
         _manager.maxConcurrentDownloads = 4;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+            [self pruneStagingAtRoot:[cache stringByAppendingPathComponent:@"PocketJDownloads"]
+                              before:[NSDate dateWithTimeIntervalSinceNow:-7 * 86400]];
+        });
     }
     return self;
 }
@@ -98,10 +126,13 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
     request.sha512 = [hashes[@"sha512"] isKindOfClass:NSString.class] ? hashes[@"sha512"] : @"";
     request.sha256 = [hashes[@"sha256"] isKindOfClass:NSString.class] ? hashes[@"sha256"] : @"";
     request.sha1 = [hashes[@"sha1"] isKindOfClass:NSString.class] ? hashes[@"sha1"] : @"";
+    // The manager has already streamed and verified all declared hashes.
+    // Do not read every archive again and recompute three digests here.
+    NSDictionary *format = @{@"archive":descriptor[@"archive"] ?: @NO};
     request.customVerifier = ^BOOL(NSString *path) {
         NSError *error = nil;
         return [PocketJDownloadClient verifyFile:[NSURL fileURLWithPath:path]
-                                       descriptor:descriptor
+                                       descriptor:format
                                             error:&error];
     };
     __weak PJDownloadJob *weakJob = job;

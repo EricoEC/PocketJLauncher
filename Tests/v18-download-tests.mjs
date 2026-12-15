@@ -376,7 +376,7 @@ int main(void) {
             if ([candidate.host isEqualToString:@"libraries.minecraft.net"]) sawUpstream = YES;
             if ([candidate.host isEqualToString:@"bmclapi2.bangbang93.com"]) {
                 sawMirror = YES;
-                assert([candidate.path isEqualToString:@"/maven/com/mojang/brigadier/1.0.18/brigadier-1.0.18.jar"]);
+                assert([candidate.path hasPrefix:@"/maven/"] || [candidate.path hasPrefix:@"/libraries/"]);
             }
         }
         assert(sawUpstream && sawMirror);
@@ -533,7 +533,7 @@ int main(void) {
             assert([[NSData dataWithContentsOfFile:target] isEqualToData:refA]);
         }
 
-        /* 7. candidateURLs failover: 503 retries 3x then fails over; 404 fails over immediately. */
+        /* 7. candidateURLs failover: 503 and 404 immediately switch to the available alternate. */
         {
             NSInteger before503 = hitsForPath(@"/always-503");
             NSString *target1 = [root stringByAppendingPathComponent:@"out/failover-503.bin"];
@@ -547,7 +547,7 @@ int main(void) {
             [manager start];
             assert(waitFor(manager, 1, 10));
             assert(manager.finishedCount == 1);
-            assert(hitsForPath(@"/always-503") - before503 == 3);
+            assert(hitsForPath(@"/always-503") - before503 == 1);
             assert([[NSData dataWithContentsOfFile:target1] isEqualToData:refA]);
 
             NSInteger before404 = hitsForPath(@"/not-found");

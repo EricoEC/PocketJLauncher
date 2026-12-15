@@ -238,49 +238,6 @@
     return manifest;
 }
 
-+ (NSArray<NSString *> *)auditMetadata:(NSDictionary *)metadata root:(NSString *)root {
-    NSMutableArray *issues = [NSMutableArray array];
-    BOOL (^check)(NSString *, NSDictionary *) = ^BOOL(NSString *relative, NSDictionary *item) {
-        NSString *path = [root stringByAppendingPathComponent:relative];
-        if (![PocketJDownloadManager verifyFileAtPath:path sha1:item[@"sha1"] sha256:item[@"sha256"]
-            sha512:nil expectedSize:[item[@"size"] longLongValue] verifier:nil]) {
-            [issues addObject:relative];
-            return NO;
-        }
-        if (![item[@"sha1"] length] && ![item[@"sha256"] length])
-            [issues addObject:[@"无哈希：" stringByAppendingString:relative]];
-        return YES;
-    };
-    for (NSDictionary *lib in metadata[@"libraries"]) {
-        if ([lib[@"skip"] boolValue]) continue;
-        NSDictionary *item = lib[@"downloads"][@"artifact"];
-        NSString *path = item[@"path"];
-        if (![path isKindOfClass:NSString.class] || !path.length) { [issues addObject:lib[@"name"]]; continue; }
-        if ([path hasPrefix:@"../versions/"]) path = [path substringFromIndex:3];
-        else path = [@"libraries" stringByAppendingPathComponent:path];
-        if ([path.pathComponents containsObject:@".."]) { [issues addObject:path]; continue; }
-        check(path, item);
-    }
-    NSDictionary *index = metadata[@"assetIndex"];
-    if (![index isKindOfClass:NSDictionary.class] || ![PJLaunchCoordinator validIdentifier:index[@"id"]]) return issues;
-    NSString *relative = [NSString stringWithFormat:@"assets/indexes/%@.json", index[@"id"]];
-    if (!check(relative, index)) return issues;
-    NSDictionary *assets = parseJSONFromFile([root stringByAppendingPathComponent:relative]);
-    if (![assets[@"objects"] isKindOfClass:NSDictionary.class]) { [issues addObject:relative]; return issues; }
-    for (NSString *name in assets[@"objects"]) @autoreleasepool {
-        if ([name hasSuffix:@"/minecraft.icns"]) continue;
-        NSDictionary *object = assets[@"objects"][name];
-        NSString *hash = [object isKindOfClass:NSDictionary.class] ? object[@"hash"] : nil;
-        if (![ModpackUtils isValidHexHash:hash expectedLength:40] || [name.pathComponents containsObject:@".."] || name.isAbsolutePath) {
-            [issues addObject:name]; continue;
-        }
-        NSString *path = [assets[@"map_to_resources"] boolValue] ? [@"resources" stringByAppendingPathComponent:name] :
-            [NSString stringWithFormat:@"assets/objects/%@/%@", [hash substringToIndex:2], hash];
-        check(path, @{@"sha1":hash, @"size":object[@"size"] ?: @0});
-    }
-    return issues;
-}
-
 - (void)downloadVersionMetadata:(NSDictionary *)version success:(dispatch_block_t)success {
     NSString *requested = version[@"id"];
     if (![PJLaunchCoordinator validIdentifier:requested]) {
@@ -558,6 +515,18 @@
         [self.fileList removeAllObjects];
         [self.progressList removeAllObjects];
     }
+}
+
+- (PJDownloadSourceInfo *)sourceForFileName:(NSString *)name {
+    @synchronized (self) { return [self.requestsByName[name] activeSourceInfo]; }
+}
+
+- (NSArray *)sourceSnapshotForNames:(NSArray<NSString *> *)names {
+    NSMutableArray *snapshot = [NSMutableArray arrayWithCapacity:names.count];
+    @synchronized (self) {
+        for (NSString *name in names) [snapshot addObject:[self.requestsByName[name] activeSourceInfo] ?: NSNull.null];
+    }
+    return snapshot;
 }
 
 - (void)snapshotFileList:(NSArray **)files progressList:(NSArray **)progresses {

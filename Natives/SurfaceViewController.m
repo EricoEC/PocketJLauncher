@@ -20,7 +20,6 @@
 #import "PLProfiles.h"
 #import "PocketJCompatPreflight.h"
 #import "PocketJStarPrompt.h"
-#import "PocketJInstanceVerifier.h"
 #import "SurfaceViewController.h"
 #import "TrackedTextField.h"
 #import "UIKit+hook.h"
@@ -50,6 +49,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 @property(nonatomic) NSTimer *touchControllerTimer;
 @property(nonatomic) NSTimer *sdlInputTimer;
 @property(nonatomic) PocketJStartupOverlay *startupOverlay;
+@property(nonatomic) BOOL didStartPreflight;
 @property(nonatomic) uint64_t startupSession;
 
 @property(nonatomic) TrackedTextField *inputTextField;
@@ -342,7 +342,6 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         [self switchToExternalDisplay];
     }
 
-    [self launchMinecraft];
 }
 
 - (BOOL)shouldAutorotate {
@@ -389,6 +388,11 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    // UIKit cannot present warnings from viewDidLoad during a root swap.
+    if (!self.didStartPreflight) {
+        self.didStartPreflight = YES;
+        [self launchMinecraft];
+    }
     [self setNeedsUpdateOfPrefersPointerLocked];
 }
 
@@ -603,29 +607,15 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
                                            loader:loader
                                     loaderVersion:loaderVersion
                                          renderer:renderer];
-    NSMutableArray<PJCompatIssue *> *all = [issues mutableCopy];
-    // The shared library and asset root is where versions/ and libraries/ live.
-    NSString *resourceRoot = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
-    if (resourceRoot.length && self.metadata[@"libraries"]) {
-        for (PJVerificationIssue *issue in [PocketJInstanceVerifier verifyVersionManifest:self.metadata
-                                                                            gameDirectory:resourceRoot]) {
-            [all addObject:[[PJCompatIssue alloc]
-                initWithSeverity:issue.reason.length && [issue.reason hasPrefix:@"missing"]
-                    ? PJCompatSeverityWarning : PJCompatSeverityInfo
-                        identifier:issue.reason
-                             title:localize(@"资源校验", nil)
-                            detail:issue.message
-                        suggestion:localize(@"可以在设置里补全资源后再启动。", nil)]];
-        }
-    }
     // A warning the user dismissed is not shown again.
     NSArray<NSString *> *dismissed = [getPrefObject(@"compat.dismissed_warnings")
         isKindOfClass:NSArray.class] ? getPrefObject(@"compat.dismissed_warnings") : @[];
     NSMutableArray<PJCompatIssue *> *visible = [NSMutableArray array];
-    for (PJCompatIssue *issue in [PocketJCompatPreflight userVisibleIssues:all]) {
+    for (PJCompatIssue *issue in [PocketJCompatPreflight userVisibleIssues:issues]) {
         if ([dismissed containsObject:issue.identifier]) continue;
         [visible addObject:issue];
     }
+    NSLog(@"[Startup] compatibility warnings=%lu", (unsigned long)visible.count);
     if (!visible.count) {
         [self startMinecraftLaunch];
         return;
@@ -654,8 +644,11 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         [self startMinecraftLaunch];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
+                                              style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [self.startupOverlay stop];
+        PocketJGameStartupFinish(self.startupSession, 0);
+        UIKit_returnToSplitView();
+    }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 

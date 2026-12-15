@@ -1,6 +1,7 @@
 #import <dlfcn.h>
 #import "DownloadProgressViewController.h"
 #import "ModernUITheme.h"
+#import "PocketJDownloadManager.h"
 #import "WFWorkflowProgressView.h"
 #import "utils.h"
 
@@ -9,10 +10,79 @@
 @property(nonatomic) NSString *progressSummary;
 @property(nonatomic) NSArray<NSString *> *displayFiles;
 @property(nonatomic) NSArray<NSProgress *> *displayProgresses;
+@property(nonatomic) NSArray<id> *displaySourceInfos;
 @property(nonatomic) NSTimer *refreshTimer;
+@property(nonatomic) BOOL observingSourceChanges;
+@property(nonatomic, weak) UIAlertController *presentedSourceAlert;
+@property(nonatomic, copy, nullable) NSString *inspectedFileName;
 @end
 
 @implementation DownloadProgressViewController
+
++ (NSString *)sourceBadgeTextForInfo:(nullable PJDownloadSourceInfo *)info {
+    if (!info) return @"";
+    if (info.kind == PJDownloadSourceKindUnknown) return info.host.length ? localize(@"直连", nil) : @"";
+    NSString *base = info.isMirror ? localize(@"镜像", nil) : localize(@"官方", nil);
+    if (info.didFallback) {
+        return [NSString stringWithFormat:@"%@（%@）", base, localize(@"已回退", nil)];
+    }
+    return base;
+}
+
++ (NSString *)sourceDetailMessageForFileName:(NSString *)fileName
+                                  sourceInfo:(nullable PJDownloadSourceInfo *)info {
+    (void)fileName;
+    if (!info.host.length) {
+        return [@[
+            [NSString stringWithFormat:@"%@：%@", localize(@"来源类型", nil), localize(@"等待分配", nil)],
+            [NSString stringWithFormat:@"%@：%@", localize(@"提供方", nil), localize(@"暂未开始", nil)],
+            [NSString stringWithFormat:@"%@：%@", localize(@"真实域名", nil), localize(@"等待连接", nil)],
+        ] componentsJoinedByString:@"\n"];
+    }
+
+    NSString *kindText = info.kind == PJDownloadSourceKindUnknown ? localize(@"直连", nil) : info.isMirror ? localize(@"镜像", nil) : localize(@"官方", nil);
+    NSString *providerText = info.providerName.length
+        ? info.providerName
+        : (info.isMirror ? localize(@"镜像源", nil) : localize(@"官方直连", nil));
+    NSString *hostText = info.host.length ? info.host : localize(@"未知", nil);
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithArray:@[
+        [NSString stringWithFormat:@"%@：%@", localize(@"来源类型", nil), kindText],
+        [NSString stringWithFormat:@"%@：%@", localize(@"提供方", nil), providerText],
+        [NSString stringWithFormat:@"%@：%@", localize(@"真实域名", nil), hostText],
+    ]];
+
+    NSString *candidateHost = info.candidateURL.host.lowercaseString;
+    if (candidateHost.length && ![candidateHost isEqualToString:info.host.lowercaseString]) {
+        [lines addObject:[NSString stringWithFormat:@"%@：%@", localize(@"原始域名", nil), candidateHost]];
+    }
+
+    if (info.didFallback) {
+        NSUInteger count = MAX((NSUInteger)1, info.fallbackCount);
+        if (info.previousProviderName.length && info.previousHost.length) {
+            [lines addObject:[NSString stringWithFormat:
+                localize(@"回退状态：已回退（第 %lu 次，原来源：%@ · %@）", nil),
+                (unsigned long)count, info.previousProviderName, info.previousHost]];
+        } else if (info.previousHost.length) {
+            [lines addObject:[NSString stringWithFormat:
+                localize(@"回退状态：已回退（第 %lu 次，原域名：%@）", nil),
+                (unsigned long)count, info.previousHost]];
+        } else {
+            [lines addObject:[NSString stringWithFormat:
+                localize(@"回退状态：已回退（第 %lu 次）", nil),
+                (unsigned long)count]];
+        }
+    }
+
+    if (info.candidateCount > 1) {
+        [lines addObject:[NSString stringWithFormat:
+            localize(@"候选进度：第 %lu / %lu 个来源", nil),
+            (unsigned long)(info.candidateIndex + 1),
+            (unsigned long)info.candidateCount]];
+    }
+
+    return [lines componentsJoinedByString:@"\n"];
+}
 
 - (instancetype)initWithTask:(MinecraftResourceDownloadTask *)task {
     self = [super init];
@@ -20,11 +90,19 @@
     return self;
 }
 
+- (void)dealloc {
+    [self.refreshTimer invalidate];
+    self.refreshTimer = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
 - (void)loadView {
     [super loadView];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(actionClose)];
     self.title = localize(@"下载进度", nil);
-    self.tableView.allowsSelection = NO;
+    self.tableView.allowsSelection = YES;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 60.0;
     [ModernUITheme styleController:self];
     [ModernUITheme styleTableView:self.tableView];
 
@@ -51,11 +129,24 @@
     // Restore the launcher's original determinate circular progress: the ring
     // fills with the real fraction and becomes a centered checkmark at 100%.
     dlopen("/System/Library/PrivateFrameworks/WorkflowUIServices.framework/WorkflowUIServices", RTLD_GLOBAL);
-
 }
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (!self.observingSourceChanges) {
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(downloadSourceDidChange:)
+                                                   name:PocketJDownloadSourceDidChangeNotification
+                                                 object:PocketJDownloadManager.shared];
+        self.observingSourceChanges = YES;
+    }
+    [self refreshProgressUI];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self refreshProgressUI];
+    [self.refreshTimer invalidate];
     self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:0.2
         target:self selector:@selector(refreshProgressUI)
         userInfo:nil repeats:YES];
@@ -65,10 +156,154 @@
     [super viewDidDisappear:animated];
     [self.refreshTimer invalidate];
     self.refreshTimer = nil;
+    if (self.observingSourceChanges) {
+        [NSNotificationCenter.defaultCenter removeObserver:self
+                                                      name:PocketJDownloadSourceDidChangeNotification
+                                                    object:PocketJDownloadManager.shared];
+        self.observingSourceChanges = NO;
+    }
 }
 
 - (void)actionClose {
     [self.navigationController dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (nullable PJDownloadSourceInfo *)sourceInfoForFileName:(NSString *)fileName {
+    if (!fileName.length) return nil;
+    return [self.task sourceForFileName:fileName];
+}
+
+- (nullable PJDownloadSourceInfo *)cachedSourceInfoAtRow:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.displaySourceInfos.count) return nil;
+    id item = self.displaySourceInfos[(NSUInteger)row];
+    return [item isKindOfClass:PJDownloadSourceInfo.class] ? (PJDownloadSourceInfo *)item : nil;
+}
+
+- (NSArray<id> *)snapshotSourceInfosForFiles:(NSArray<NSString *> *)files {
+    return [self.task sourceSnapshotForNames:files];
+}
+
+- (NSString *)buildProgressSummaryWithFiles:(NSArray<NSString *> *)files
+                                 progresses:(NSArray<NSProgress *> *)progresses
+                                sourceInfos:(NSArray<id> *)sourceInfos {
+    NSInteger completedFiles = 0;
+    NSString *currentFile = nil;
+    PJDownloadSourceInfo *currentSourceInfo = nil;
+    BOOL sawOfficial = NO;
+    BOOL sawMirror = NO;
+    BOOL sawFallback = NO;
+
+    for (NSUInteger index = 0; index < progresses.count; index++) {
+        NSProgress *fileProgress = progresses[index];
+        id rawInfo = index < sourceInfos.count ? sourceInfos[index] : NSNull.null;
+        PJDownloadSourceInfo *info = [rawInfo isKindOfClass:PJDownloadSourceInfo.class]
+            ? (PJDownloadSourceInfo *)rawInfo : nil;
+        if (info && info.kind != PJDownloadSourceKindUnknown) {
+            if (info.isMirror) sawMirror = YES;
+            else sawOfficial = YES;
+            if (info.didFallback) sawFallback = YES;
+        }
+        if (fileProgress.finished) {
+            completedFiles++;
+            continue;
+        }
+        if (!currentFile && index < files.count && (fileProgress.fractionCompleted > 0 || info != nil)) {
+            currentFile = files[index];
+            currentSourceInfo = info;
+        }
+    }
+
+    NSString *batchSourceBadge = @"";
+    if (currentSourceInfo && currentSourceInfo.kind != PJDownloadSourceKindUnknown) {
+        batchSourceBadge = [DownloadProgressViewController sourceBadgeTextForInfo:currentSourceInfo];
+    } else if (sawOfficial && sawMirror) {
+        NSString *mixed = [NSString stringWithFormat:@"%@/%@", localize(@"官方", nil), localize(@"镜像", nil)];
+        batchSourceBadge = sawFallback
+            ? [NSString stringWithFormat:@"%@（%@）", mixed, localize(@"已回退", nil)]
+            : mixed;
+    } else if (sawMirror) {
+        batchSourceBadge = sawFallback
+            ? [NSString stringWithFormat:@"%@（%@）", localize(@"镜像", nil), localize(@"已回退", nil)]
+            : localize(@"镜像", nil);
+    } else if (sawOfficial) {
+        batchSourceBadge = sawFallback
+            ? [NSString stringWithFormat:@"%@（%@）", localize(@"官方", nil), localize(@"已回退", nil)]
+            : localize(@"官方", nil);
+    }
+
+    NSInteger remaining = (NSInteger)files.count - completedFiles;
+    NSInteger percentage = (NSInteger)round(self.task.textProgress.fractionCompleted * 100.0);
+    NSMutableString *summary = [NSMutableString stringWithFormat:
+        localize(@"已完成 %ld / %ld · %ld%%", nil),
+        (long)completedFiles, (long)files.count,
+        (long)MAX(0, MIN(percentage, 100))];
+    if (batchSourceBadge.length) {
+        [summary appendFormat:@" · %@", batchSourceBadge];
+    }
+    if (remaining > 0) {
+        [summary appendFormat:@" · %@", [NSString stringWithFormat:
+            localize(@"剩余 %ld 个", nil), (long)remaining]];
+    }
+    if (currentFile.length) {
+        [summary appendFormat:@" · %@", currentFile];
+    }
+    return summary;
+}
+
+- (void)applyDetailToCell:(UITableViewCell *)cell
+                 progress:(NSProgress *)progress
+               sourceInfo:(nullable PJDownloadSourceInfo *)sourceInfo {
+    NSString *badge = [DownloadProgressViewController sourceBadgeTextForInfo:sourceInfo];
+    NSString *progressText = progress.localizedAdditionalDescription ?: @"";
+    UIFont *detailFont = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    UIFont *badgeFont = [UIFont systemFontOfSize:detailFont.pointSize weight:UIFontWeightSemibold];
+
+    if (badge.length) {
+        UIColor *badgeColor = sourceInfo.didFallback
+            ? UIColor.systemOrangeColor
+            : (sourceInfo.isMirror ? UIColor.systemGreenColor : ModernUITheme.accentColor);
+        NSMutableAttributedString *attributed = [[NSMutableAttributedString alloc]
+            initWithString:badge
+                attributes:@{
+                    NSFontAttributeName: badgeFont,
+                    NSForegroundColorAttributeName: badgeColor,
+                }];
+        NSString *tail = progressText.length
+            ? progressText
+            : (progress.finished ? localize(@"已完成", nil) : @"");
+        if (tail.length) {
+            [attributed appendAttributedString:[[NSAttributedString alloc]
+                initWithString:[NSString stringWithFormat:@" · %@", tail]
+                    attributes:@{
+                        NSFontAttributeName: detailFont,
+                        NSForegroundColorAttributeName: UIColor.secondaryLabelColor,
+                    }]];
+        }
+        cell.detailTextLabel.attributedText = attributed;
+        cell.accessibilityValue = [NSString stringWithFormat:@"%@ · %@ · %@",
+            badge, sourceInfo.providerName ?: @"", sourceInfo.host ?: @""];
+    } else {
+        cell.detailTextLabel.attributedText = nil;
+        cell.detailTextLabel.font = detailFont;
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.text = progressText.length
+            ? progressText
+            : (progress.finished ? localize(@"已完成", nil) : localize(@"等待下载…", nil));
+        cell.accessibilityValue = cell.detailTextLabel.text;
+    }
+    cell.accessibilityHint = localize(@"轻点查看真实域名和提供方", nil);
+}
+
+- (void)downloadSourceDidChange:(NSNotification *)notification {
+    // The timer already coalesces large batches. A candidate change must
+    // not rescan thousands of rows on main for each individual file.
+    if (self.presentedSourceAlert && self.inspectedFileName.length) {
+        PJDownloadSourceInfo *info = [self sourceInfoForFileName:self.inspectedFileName];
+        if (info && [info.requestIdentifier isEqual:notification.userInfo[@"identifier"]]) {
+            self.presentedSourceAlert.message = [DownloadProgressViewController
+                sourceDetailMessageForFileName:self.inspectedFileName sourceInfo:info];
+        }
+    }
 }
 
 - (void)refreshProgressUI {
@@ -81,44 +316,22 @@
     BOOL countChanged = self.fileListCount != (NSInteger)files.count;
     self.displayFiles = files;
     self.displayProgresses = progresses;
+    self.displaySourceInfos = [self snapshotSourceInfosForFiles:files];
     self.fileListCount = files.count;
 
-    NSInteger completedFiles = 0;
-    NSString *currentFile = nil;
-    for (NSUInteger index = 0; index < progresses.count; index++) {
-        NSProgress *fileProgress = progresses[index];
-        if (fileProgress.finished) {
-            completedFiles++;
-            continue;
-        }
-        if (!currentFile && fileProgress.fractionCompleted > 0 &&
-            index < files.count) {
-            currentFile = files[index];
-        }
-    }
-    NSInteger remaining = (NSInteger)files.count - completedFiles;
-    NSInteger percentage = (NSInteger)round(self.task.textProgress.fractionCompleted * 100.0);
-    NSMutableString *summary = [NSMutableString stringWithFormat:
-        localize(@"已完成 %ld / %ld · %ld%%", nil),
-        (long)completedFiles, (long)files.count,
-        (long)MAX(0, MIN(percentage, 100))];
-    if (remaining > 0) {
-        [summary appendFormat:@" · %@", [NSString stringWithFormat:
-            localize(@"剩余 %ld 个", nil), (long)remaining]];
-    }
-    if (currentFile.length) {
-        [summary appendFormat:@" · %@", currentFile];
-    }
-    self.progressSummary = summary;
+    self.progressSummary = [self buildProgressSummaryWithFiles:files
+                                                    progresses:progresses
+                                                   sourceInfos:self.displaySourceInfos];
 
     if (countChanged) {
         [self.tableView reloadData];
     } else {
         for (NSIndexPath *indexPath in self.tableView.indexPathsForVisibleRows) {
             UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
-            if (indexPath.row >= (NSInteger)progresses.count) continue;
-            NSProgress *progress = progresses[indexPath.row];
-            cell.detailTextLabel.text = progress.localizedAdditionalDescription;
+            if (!cell || indexPath.row >= (NSInteger)progresses.count) continue;
+            NSProgress *progress = progresses[(NSUInteger)indexPath.row];
+            PJDownloadSourceInfo *info = [self cachedSourceInfoAtRow:indexPath.row];
+            [self applyDetailToCell:cell progress:progress sourceInfo:info];
             WFWorkflowProgressView *progressView = (id)cell.accessoryView;
             progressView.fractionCompleted = progress.fractionCompleted;
             [progressView transitionCompletedLayerToVisible:progress.finished
@@ -126,6 +339,12 @@
             [progressView transitionRunningLayerToVisible:!progress.finished
                                                  animated:NO];
         }
+    }
+    if (self.presentedSourceAlert && self.inspectedFileName.length) {
+        PJDownloadSourceInfo *liveInfo = [self sourceInfoForFileName:self.inspectedFileName];
+        self.presentedSourceAlert.message =
+            [DownloadProgressViewController sourceDetailMessageForFileName:self.inspectedFileName
+                                                                sourceInfo:liveInfo];
     }
     [self.tableView headerViewForSection:0].textLabel.text = self.progressSummary;
     // The sheet says how many files the batch holds.
@@ -158,7 +377,10 @@ titleForHeaderInSection:(NSInteger)section {
     }
 
     if (indexPath.row >= (NSInteger)self.displayProgresses.count) return cell;
-    NSProgress *progress = self.displayProgresses[indexPath.row];
+    NSProgress *progress = self.displayProgresses[(NSUInteger)indexPath.row];
+    NSString *fileName = self.displayFiles[(NSUInteger)indexPath.row];
+    PJDownloadSourceInfo *sourceInfo = [self cachedSourceInfoAtRow:indexPath.row]
+        ?: [self sourceInfoForFileName:fileName];
 
     WFWorkflowProgressView *progressView = (id)cell.accessoryView;
     [progressView reset];
@@ -168,10 +390,13 @@ titleForHeaderInSection:(NSInteger)section {
     [progressView transitionRunningLayerToVisible:!progress.finished
                                          animated:NO];
 
-    cell.textLabel.text = self.displayFiles[indexPath.row];
-    cell.detailTextLabel.text = progress.localizedAdditionalDescription;
-    cell.accessibilityIdentifier = self.displayFiles[indexPath.row];
+    cell.textLabel.text = fileName;
+    cell.textLabel.numberOfLines = 0;
+    cell.detailTextLabel.numberOfLines = 0;
+    cell.accessibilityIdentifier = fileName;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     [ModernUITheme styleCell:cell destructive:NO];
+    [self applyDetailToCell:cell progress:progress sourceInfo:sourceInfo];
     UIColor *cellBackground = ModernUITheme.usesNativeLiquidGlass
         ? UIColor.clearColor : UIColor.secondarySystemGroupedBackgroundColor;
     cell.backgroundColor = cellBackground;
@@ -179,12 +404,36 @@ titleForHeaderInSection:(NSInteger)section {
     return cell;
 }
 
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.displayFiles.count) return;
+    if (self.presentedViewController != nil) return;
+
+    NSString *fileName = self.displayFiles[(NSUInteger)indexPath.row];
+    PJDownloadSourceInfo *info = [self sourceInfoForFileName:fileName]
+        ?: [self cachedSourceInfoAtRow:indexPath.row];
+    NSString *message = [DownloadProgressViewController sourceDetailMessageForFileName:fileName
+                                                                            sourceInfo:info];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:fileName
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"确定", nil)
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(__unused UIAlertAction *action) {
+        weakSelf.inspectedFileName = nil;
+    }]];
+    self.inspectedFileName = fileName;
+    self.presentedSourceAlert = alert;
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 /// Every file can be paused, cancelled and fetched again on its own.
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
                         point:(CGPoint)point {
     if (indexPath.row >= (NSInteger)self.displayFiles.count) return nil;
-    NSString *name = self.displayFiles[indexPath.row];
+    NSString *name = self.displayFiles[(NSUInteger)indexPath.row];
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
         previewProvider:nil
         actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {

@@ -2,6 +2,52 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// High-level source classification for an actual download transfer.
+typedef NS_ENUM(NSInteger, PJDownloadSourceKind) {
+    PJDownloadSourceKindUnknown = 0,
+    PJDownloadSourceKindOfficial = 1,
+    PJDownloadSourceKindMirror = 2,
+};
+
+/// Immutable snapshot describing the actual source serving (or that served) a download.
+@interface PJDownloadSourceInfo : NSObject
+/// Logical download request identifier.
+@property(nonatomic, readonly, copy) NSString *requestIdentifier;
+/// Official vs. mirror classification derived from the active candidate URL.
+@property(nonatomic, readonly) PJDownloadSourceKind kind;
+/// YES when kind == PJDownloadSourceKindMirror.
+@property(nonatomic, readonly) BOOL isMirror;
+/// Short badge text for UI display: "官方" or "镜像" (empty when unknown).
+@property(nonatomic, readonly, copy) NSString *kindLabel;
+/// Real serving host/domain (tracks HTTP redirects when they occur).
+@property(nonatomic, readonly, copy) NSString *host;
+/// Candidate URL selected before redirects.
+@property(nonatomic, readonly, copy, nullable) NSURL *candidateURL;
+/// Final responding URL (equals candidateURL unless redirected).
+@property(nonatomic, readonly, copy, nullable) NSURL *effectiveURL;
+/// Provider identifier (e.g. "bmclapi", "mcim", "minecraft", "modrinth", "curseforge").
+@property(nonatomic, readonly, copy) NSString *providerKey;
+/// Human-readable provider name (e.g. "BMCLAPI", "MCIM", "Minecraft", "Modrinth").
+@property(nonatomic, readonly, copy) NSString *providerName;
+/// 0-based index of the active candidate and total candidate count.
+@property(nonatomic, readonly) NSUInteger candidateIndex;
+@property(nonatomic, readonly) NSUInteger candidateCount;
+/// YES after the transfer has fallen back from at least one earlier candidate.
+@property(nonatomic, readonly) BOOL didFallback;
+/// Number of candidate fallbacks performed for this request.
+@property(nonatomic, readonly) NSUInteger fallbackCount;
+/// Previous host, provider name and kind before the most recent fallback.
+@property(nonatomic, readonly, copy, nullable) NSString *previousHost;
+@property(nonatomic, readonly, copy, nullable) NSString *previousProviderName;
+@property(nonatomic, readonly) PJDownloadSourceKind previousKind;
+@end
+
+/// Posted on the main queue whenever a download selects a source, redirects to
+/// another host, or falls back to the next candidate source.
+/// userInfo keys: @"request" (PJDownloadRequest), @"sourceInfo" (PJDownloadSourceInfo),
+/// @"identifier" (NSString), @"didFallback" (NSNumber BOOL).
+FOUNDATION_EXPORT NSNotificationName const PocketJDownloadSourceDidChangeNotification;
+
 /// One file the launcher has to fetch.
 @interface PJDownloadRequest : NSObject
 /// Stable identity of the file. Used to resume it across launches.
@@ -33,6 +79,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic, copy, nullable) void (^completion)(BOOL success, NSError *_Nullable error);
 /// Transfer progress of this file, delivered on the main thread.
 @property(atomic, copy, nullable) void (^progress)(double fraction);
+/// Called on the main thread whenever the active source is selected, redirected
+/// to a different host, or falls back to another candidate.
+@property(atomic, copy, nullable) void (^sourceDidChange)(PJDownloadSourceInfo *sourceInfo);
+/// Actual source currently serving (or that last served) this request.
+@property(atomic, strong, readonly, nullable) PJDownloadSourceInfo *activeSourceInfo;
 /// Set when the file must not be fetched any more.
 @property(nonatomic) BOOL cancelled;
 /// Set when the file was fetched successfully.
@@ -79,6 +130,24 @@ NS_ASSUME_NONNULL_BEGIN
 /// Called while a file is being fetched.
 @property(nonatomic, copy, nullable) void (^progressHandler)(PJDownloadRequest *request,
                                                               double fraction);
+/// Called on the main thread whenever any request selects a source, redirects
+/// to a different host, or falls back to the next candidate source.
+@property(nonatomic, copy, nullable) void (^sourceChangeHandler)(PJDownloadRequest *request,
+                                                                  PJDownloadSourceInfo *sourceInfo);
+
+/// Classify a candidate/effective URL pair into official vs. mirror, real host
+/// and provider name using PocketJSourceRegistry metadata.
++ (PJDownloadSourceInfo *)sourceInfoForURL:(nullable NSURL *)candidateURL
+                              effectiveURL:(nullable NSURL *)effectiveURL
+                          sourceIdentifier:(nullable NSString *)sourceIdentifier;
+
+/// Latest recorded source snapshot for a specific request identifier.
+- (nullable PJDownloadSourceInfo *)sourceInfoForIdentifier:(NSString *)identifier;
+/// Latest recorded source snapshot matching a download UI display name
+/// (identifier, local path, MinecraftResourceDownloadTask altName, or file name).
+- (nullable PJDownloadSourceInfo *)sourceInfoForDisplayName:(NSString *)displayName;
+/// Most recent source snapshot observed across the current batch.
+- (nullable PJDownloadSourceInfo *)currentBatchSourceInfo;
 
 /// Register the whole batch. Nothing is fetched before -start is called.
 - (void)registerRequests:(NSArray<PJDownloadRequest *> *)requests;

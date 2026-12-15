@@ -109,6 +109,15 @@ if [[ ! -x "${PAYLOAD_APP}/PocketJLauncher" ]]; then
   exit 1
 fi
 
+# A valid Info.plist alone is insufficient: a directory named assets used to
+# suppress make's asset catalog target, producing an app with a blank icon.
+for icon in Assets.car AppIcon-{Light,Dark,White}{60x60@2x,76x76@2x~ipad}.png; do
+  if [[ ! -s "${PAYLOAD_APP}/${icon}" ]]; then
+    echo "error: Missing compiled app icon resource: ${icon}"
+    exit 1
+  fi
+done
+
 # Check the executable that is actually embedded. A successful wrapper build
 # alone cannot prove Java 25's dlsym(main) contract survives Release linking.
 # Drain all output: grep -q can close the pipe early and make dyld_info exit

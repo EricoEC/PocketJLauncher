@@ -13,6 +13,8 @@
 
 static NSString *const PJDownloadErrorDomain = @"PocketJ.Download";
 static NSString *const PJDownloadStateKey = @"pocketj.download.state";
+NSNotificationName const PocketJDownloadSourceDidChangeNotification =
+    @"PocketJDownloadSourceDidChangeNotification";
 static const NSUInteger PJDownloadAttemptsPerSource = 3;
 static const NSUInteger PJDownloadFailuresBeforeFallback = 2;
 static const NSTimeInterval PJDownloadRetryBaseDelay = 0.15;
@@ -293,9 +295,237 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     return YES;
 }
 
+#pragma mark - PJDownloadSourceInfo
+
+@interface PJDownloadSourceInfo ()
+@property(nonatomic, readwrite, copy) NSString *requestIdentifier;
+@property(nonatomic, readwrite) PJDownloadSourceKind kind;
+@property(nonatomic, readwrite, copy) NSString *host;
+@property(nonatomic, readwrite, copy, nullable) NSURL *candidateURL;
+@property(nonatomic, readwrite, copy, nullable) NSURL *effectiveURL;
+@property(nonatomic, readwrite, copy) NSString *providerKey;
+@property(nonatomic, readwrite, copy) NSString *providerName;
+@property(nonatomic, readwrite) NSUInteger candidateIndex;
+@property(nonatomic, readwrite) NSUInteger candidateCount;
+@property(nonatomic, readwrite) BOOL didFallback;
+@property(nonatomic, readwrite) NSUInteger fallbackCount;
+@property(nonatomic, readwrite, copy, nullable) NSString *previousHost;
+@property(nonatomic, readwrite, copy, nullable) NSString *previousProviderName;
+@property(nonatomic, readwrite) PJDownloadSourceKind previousKind;
+- (instancetype)copyWithRequestIdentifier:(NSString *)requestIdentifier;
+- (instancetype)copyWithEffectiveURL:(NSURL *)effectiveURL;
+@end
+
+@implementation PJDownloadSourceInfo
+
+- (BOOL)isMirror {
+    return self.kind == PJDownloadSourceKindMirror;
+}
+
+- (NSString *)kindLabel {
+    switch (self.kind) {
+        case PJDownloadSourceKindMirror:
+            return @"镜像";
+        case PJDownloadSourceKindOfficial:
+            return @"官方";
+        case PJDownloadSourceKindUnknown:
+        default:
+            return @"";
+    }
+}
+
+- (instancetype)copyWithRequestIdentifier:(NSString *)requestIdentifier {
+    PJDownloadSourceInfo *copy = [PJDownloadSourceInfo new];
+    copy.requestIdentifier = requestIdentifier ?: @"";
+    copy.kind = self.kind;
+    copy.host = self.host ?: @"";
+    copy.candidateURL = self.candidateURL;
+    copy.effectiveURL = self.effectiveURL;
+    copy.providerKey = self.providerKey ?: @"";
+    copy.providerName = self.providerName ?: @"";
+    copy.candidateIndex = self.candidateIndex;
+    copy.candidateCount = self.candidateCount;
+    copy.didFallback = self.didFallback;
+    copy.fallbackCount = self.fallbackCount;
+    copy.previousHost = self.previousHost;
+    copy.previousProviderName = self.previousProviderName;
+    copy.previousKind = self.previousKind;
+    return copy;
+}
+
+- (instancetype)copyWithEffectiveURL:(NSURL *)effectiveURL {
+    PJDownloadSourceInfo *copy = [self copyWithRequestIdentifier:self.requestIdentifier];
+    copy.effectiveURL = effectiveURL ?: self.effectiveURL;
+    NSString *newHost = effectiveURL.host.lowercaseString;
+    if (newHost.length) {
+        copy.host = newHost;
+    }
+    return copy;
+}
+
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<PJDownloadSourceInfo %@ %@ (%@ @ %@) fallback=%lu>",
+            self.requestIdentifier, self.kindLabel, self.providerName, self.host,
+            (unsigned long)self.fallbackCount];
+}
+
+@end
+
+static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *PJCuratedHostMetadataTable(void) {
+    static NSDictionary<NSString *, NSDictionary<NSString *, id> *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *map = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSString *> *displayByKey = [NSMutableDictionary dictionary];
+
+        PocketJSourceRegistry *registry = PocketJSourceRegistry.shared;
+        if ([registry respondsToSelector:@selector(providerOverviews)]) {
+            for (PJSourceProviderOverview *overview in [registry providerOverviews]) {
+                if (overview.providerKey.length && overview.displayName.length) {
+                    displayByKey[overview.providerKey] = overview.displayName;
+                }
+                for (PJSourceHealthSnapshot *snap in overview.endpointSnapshots) {
+                    NSString *host = [NSURL URLWithString:snap.baseURL].host.lowercaseString;
+                    if (!host.length) continue;
+                    NSString *name = overview.displayName ?: overview.providerKey ?: @"";
+                    if (!overview.isMirrorProvider) {
+                        if ([host hasSuffix:@"neoforged.net"]) {
+                            name = @"NeoForge";
+                        } else if ([host hasSuffix:@"minecraftforge.net"]) {
+                            name = @"Forge";
+                        }
+                    }
+                    map[host] = @{
+                        @"providerKey": overview.providerKey ?: @"",
+                        @"providerName": name,
+                        @"isMirror": @(overview.isMirrorProvider),
+                    };
+                }
+            }
+        }
+
+        NSArray<PJSourceEndpoint *> *endpoints = [PocketJSourceRegistry builtInEndpoints];
+        for (PJSourceEndpoint *endpoint in endpoints) {
+            for (NSString *mirrorBase in endpoint.mirrorBases) {
+                NSString *host = [NSURL URLWithString:mirrorBase].host.lowercaseString;
+                if (!host.length || map[host]) continue;
+                map[host] = @{
+                    @"providerKey": @"mirror",
+                    @"providerName": host,
+                    @"isMirror": @YES,
+                };
+            }
+            NSMutableArray<NSString *> *officialBases = [NSMutableArray array];
+            if (endpoint.officialBase.length) [officialBases addObject:endpoint.officialBase];
+            if (endpoint.additionalOfficialBases.count) {
+                [officialBases addObjectsFromArray:endpoint.additionalOfficialBases];
+            }
+            for (NSString *officialBase in officialBases) {
+                NSString *host = [NSURL URLWithString:officialBase].host.lowercaseString;
+                if (!host.length || map[host]) continue;
+                NSString *pKey = endpoint.providerKey ?: @"official";
+                NSString *pName = displayByKey[pKey] ?: pKey;
+                if ([host hasSuffix:@"neoforged.net"]) {
+                    pName = @"NeoForge";
+                } else if ([host hasSuffix:@"minecraftforge.net"]) {
+                    pName = @"Forge";
+                }
+                map[host] = @{
+                    @"providerKey": pKey,
+                    @"providerName": pName,
+                    @"isMirror": @NO,
+                };
+            }
+        }
+        table = [map copy];
+    });
+    return table;
+}
+
+static void PJClassifySourceHost(NSString *host,
+                                 BOOL *outIsMirror,
+                                 NSString *_Nonnull *_Nonnull outProviderKey,
+                                 NSString *_Nonnull *_Nonnull outProviderName) {
+    NSString *lower = host.lowercaseString ?: @"";
+    if (!lower.length) {
+        *outIsMirror = NO;
+        *outProviderKey = @"";
+        *outProviderName = @"";
+        return;
+    }
+
+    NSDictionary<NSString *, id> *meta = PJCuratedHostMetadataTable()[lower];
+    if (meta) {
+        *outIsMirror = [meta[@"isMirror"] boolValue];
+        *outProviderKey = meta[@"providerKey"] ?: @"";
+        *outProviderName = meta[@"providerName"] ?: @"";
+        return;
+    }
+
+    if ([lower isEqualToString:@"bmclapi2.bangbang93.com"] || [lower hasSuffix:@".bangbang93.com"]) {
+        *outIsMirror = YES;
+        *outProviderKey = @"bmclapi";
+        *outProviderName = @"BMCLAPI";
+        return;
+    }
+    if ([lower isEqualToString:@"mod.mcimirror.top"] || [lower hasSuffix:@".mcimirror.top"]) {
+        *outIsMirror = YES;
+        *outProviderKey = @"mcim";
+        *outProviderName = @"MCIM";
+        return;
+    }
+    if ([lower hasSuffix:@".mojang.com"] || [lower hasSuffix:@".minecraft.net"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"minecraft";
+        *outProviderName = @"Minecraft";
+        return;
+    }
+    if ([lower hasSuffix:@".forgecdn.net"] || [lower hasSuffix:@".curseforge.com"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"curseforge";
+        *outProviderName = @"CurseForge";
+        return;
+    }
+    if ([lower hasSuffix:@".modrinth.com"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"modrinth";
+        *outProviderName = @"Modrinth";
+        return;
+    }
+    if ([lower hasSuffix:@".fabricmc.net"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"fabric";
+        *outProviderName = @"Fabric";
+        return;
+    }
+    if ([lower hasSuffix:@".neoforged.net"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"forge";
+        *outProviderName = @"NeoForge";
+        return;
+    }
+    if ([lower hasSuffix:@".minecraftforge.net"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"forge";
+        *outProviderName = @"Forge";
+        return;
+    }
+    if ([lower hasSuffix:@".quiltmc.org"]) {
+        *outIsMirror = NO;
+        *outProviderKey = @"quilt";
+        *outProviderName = @"Quilt";
+        return;
+    }
+
+    *outIsMirror = NO;
+    *outProviderKey = @"direct";
+    *outProviderName = lower;
+}
+
 #pragma mark - PJDownloadRequest
 
 @interface PJDownloadRequest ()
+@property(atomic, strong, readwrite, nullable) PJDownloadSourceInfo *activeSourceInfo;
 - (instancetype)initWithIdentifier:(NSString *)identifier
                           remoteURL:(NSString *)remoteURL
                           localPath:(NSString *)localPath
@@ -487,6 +717,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
 @property(nonatomic, copy, nullable) NSString *lastModified;
 @property(nonatomic, strong, nullable) NSURLSessionDataTask *currentTask;
 @property(nonatomic, strong, nullable) PJTransfer *currentTransfer;
+@property(nonatomic, strong, nullable) PJDownloadSourceInfo *currentSourceInfo;
 @property(nonatomic, strong, nullable) dispatch_source_t retryTimer;
 @property(nonatomic, copy, nullable) dispatch_block_t pendingRetryBlock;
 @property(nonatomic) double lastFraction;
@@ -505,6 +736,9 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
 @property(nonatomic, strong) NSMutableSet<NSString *> *finishedIdentifiers;
 @property(nonatomic, strong) NSMutableSet<NSString *> *failedIdentifiers;
 @property(nonatomic, strong) NSMutableSet<NSString *> *handledIdentifiers;
+/// Latest observed source info per request identifier.
+@property(nonatomic, strong) NSMutableDictionary<NSString *, PJDownloadSourceInfo *> *sourceInfoByIdentifier;
+@property(nonatomic, strong, nullable) PJDownloadSourceInfo *latestSourceInfo;
 /// Active logical transfers keyed by normalized localPath.
 @property(nonatomic, strong) NSMutableDictionary<NSString *, PJTransferGroup *> *activeGroupsByPath;
 /// Active logical transfers keyed by request identifier.
@@ -544,6 +778,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
         _finishedIdentifiers = [NSMutableSet set];
         _failedIdentifiers = [NSMutableSet set];
         _handledIdentifiers = [NSMutableSet set];
+        _sourceInfoByIdentifier = [NSMutableDictionary dictionary];
         _activeGroupsByPath = [NSMutableDictionary dictionary];
         _activeGroupByIdentifier = [NSMutableDictionary dictionary];
         _tasks = [NSMutableSet set];
@@ -595,6 +830,241 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     BOOL active = (self.activeGroupsByPath.count > 0);
     [self.stateLock unlock];
     return active;
+}
+
+#pragma mark - Source Tracking
+
++ (PJDownloadSourceInfo *)sourceInfoForURL:(nullable NSURL *)candidateURL
+                              effectiveURL:(nullable NSURL *)effectiveURL
+                          sourceIdentifier:(nullable NSString *)sourceIdentifier {
+    (void)sourceIdentifier;
+    NSURL *effective = effectiveURL ?: candidateURL;
+    NSString *candidateHost = candidateURL.host.lowercaseString ?: @"";
+    NSString *effectiveHost = effective.host.lowercaseString ?: candidateHost;
+
+    PJDownloadSourceInfo *info = [PJDownloadSourceInfo new];
+    info.requestIdentifier = @"";
+    info.candidateURL = candidateURL;
+    info.effectiveURL = effective;
+    info.host = effectiveHost;
+
+    if (!candidateHost.length && !effectiveHost.length) {
+        info.kind = PJDownloadSourceKindUnknown;
+        info.providerKey = @"";
+        info.providerName = @"";
+        return info;
+    }
+
+    NSString *classifyHost = candidateHost.length ? candidateHost : effectiveHost;
+    BOOL isMirror = NO;
+    NSString *providerKey = @"";
+    NSString *providerName = @"";
+    PJClassifySourceHost(classifyHost, &isMirror, &providerKey, &providerName);
+    // If the candidate host was an unknown direct host, check whether a redirect
+    // resolved to a known provider host.
+    if ([providerKey isEqualToString:@"direct"] && effectiveHost.length &&
+        ![effectiveHost isEqualToString:classifyHost]) {
+        BOOL effMirror = NO;
+        NSString *effKey = @"";
+        NSString *effName = @"";
+        PJClassifySourceHost(effectiveHost, &effMirror, &effKey, &effName);
+        if (![effKey isEqualToString:@"direct"] && effKey.length) {
+            isMirror = effMirror;
+            providerKey = effKey;
+            providerName = effName;
+        }
+    }
+
+    info.kind = [providerKey isEqual:@"direct"] ? PJDownloadSourceKindUnknown :
+        (isMirror ? PJDownloadSourceKindMirror : PJDownloadSourceKindOfficial);
+    info.providerKey = providerKey;
+    info.providerName = providerName;
+    return info;
+}
+
+- (nullable PJDownloadSourceInfo *)sourceInfoForIdentifier:(NSString *)identifier {
+    if (!identifier.length) return nil;
+    [self.stateLock lock];
+    PJDownloadSourceInfo *info = self.sourceInfoByIdentifier[identifier];
+    if (!info) {
+        PJDownloadRequest *req = self.registeredByIdentifier[identifier];
+        info = req.activeSourceInfo;
+    }
+    [self.stateLock unlock];
+    return info;
+}
+
+- (nullable PJDownloadSourceInfo *)sourceInfoForDisplayName:(NSString *)displayName {
+    if (!displayName.length) return nil;
+    [self.stateLock lock];
+    PJDownloadSourceInfo *direct = self.sourceInfoByIdentifier[displayName];
+    if (direct) {
+        [self.stateLock unlock];
+        return direct;
+    }
+
+    NSString *stdDisplay = [displayName stringByStandardizingPath];
+    PJDownloadSourceInfo *altMatch = nil;
+    PJDownloadSourceInfo *lastCompNoAltMatch = nil;
+    PJDownloadSourceInfo *lastCompAnyMatch = nil;
+    for (PJDownloadRequest *req in self.registered) {
+        PJDownloadSourceInfo *info = self.sourceInfoByIdentifier[req.identifier] ?: req.activeSourceInfo;
+        if (!info) continue;
+        if ([req.localPath isEqualToString:displayName] ||
+            [req.localPath.stringByStandardizingPath isEqualToString:stdDisplay]) {
+            [self.stateLock unlock];
+            return info;
+        }
+        NSString *stdPath = req.localPath.stringByStandardizingPath ?: @"";
+        NSString *prefix = [NSString stringWithFormat:@"mcdl:%@:", stdPath];
+        NSString *altName = nil;
+        if ([req.identifier hasPrefix:prefix]) {
+            altName = [req.identifier substringFromIndex:prefix.length];
+        }
+        if (altName.length && [altName isEqualToString:displayName] && !altMatch) {
+            altMatch = info;
+        }
+        if ([req.localPath.lastPathComponent isEqualToString:displayName]) {
+            if (!altName.length && !lastCompNoAltMatch) {
+                lastCompNoAltMatch = info;
+            }
+            if (!lastCompAnyMatch) {
+                lastCompAnyMatch = info;
+            }
+        }
+    }
+    [self.stateLock unlock];
+    return altMatch ?: lastCompNoAltMatch ?: lastCompAnyMatch;
+}
+
+- (nullable PJDownloadSourceInfo *)currentBatchSourceInfo {
+    [self.stateLock lock];
+    PJDownloadSourceInfo *info = self.latestSourceInfo;
+    [self.stateLock unlock];
+    return info;
+}
+
+- (void)dispatchSourceUpdates:(NSArray<NSDictionary *> *)updates {
+    if (!updates.count) return;
+    void (^globalSourceChange)(PJDownloadRequest *, PJDownloadSourceInfo *) = self.sourceChangeHandler;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSDictionary *item in updates) {
+            PJDownloadRequest *req = item[@"request"];
+            PJDownloadSourceInfo *info = item[@"sourceInfo"];
+            if (!req || !info) continue;
+            void (^callback)(PJDownloadSourceInfo *) = req.sourceDidChange;
+            if (callback) callback(info);
+            if (globalSourceChange) globalSourceChange(req, info);
+            [NSNotificationCenter.defaultCenter postNotificationName:PocketJDownloadSourceDidChangeNotification
+                                                              object:self
+                                                            userInfo:@{
+                @"request": req,
+                @"sourceInfo": info,
+                @"identifier": req.identifier ?: @"",
+                @"didFallback": @(info.didFallback),
+            }];
+        }
+    });
+}
+
+/// Caller must hold self.stateLock.
+- (void)propagateGroupSourceInfoLocked:(PJTransferGroup *)group
+                             toRequest:(PJDownloadRequest *)request
+                        pendingUpdates:(NSMutableArray<NSDictionary *> *)pendingUpdates {
+    if (!group.currentSourceInfo || !request || request.cancelled || !request.identifier.length) return;
+    PJDownloadSourceInfo *reqInfo = [group.currentSourceInfo copyWithRequestIdentifier:request.identifier];
+    request.activeSourceInfo = reqInfo;
+    self.sourceInfoByIdentifier[request.identifier] = reqInfo;
+    [pendingUpdates addObject:@{@"request": request, @"sourceInfo": reqInfo}];
+}
+
+- (void)recordActiveCandidateURL:(NSURL *)url forGroup:(PJTransferGroup *)group index:(NSUInteger)index {
+    if (!url || !group) return;
+    PJDownloadSourceInfo *base = [PocketJDownloadManager sourceInfoForURL:url
+                                                             effectiveURL:url
+                                                         sourceIdentifier:group.primaryRequest.sourceIdentifier];
+    NSMutableArray<NSDictionary *> *updates = nil;
+
+    [self.stateLock lock];
+    if (group.finished || self.cancelled || group.generation != self.batchGeneration) {
+        [self.stateLock unlock];
+        return;
+    }
+
+    PJDownloadSourceInfo *previous = group.currentSourceInfo;
+    BOOL sameCandidate = previous &&
+                         previous.candidateIndex == index &&
+                         [previous.candidateURL.absoluteString isEqualToString:url.absoluteString];
+    if (!sameCandidate) {
+        base.requestIdentifier = group.primaryRequest.identifier ?: @"";
+        base.candidateIndex = index;
+        base.candidateCount = group.candidates.count;
+        if (previous) {
+            base.didFallback = YES;
+            base.fallbackCount = previous.fallbackCount + 1;
+            base.previousHost = previous.host;
+            base.previousProviderName = previous.providerName;
+            base.previousKind = previous.kind;
+        } else if (index > 0) {
+            base.didFallback = YES;
+            base.fallbackCount = index;
+        }
+        group.currentSourceInfo = base;
+        self.latestSourceInfo = base;
+
+        updates = [NSMutableArray arrayWithCapacity:group.requests.count];
+        for (PJDownloadRequest *req in group.requests) {
+            if (req.cancelled || !req.identifier.length) continue;
+            PJDownloadSourceInfo *reqInfo = (req == group.primaryRequest)
+                ? base
+                : [base copyWithRequestIdentifier:req.identifier];
+            req.activeSourceInfo = reqInfo;
+            self.sourceInfoByIdentifier[req.identifier] = reqInfo;
+            [updates addObject:@{@"request": req, @"sourceInfo": reqInfo}];
+        }
+    }
+    [self.stateLock unlock];
+
+    [self dispatchSourceUpdates:updates];
+}
+
+- (void)updateEffectiveURL:(NSURL *)effectiveURL forTransfer:(PJTransfer *)transfer {
+    if (!effectiveURL.host.length || !transfer) return;
+    NSString *newHost = effectiveURL.host.lowercaseString;
+    NSMutableArray<NSDictionary *> *updates = nil;
+
+    [self.stateLock lock];
+    PJTransferGroup *group = transfer.group;
+    if (!group || group.finished || self.cancelled ||
+        transfer.generation != self.batchGeneration ||
+        group.currentTransfer != transfer) {
+        [self.stateLock unlock];
+        return;
+    }
+    PJDownloadSourceInfo *cur = group.currentSourceInfo;
+    if (cur && ![cur.effectiveURL.absoluteString isEqualToString:effectiveURL.absoluteString]) {
+        BOOL hostChanged = ![cur.host isEqualToString:newHost];
+        PJDownloadSourceInfo *updated = [cur copyWithEffectiveURL:effectiveURL];
+        group.currentSourceInfo = updated;
+        self.latestSourceInfo = updated;
+        if (hostChanged) {
+            updates = [NSMutableArray arrayWithCapacity:group.requests.count];
+        }
+        for (PJDownloadRequest *req in group.requests) {
+            if (req.cancelled || !req.identifier.length) continue;
+            PJDownloadSourceInfo *reqInfo = (req == group.primaryRequest)
+                ? updated
+                : [updated copyWithRequestIdentifier:req.identifier];
+            req.activeSourceInfo = reqInfo;
+            self.sourceInfoByIdentifier[req.identifier] = reqInfo;
+            if (hostChanged) {
+                [updates addObject:@{@"request": req, @"sourceInfo": reqInfo}];
+            }
+        }
+    }
+    [self.stateLock unlock];
+
+    [self dispatchSourceUpdates:updates];
 }
 
 #pragma mark - Hashing & Verification
@@ -814,10 +1284,13 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     [self.finishedIdentifiers removeAllObjects];
     [self.failedIdentifiers removeAllObjects];
     [self.handledIdentifiers removeAllObjects];
+    [self.sourceInfoByIdentifier removeAllObjects];
+    self.latestSourceInfo = nil;
 
     for (PJDownloadRequest *request in requests) {
         if (!request.identifier.length) continue;
         if (self.registeredByIdentifier[request.identifier]) continue;
+        request.activeSourceInfo = nil;
         [self.registered addObject:request];
         self.registeredByIdentifier[request.identifier] = request;
         self.progressByIdentifier[request.identifier] = @0;
@@ -874,6 +1347,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     NSString *normPath = [self normalizedPathForPath:request.localPath];
     NSArray<NSURL *> *candidates = [self resolvedCandidatesForRequest:request];
     BOOL shouldPump = YES;
+    NSMutableArray<NSDictionary *> *coalescedSourceUpdates = [NSMutableArray array];
 
     [self.stateLock lock];
     if (!request.cancelled) {
@@ -903,7 +1377,11 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
                 [activeByID.requests addObject:request];
             }
             self.progressByIdentifier[request.identifier] = @(activeByID.lastFraction);
+            [self propagateGroupSourceInfoLocked:activeByID
+                                       toRequest:request
+                                  pendingUpdates:coalescedSourceUpdates];
             [self.stateLock unlock];
+            [self dispatchSourceUpdates:coalescedSourceUpdates];
             [self scheduleCheckpoint];
             return;
         }
@@ -931,6 +1409,8 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     }
     self.registeredByIdentifier[request.identifier] = request;
     self.progressByIdentifier[request.identifier] = @0;
+    request.activeSourceInfo = nil;
+    [self.sourceInfoByIdentifier removeObjectForKey:request.identifier];
     [self.handledIdentifiers removeObject:request.identifier];
     [self.finishedIdentifiers removeObject:request.identifier];
     [self.failedIdentifiers removeObject:request.identifier];
@@ -944,10 +1424,14 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
         }
         self.activeGroupByIdentifier[request.identifier] = activeByPath;
         self.progressByIdentifier[request.identifier] = @(activeByPath.lastFraction);
+        [self propagateGroupSourceInfoLocked:activeByPath
+                                   toRequest:request
+                              pendingUpdates:coalescedSourceUpdates];
         shouldPump = NO;
     }
     [self.stateLock unlock];
 
+    [self dispatchSourceUpdates:coalescedSourceUpdates];
     [self scheduleCheckpoint];
     if (shouldPump) {
         [self pumpQueue];
@@ -956,14 +1440,29 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
 
 - (void)cancelRequest:(PJDownloadRequest *)request {
     if (!request) return;
-    request.cancelled = YES;
-
+    NSMutableArray *updates = [NSMutableArray array];
     NSURLSessionDataTask *taskToCancel = nil;
     PJTransferGroup *groupToFinishImmediately = nil;
     BOOL finishQueuedRequestDirectly = NO;
 
     [self.stateLock lock];
     PJTransferGroup *group = request.identifier.length ? self.activeGroupByIdentifier[request.identifier] : nil;
+    // Another producer may have enqueued a compatible waiter while the worker
+    // was checking the first file, before its group became visible. Attach it
+    // before cancelling the primary so we don't abort and fetch the file twice.
+    if (group && !group.finished && group.requests.count == 1 && group.primaryRequest == request) {
+        for (PJDownloadRequest *other in self.registered) {
+            if (other == request || other.cancelled || self.activeGroupByIdentifier[other.identifier] ||
+                [self.handledIdentifiers containsObject:other.identifier] ||
+                ![[self normalizedPathForPath:other.localPath] isEqual:group.normalizedPath]) continue;
+            if (![self canCoalesceRequest:other candidates:[self resolvedCandidatesForRequest:other] withGroup:group]) continue;
+            [group.requests addObject:other];
+            self.activeGroupByIdentifier[other.identifier] = group;
+            self.progressByIdentifier[other.identifier] = @(group.lastFraction);
+            [self propagateGroupSourceInfoLocked:group toRequest:other pendingUpdates:updates];
+        }
+    }
+    request.cancelled = YES;
     if (group && !group.finished) {
         if ([self isGroupAllCancelled:group]) {
             if (group.retryTimer) {
@@ -1001,6 +1500,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     }
     [self.stateLock unlock];
 
+    [self dispatchSourceUpdates:updates];
     if (taskToCancel) {
         [taskToCancel cancel];
     } else if (groupToFinishImmediately) {
@@ -1076,6 +1576,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
             NSArray<PJDownloadRequest *> *snapshot = [self.registered copy];
 
             PJDownloadRequest *cancelledToFinish = nil;
+            NSMutableArray<NSDictionary *> *coalescedSourceUpdates = [NSMutableArray array];
             for (PJDownloadRequest *request in snapshot) {
                 if ([self.handledIdentifiers containsObject:request.identifier]) continue;
                 if (self.activeGroupByIdentifier[request.identifier]) continue;
@@ -1095,6 +1596,9 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
                         }
                         self.activeGroupByIdentifier[request.identifier] = activeByPath;
                         self.progressByIdentifier[request.identifier] = @(activeByPath.lastFraction);
+                        [self propagateGroupSourceInfoLocked:activeByPath
+                                                   toRequest:request
+                                              pendingUpdates:coalescedSourceUpdates];
                     }
                     // Either coalesced or path is busy with another URL: do not start a parallel writer.
                     continue;
@@ -1104,6 +1608,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
                 break;
             }
             [self.stateLock unlock];
+            [self dispatchSourceUpdates:coalescedSourceUpdates];
 
             if (cancelledToFinish) {
                 [self finishSingleRequest:cancelledToFinish success:NO error:PJCancelledError()];
@@ -1156,6 +1661,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
             }
 
             PJTransferGroup *existingPathGroup = self.activeGroupsByPath[normPath];
+            NSMutableArray<NSDictionary *> *lateCoalescedUpdates = nil;
             if (existingPathGroup && !existingPathGroup.finished) {
                 if ([self canCoalesceRequest:candidateToCheck candidates:candidates withGroup:existingPathGroup]) {
                     if (![existingPathGroup.requests containsObject:candidateToCheck]) {
@@ -1163,6 +1669,10 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
                     }
                     self.activeGroupByIdentifier[candidateToCheck.identifier] = existingPathGroup;
                     self.progressByIdentifier[candidateToCheck.identifier] = @(existingPathGroup.lastFraction);
+                    lateCoalescedUpdates = [NSMutableArray array];
+                    [self propagateGroupSourceInfoLocked:existingPathGroup
+                                               toRequest:candidateToCheck
+                                          pendingUpdates:lateCoalescedUpdates];
                 }
                 coalesceRetryLoop = YES;
             } else {
@@ -1179,6 +1689,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
             }
             [self.stateLock unlock];
 
+            [self dispatchSourceUpdates:lateCoalescedUpdates];
             if (coalesceRetryLoop) continue;
             if (groupToStart) {
                 [self startGroup:groupToStart];
@@ -1374,7 +1885,7 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     }
 
     NSMutableURLRequest *urlRequest = [NSMutableURLRequest requestWithURL:url
-        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:(index + 1 < group.candidates.count ? 10 : 60)];
     // Disable transparent gzip/br encoding so byte offsets and Content-Length stay exact.
     [urlRequest setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
     BOOL sentRange = NO;
@@ -1427,6 +1938,8 @@ static BOOL PJCommitPartialFileAtomically(NSString *partialPath, NSString *local
     shouldSuspend = self.paused;
     [self.stateLock unlock];
 
+    [self recordActiveCandidateURL:url forGroup:group index:index];
+
     if (!shouldSuspend) {
         [task resume];
     }
@@ -1440,13 +1953,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler {
     PocketJSourceRegistry *registry = PocketJSourceRegistry.shared;
+    NSURLRequest *finalRequest = request;
     if ([registry respondsToSelector:@selector(sanitizedRedirectRequest:fromOriginalRequest:)]) {
-        NSURLRequest *safeRequest = [registry sanitizedRedirectRequest:request
-                                                   fromOriginalRequest:task.originalRequest ?: request];
-        completionHandler(safeRequest);
-        return;
+        finalRequest = [registry sanitizedRedirectRequest:request
+                                      fromOriginalRequest:task.originalRequest ?: request];
     }
-    completionHandler(request);
+    if (finalRequest.URL.host.length) {
+        PJTransfer *transfer = nil;
+        [self.stateLock lock];
+        transfer = self.transfers[@(task.taskIdentifier)];
+        [self.stateLock unlock];
+        if (transfer) {
+            [self updateEffectiveURL:finalRequest.URL forTransfer:transfer];
+        }
+    }
+    completionHandler(finalRequest);
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -1506,6 +2027,10 @@ didReceiveResponse:(NSURLResponse *)response
             [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status]);
         completionHandler(NSURLSessionResponseCancel);
         return;
+    }
+
+    if (response.URL.host.length) {
+        [self updateEffectiveURL:response.URL forTransfer:transfer];
     }
 
     NSString *contentEncoding = PJTrimmedString(PJHTTPHeaderValue(http, @"Content-Encoding")).lowercaseString;
@@ -1884,7 +2409,14 @@ didCompleteWithError:(NSError *)error {
               error.localizedDescription ?: @"unknown error");
     }
 
-    if (retryable && failures < PJDownloadAttemptsPerSource) {
+    // Do not spend three timeouts or retry a bad payload on a known-bad
+    // route while an independent candidate is waiting. Keep the normal retry
+    // budget for the last route and interrupted transfers with resumable bytes.
+    BOOL alternate = transfer.index + 1 < transfer.candidates.count;
+    BOOL failOver = alternate && (transfer.httpStatus == 429 || transfer.httpStatus >= 500 ||
+        ([error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorTimedOut) ||
+        ([error.domain isEqual:PJDownloadErrorDomain] && error.code == 422));
+    if (!failOver && retryable && failures < PJDownloadAttemptsPerSource) {
         NSTimeInterval backoff = MIN(PJDownloadRetryMaxDelay,
                                      PJDownloadRetryBaseDelay * (double)(1ULL << MIN((NSUInteger)6, transfer.attempt)));
         if (transfer.retryAfterSeconds > 0) {

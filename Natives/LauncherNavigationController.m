@@ -25,6 +25,7 @@
 #import "MinecraftResourceDownloadTask.h"
 #import "MinecraftResourceUtils.h"
 #import "Core/PJLaunchCoordinator.h"
+#import "Core/PJResourceAudit.h"
 #import "PickTextField.h"
 #import "PLPickerView.h"
 #import "PLProfiles.h"
@@ -68,6 +69,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 @property(nonatomic) UIBarButtonItem* buttonInstallItem;
 @property(nonatomic) int profileSelectedAt;
 @property(nonatomic) BOOL currentTaskPaused;
+@property(nonatomic) BOOL auditBusy;
 @property(nonatomic) BOOL activeTaskRequiresDownload;
 @property(nonatomic, copy) NSString *activeDownloadIdentifier;
 @property(nonatomic, strong) PJDownloadRequest *loaderInstallTask;
@@ -79,6 +81,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 @property(nonatomic, copy) NSString *launchTaskPhase;
 @property(nonatomic) BOOL downloadPlanResolved;
 @property(nonatomic) NSTimeInterval sampleTime;
+@property(nonatomic) NSTimeInterval lastProgressPaint;
 @property(nonatomic) NSInteger sampleBytes;
 
 @end
@@ -119,9 +122,13 @@ static NSString *const LauncherVerifiedCompletesKey =
     NSArray *files = nil, *progresses = nil;
     [task snapshotFileList:&files progressList:&progresses];
     NSString *activeFile = nil;
+    PJDownloadSourceInfo *source = nil;
     for (NSUInteger index = 0; index < MIN(files.count, progresses.count); index++) {
         NSProgress *fileProgress = progresses[index];
-        if (!fileProgress.finished) { activeFile = files[index]; break; }
+        if (fileProgress.finished) continue;
+        activeFile = files[index];
+        source = [task sourceForFileName:activeFile];
+        break;
     }
     NSString *phase = localize(@"正在下载 Minecraft", nil);
     NSString *lower = activeFile.lowercaseString ?: @"";
@@ -136,6 +143,8 @@ static NSString *const LauncherVerifiedCompletesKey =
     } else if ([lower hasSuffix:@".jar"]) {
         phase = localize(@"正在下载游戏客户端", nil);
     }
+    NSString *badge = [DownloadProgressViewController sourceBadgeTextForInfo:source];
+    if (badge.length) phase = [NSString stringWithFormat:@"%@ · %@", phase, badge];
     return [NSString stringWithFormat:localize(@"%@ · %ld%%", nil), phase, (long)percent];
 }
 
@@ -812,7 +821,100 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [PocketJDownloadManager.shared enqueueRequest:request];
 }
 
+// Run a read-only audit off the main thread. No installer or JIT session is
+// started until the user decides how to handle a discrepancy.
+- (void)auditForPresenter:(UIViewController *)presenter metadata:(NSDictionary *)metadata
+                     root:(NSString *)root identity:(NSString *)identity launch:(dispatch_block_t)launch {
+    if (self.auditBusy) return;
+    self.auditBusy = YES;
+    UIAlertController *progress = [UIAlertController alertControllerWithTitle:localize(@"正在校验游戏文件…", nil)
+        message:localize(@"仅检查清单中的核心、依赖和资源，不会改动文件。", nil) preferredStyle:UIAlertControllerStyleAlert];
+    [presenter presentViewController:progress animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *issues = [PJResourceAudit auditMetadata:metadata root:root];
+            NSArray *paths = [issues.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    self.auditBusy = NO;
+                    if (![identity isEqual:self.selectedDownloadIdentifier] || !presenter.view.window) return;
+                    if (launch && paths.count) [self postTaskActive:NO];
+                    if (paths.count) [self presentIssues:issues paths:paths offset:0 root:root identity:identity presenter:presenter launch:launch];
+                    else if (launch) launch();
+                    else showDialog(localize(@"完整校验", nil), localize(@"可校验的文件未发现异常。", nil));
+                }];
+            });
+        });
+    }];
+}
+
+- (void)presentIssues:(NSDictionary *)issues paths:(NSArray<NSString *> *)paths offset:(NSUInteger)offset
+                 root:(NSString *)root identity:(NSString *)identity presenter:(UIViewController *)presenter launch:(dispatch_block_t)launch {
+    UIAlertController *list = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:localize(@"%lu 个文件需要检查", nil), (unsigned long)paths.count]
+        message:localize(@"点文件查看路径并单独修复。自定义文件可以保留。", nil) preferredStyle:UIAlertControllerStyleAlert];
+    NSUInteger end = MIN(paths.count, offset + 8);
+    for (NSUInteger i = offset; i < end; i++) {
+        NSString *relative = paths[i];
+        NSDictionary *item = issues[relative];
+        [list addAction:[UIAlertAction actionWithTitle:relative.lastPathComponent style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            NSURL *url = [item[@"url"] isKindOfClass:NSString.class] ? [NSURL URLWithString:item[@"url"]] : nil;
+            NSString *source = [PocketJSourceRegistry.shared identifierForURL:url];
+            BOOL allowed = source.length && [url.scheme isEqual:@"https"] && !url.user && !url.password &&
+                (item[@"sha1"] || item[@"sha256"]) && ![relative.pathComponents containsObject:@".."];
+            NSString *note = allowed ? localize(@"只替换这个文件，可能影响共用它的实例。校验通过后才会覆盖。", nil) : localize(@"没有可信下载地址或校验值，请手动检查。", nil);
+            UIAlertController *confirm = [UIAlertController alertControllerWithTitle:localize(@"文件缺失或校验失败", nil)
+                message:[NSString stringWithFormat:@"%@\n\n%@", relative, note] preferredStyle:UIAlertControllerStyleAlert];
+            if (allowed) [confirm addAction:[UIAlertAction actionWithTitle:localize(@"只重新下载此文件", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                if (self.task || self.loaderInstallTask || self.jitEnabling || self.auditBusy || ![identity isEqual:self.selectedDownloadIdentifier]) return;
+                NSString *path = [root stringByAppendingPathComponent:relative];
+                NSString *parent = path.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath;
+                NSString *directory = relative.pathComponents.firstObject;
+                NSString *shared = [directory isEqual:@"libraries"] ? [PocketJSharedResources sharedLibraryRootForHome:nil] :
+                    [directory isEqual:@"assets"] ? [PocketJSharedResources sharedAssetRootForHome:nil] : nil;
+                NSString *expected = [root.stringByResolvingSymlinksInPath stringByAppendingPathComponent:directory];
+                BOOL inside = [parent isEqual:expected] || [parent hasPrefix:[expected stringByAppendingString:@"/"]] ||
+                    (shared.length && ([parent isEqual:shared.stringByResolvingSymlinksInPath] ||
+                    [parent hasPrefix:[shared.stringByResolvingSymlinksInPath stringByAppendingString:@"/"]]));
+                if (!inside) { showDialog(relative, localize(@"目标路径不在游戏目录内。", nil)); return; }
+                PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:[@"repair:" stringByAppendingString:path]
+                    remoteURL:url.absoluteString localPath:path sourceIdentifier:source];
+                request.sha1 = item[@"sha1"];
+                request.sha256 = item[@"sha256"];
+                request.expectedSize = @([item[@"size"] longLongValue]);
+                self.auditBusy = YES;
+                UIAlertController *status = [UIAlertController alertControllerWithTitle:localize(@"正在修复", nil) message:relative.lastPathComponent preferredStyle:UIAlertControllerStyleAlert];
+                __weak PJDownloadRequest *weakRequest = request;
+                [status addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                    PJDownloadRequest *active = weakRequest;
+                    if (active) [PocketJDownloadManager.shared cancelRequest:active];
+                    self.auditBusy = NO;
+                }]];
+                request.completion = ^(BOOL ok, NSError *error) {
+                    if (weakRequest.cancelled) return;
+                    self.auditBusy = NO;
+                    [status dismissViewControllerAnimated:YES completion:^{
+                        showDialog(relative.lastPathComponent, ok ? localize(@"已修复并通过校验。", nil) : error.localizedDescription);
+                    }];
+                };
+                [presenter presentViewController:status animated:YES completion:^{ [PocketJDownloadManager.shared enqueueRequest:request]; }];
+            }]];
+            [confirm addAction:[UIAlertAction actionWithTitle:localize(@"返回", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                [self presentIssues:issues paths:paths offset:offset root:root identity:identity presenter:presenter launch:launch];
+            }]];
+            [presenter presentViewController:confirm animated:YES completion:nil];
+        }]];
+    }
+    if (paths.count > 8) [list addAction:[UIAlertAction actionWithTitle:localize(@"下一页", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentIssues:issues paths:paths offset:end % paths.count root:root identity:identity presenter:presenter launch:launch];
+    }]];
+    if (launch) [list addAction:[UIAlertAction actionWithTitle:localize(@"保留现有文件并启动", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        if ([identity isEqual:self.selectedDownloadIdentifier]) launch();
+    }]];
+    [list addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+    [presenter presentViewController:list animated:YES completion:nil];
+}
+
 - (void)launchMinecraft:(UIButton *)sender {
+    if (self.auditBusy) return;
     if (!self.versionTextField.hasText) {
         [self.versionTextField becomeFirstResponder];
         return;
@@ -859,10 +961,15 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         NSDictionary *metadata = [PJLaunchCoordinator resolveVersion:versionId
             root:@(PocketJGetEnv("POCKETJ_GAME_DIR")) error:&error];
         if (metadata && ![selectedProfile[@"pocketjResourcesVerified"] isEqual:@NO]) {
-            [self invokeAfterJITEnabledForGame:YES handler:^{
-                if ([identity isEqual:self.selectedDownloadIdentifier])
-                    UIKit_launchMinecraftSurfaceVC(self.view.window, metadata);
-            }];
+            dispatch_block_t launch = ^{
+                [self invokeAfterJITEnabledForGame:YES handler:^{
+                    if ([identity isEqual:self.selectedDownloadIdentifier])
+                        UIKit_launchMinecraftSurfaceVC(self.view.window, metadata);
+                }];
+            };
+            if (getPrefBool(@"general.audit_on_launch")) {
+                [self auditForPresenter:self metadata:metadata root:@(PocketJGetEnv("POCKETJ_GAME_DIR")) identity:identity launch:launch];
+            } else launch();
             return;
         }
         if (![selectedProfile[@"pocketjResourcesVerified"] isEqual:@NO]) {
@@ -900,13 +1007,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSError *error = nil;
                 NSDictionary *metadata = [PJLaunchCoordinator resolveVersion:version root:root error:&error];
-                NSArray *issues = metadata && full ? [MinecraftResourceDownloadTask auditMetadata:metadata root:root] : @[];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (![identity isEqual:self.selectedDownloadIdentifier]) return;
-                    NSString *detail = issues.count ? [NSString stringWithFormat:localize(@"发现 %lu 项异常或无法校验的文件：\n%@", nil), (unsigned long)issues.count,
-                        [[issues subarrayWithRange:NSMakeRange(0, MIN(issues.count, 20))] componentsJoinedByString:@"\n"]] :
-                        (full ? localize(@"清单校验未发现异常。", nil) : localize(@"版本配置和客户端文件可用。", nil));
-                    showDialog(title, error.localizedDescription ?: detail);
+                    if (metadata && full) [self auditForPresenter:presenter metadata:metadata root:root identity:identity launch:nil];
+                    else showDialog(title, error.localizedDescription ?: localize(@"版本配置和客户端文件可用。", nil));
                 });
             });
         }]];
@@ -1142,10 +1246,12 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (object != self.task.progress) return;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (now - self.lastProgressPaint < 0.15 && self.task.progress.fractionCompleted < 1) return;
+        self.lastProgressPaint = now;
         NSProgress *progress = self.task.textProgress;
         NSInteger completed = self.task.progress.totalUnitCount * self.task.progress.fractionCompleted;
         progress.completedUnitCount = completed;
-        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if (!self.sampleTime || completed < self.sampleBytes) {
             self.sampleTime = now;
             self.sampleBytes = completed;
@@ -1183,6 +1289,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 - (void)bindStageCompletion:(MinecraftResourceDownloadTask *)task {
     __weak typeof(self) weakSelf = self;
     self.sampleTime = 0;
+    self.lastProgressPaint = 0;
     __weak MinecraftResourceDownloadTask *weakTask = task;
     NSString *identity = self.activeDownloadIdentifier;
     task.stageCompletion = ^{

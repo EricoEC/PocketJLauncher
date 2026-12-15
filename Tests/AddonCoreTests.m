@@ -12,6 +12,7 @@ static void Check(BOOL value, NSString *message) {
     if (!value) { NSLog(@"FAIL: %@",message); exit(1); }
 }
 @interface PocketJDownloadClient (TestHooks)
+- (void)pruneStagingAtRoot:(NSString *)root before:(NSDate *)date;
 + (NSArray<NSURL *> *)downloadCandidates:(NSDictionary *)descriptor;
 @end
 @interface PocketJModStore (TestHooks)
@@ -53,6 +54,18 @@ int main(void) { @autoreleasepool {
     NSString *root=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSFileManager *fm=NSFileManager.defaultManager;
     [fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dir = [root stringByAppendingPathComponent:[@"" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0]];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    for (NSString *file in @[@"verified.part", @"verified.part.part", @"player.jar"]) {
+        NSString *path = [dir stringByAppendingPathComponent:file];
+        [fm createFileAtPath:path contents:NSData.data attributes:nil];
+        if (![file hasSuffix:@".part.part"]) [fm setAttributes:@{NSFileModificationDate:[NSDate distantPast]} ofItemAtPath:path error:NULL];
+    }
+    [fm createSymbolicLinkAtPath:[dir stringByAppendingPathComponent:@"request.plist"] withDestinationPath:[dir stringByAppendingPathComponent:@"player.jar"] error:NULL];
+    [PocketJDownloadClient.shared pruneStagingAtRoot:root before:[NSDate dateWithTimeIntervalSinceNow:-86400]];
+    Check(![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"verified.part"]] &&
+          [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"verified.part.part"]] &&
+          [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"request.plist"]], @"prune only stale owned cache files; preserve user files, symlinks and recent partials");
     PocketJSetEnv("POCKETJ_HOME",root.UTF8String,1);
     PocketJModStore *store=[[PocketJModStore alloc] initWithInstancePath:[root stringByAppendingPathComponent:@"instance"]];
     NSString *identity=store.instanceID;
