@@ -77,6 +77,8 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 
 @property(nonatomic) BOOL enableMouseGestures, enableHotbarGestures;
 @property(nonatomic) BOOL mouseLookDropLogged;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, UIKey *> *heldHardwareKeys;
+@property(nonatomic) UIEventButtonMask indirectButtons;
 @property(nonatomic) BOOL surfaceSuspended;
 @property(nonatomic, strong) NSDate *suspendedAt;
 
@@ -258,6 +260,8 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     self.swipeableButtons = [[NSMutableArray alloc] init];
 
     [KeyboardInput initKeycodeTable];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(releaseMirroredInput:)
+        name:UIApplicationWillResignActiveNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(gameDidEnterBackground:)
             name:UIApplicationDidEnterBackgroundNotification object:nil];
@@ -267,6 +271,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     self.mouseConnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSLog(@"Input: Mouse connected!");
         GCMouse* mouse = note.object;
+        [self updateIndirectButtons:0];
         [self registerMouseCallbacks:mouse];
         self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
         [self setNeedsUpdateOfPrefersPointerLocked];
@@ -914,33 +919,78 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    BOOL handled = NO;
-
+    NSMutableSet *unhandled = [presses mutableCopy];
     for (UIPress *press in presses) {
-        if (press.key != nil && [KeyboardInput sendKeyEvent:press.key down:YES]) {
-            handled = YES;
+        if (press.key && [KeyboardInput sendKeyEvent:press.key down:YES]) {
+            if (!self.heldHardwareKeys) self.heldHardwareKeys = [NSMutableDictionary new];
+            self.heldHardwareKeys[@(press.key.keyCode)] = press.key;
+            [unhandled removeObject:press];
         }
     }
-    
+    if (unhandled.count) [super pressesBegan:unhandled withEvent:event];
+}
 
-    if (!handled) {
-        [super pressesBegan:presses withEvent:event];
+- (NSSet<UIPress *> *)releaseHardwarePresses:(NSSet<UIPress *> *)presses {
+    NSMutableSet *unhandled = [presses mutableCopy];
+    for (UIPress *press in presses) {
+        if (!press.key) continue;
+        NSNumber *code = @(press.key.keyCode);
+        if (!self.heldHardwareKeys[code]) continue;
+        [KeyboardInput sendKeyEvent:press.key down:NO];
+        [self.heldHardwareKeys removeObjectForKey:code];
+        [unhandled removeObject:press];
     }
+    return unhandled;
 }
 
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    BOOL handled = NO;
+    NSSet *unhandled = [self releaseHardwarePresses:presses];
+    if (unhandled.count) [super pressesEnded:unhandled withEvent:event];
+}
 
-    for (UIPress *press in presses) {
-        if (press.key != nil && [KeyboardInput sendKeyEvent:press.key down:NO]) {
-            handled = YES;
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    NSSet *unhandled = [self releaseHardwarePresses:presses];
+    if (unhandled.count) [super pressesCancelled:unhandled withEvent:event];
+}
+
+- (void)updateIndirectButtons:(UIEventButtonMask)buttons {
+    UIEventButtonMask changed = buttons ^ self.indirectButtons;
+    self.indirectButtons = buttons;
+    if (changed & UIEventButtonMaskPrimary)
+        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, (buttons & UIEventButtonMaskPrimary) != 0, 0);
+    if (changed & UIEventButtonMaskSecondary)
+        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, (buttons & UIEventButtonMaskSecondary) != 0, 0);
+}
+
+- (void)releaseMirroredInput:(NSNotification *)notification {
+    for (UIKey *key in self.heldHardwareKeys.allValues) [KeyboardInput sendKeyEvent:key down:NO];
+    [self.heldHardwareKeys removeAllObjects];
+    [self updateIndirectButtons:0];
+}
+
+// Mirroring can deliver UIKit pointer events without exposing a GCMouse.
+// Keep a single button source to avoid double clicks with native mice.
+- (NSSet *)routeIndirectTouches:(NSSet *)touches event:(UIEvent *)event phase:(UITouchPhase)phase {
+    NSMutableSet *direct = [touches mutableCopy];
+    for (UITouch *touch in touches) {
+        if (touch.type != UITouchTypeIndirectPointer) continue;
+        [direct removeObject:touch];
+        if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
+            [self updateIndirectButtons:0];
+            continue;
         }
+        if (!isGrabbing && (!virtualMouseEnabled || GCMouse.mice.count == 0)) {
+            [self sendTouchPoint:[touch locationInView:self.rootView]
+                withEvent:phase == UITouchPhaseBegan ? ACTION_DOWN : ACTION_MOVE];
+        } else if (isGrabbing && phase == UITouchPhaseMoved && GCMouse.mice.count == 0) {
+            CGPoint now = [touch locationInView:self.rootView];
+            CGPoint previous = [touch previousLocationInView:self.rootView];
+            [self sendTouchPoint:CGPointMake(now.x - previous.x, now.y - previous.y) withEvent:ACTION_MOVE_MOTION];
+        }
+        if (phase == UITouchPhaseBegan && GCMouse.mice.count == 0 && event.buttonMask)
+            [self updateIndirectButtons:event.buttonMask];
     }
-    
-
-    if (!handled) {
-        [super pressesEnded:presses withEvent:event];
-    }
+    return direct;
 }
 
 - (BOOL)prefersPointerLocked {
@@ -1488,13 +1538,12 @@ int touchesMovedCount;
 // Equals to Android ACTION_DOWN
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    touches = [self routeIndirectTouches:touches event:event phase:UITouchPhaseBegan];
+    if (!touches.count) return;
     if (isGrabbing && [self.touchController routeTouches:touches view:self.surfaceView ended:NO]) return;
     [super touchesBegan:touches withEvent:event];
     int i = 0;
     for (UITouch *touch in touches) {
-        if (touch.type == UITouchTypeIndirectPointer) {
-            continue; // handle this in a different place
-        }
         CGPoint locationInView = [touch locationInView:self.rootView];
         CGFloat screenScale = [[UIScreen mainScreen] scale];
         currentHotbarSlot = self.enableHotbarGestures ?
@@ -1513,17 +1562,12 @@ int touchesMovedCount;
 // Equals to Android ACTION_MOVE
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    touches = [self routeIndirectTouches:touches event:event phase:UITouchPhaseMoved];
+    if (!touches.count) return;
     if (isGrabbing && [self.touchController routeTouches:touches view:self.surfaceView ended:NO]) return;
     [super touchesMoved:touches withEvent:event];
 
     for (UITouch *touch in touches) {
-        if (touch.type == UITouchTypeIndirectPointer) {
-            if (!isGrabbing && !virtualMouseEnabled) {
-                CGPoint point = [touch locationInView:self.rootView];
-                [self sendTouchPoint:point withEvent:ACTION_MOVE];
-            }
-            continue; // handle this in a different place
-        }
         if (self.hotbarTouch != touch && [self isTouchInactive:self.primaryTouch]) {
             // Replace the inactive touch with the current active touch
             self.primaryTouch = touch;
@@ -1538,9 +1582,6 @@ int touchesMovedCount;
 {
     if (isGrabbing && [self.touchController routeTouches:touches view:self.surfaceView ended:YES]) return;
     for (UITouch *touch in touches) {
-        if (touch.type == UITouchTypeIndirectPointer) {
-            continue; // handle this in a different place
-        }
         [self sendTouchEvent:touch withUIEvent:event withEvent:ACTION_UP];
     }
 }
@@ -1548,6 +1589,8 @@ int touchesMovedCount;
 // Equals to Android ACTION_UP
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    touches = [self routeIndirectTouches:touches event:event phase:UITouchPhaseEnded];
+    if (!touches.count) return;
     [super touchesEnded:touches withEvent:event];
     [self touchesEndedGlobal:touches withEvent:event];
 }
@@ -1555,6 +1598,8 @@ int touchesMovedCount;
 // Equals to Android ACTION_CANCEL
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    touches = [self routeIndirectTouches:touches event:event phase:UITouchPhaseCancelled];
+    if (!touches.count) return;
     [super touchesCancelled:touches withEvent:event];
     [self touchesEndedGlobal:touches withEvent:event];
 }
