@@ -1011,7 +1011,7 @@ int main(void) {
                         @{@"id": @1002, @"classId": @12, @"name": @"FaithfulRP"},
                         @{@"id": @1003, @"classId": @6552, @"name": @"ComplementaryShaders"},
                         @{@"id": @1004, @"classId": @6, @"name": @"CrossMod"},
-                        @{@"id": @1005, @"classId": @6, @"name": @"RestrictedMod",
+                        @{@"id": @1005, @"classId": @6, @"name": @"RestrictedMod", @"allowModDistribution": @NO,
                           @"links": @{@"websiteUrl": @"https://www.curseforge.com/minecraft/mc-mods/restricted-mod"},
                           @"logo": @{@"thumbnailUrl": @"https://media.forgecdn.net/icon.png"}},
                         @{@"id": @1006, @"classId": @6, @"name": @"MismatchMod"},
@@ -1021,6 +1021,7 @@ int main(void) {
                 NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
                 return @{@"status": @200, @"body": json};
             }
+            assert(![path containsString:@"/mods/1005/files/5005/download-url"]);
             if ([host isEqualToString:@"api.curseforge.com"] && [path containsString:@"/mods/1003/files/5003/download-url"]) {
                 return @{@"status": @200, @"body": @"{\\"data\\":\\"https://edge.forgecdn.net/files/5003/complementary.zip\\"}"};
             }

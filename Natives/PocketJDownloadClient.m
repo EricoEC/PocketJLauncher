@@ -42,7 +42,7 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
 
 - (NSString *)download:(NSDictionary *)descriptor instanceID:(NSString *)identity progress:(void (^)(double))progress completion:(PJDownloadCompletion)completion {
     // Content identity, not the instance's editable name, owns restart/resume data.
-    NSString *input = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@", identity, descriptor[@"url"], descriptor[@"filename"], descriptor[@"hashes"][@"sha512"] ?: @"", descriptor[@"hashes"][@"sha256"] ?: @"", descriptor[@"hashes"][@"sha1"] ?: @""];
+    NSString *input = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@", identity, [PocketJDownloadClient downloadCandidates:descriptor].firstObject.absoluteString, descriptor[@"filename"], descriptor[@"hashes"][@"sha512"] ?: @"", descriptor[@"hashes"][@"sha256"] ?: @"", descriptor[@"hashes"][@"sha1"] ?: @""];
     NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding]; unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
     NSMutableString *taskID = [NSMutableString string]; for (NSUInteger i=0;i<sizeof(digest);i++) [taskID appendFormat:@"%02x",digest[i]];
@@ -66,29 +66,22 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
     return taskID;
 }
 
+// The manager expands each original URL through the source policy exactly once.
++ (NSArray<NSURL *> *)downloadCandidates:(NSDictionary *)descriptor {
+    NSMutableOrderedSet *result = [NSMutableOrderedSet orderedSet];
+    NSArray *urls = [descriptor[@"urls"] isKindOfClass:NSArray.class] ? descriptor[@"urls"] : @[];
+    for (id value in [urls arrayByAddingObject:descriptor[@"url"] ?: @""]) {
+        if (![value isKindOfClass:NSString.class]) continue;
+        NSURL *candidate = [NSURL URLWithString:value];
+        if ([candidate.scheme.lowercaseString isEqual:@"https"] && candidate.host.length &&
+            !candidate.user && !candidate.password) [result addObject:candidate];
+    }
+    return result.array;
+}
+
 - (void)startJob:(PJDownloadJob *)job {
     NSDictionary *descriptor = job.descriptor;
-    NSArray<NSString *> *explicit = [descriptor[@"urls"] isKindOfClass:NSArray.class] ? descriptor[@"urls"] : @[];
-    if (!explicit.count) {
-        NSString *single = [descriptor[@"url"] isKindOfClass:NSString.class] ? descriptor[@"url"] : @"";
-        explicit = single.length ? @[single] : @[];
-    }
-    NSURL *first = explicit.firstObject ? [NSURL URLWithString:explicit.firstObject] : nil;
-    if (!first || ![first.scheme.lowercaseString isEqual:@"https"] || !first.host.length) {
-        [self finishJob:job file:nil error:PJDownloadError(400, @"A valid HTTPS download URL is required.")];
-        return;
-    }
-    // The mirrors of the same logical source join the addresses the caller
-    // already knows, so a slow host does not fail the download.
-    NSString *source = [PocketJSourceRegistry.shared identifierForURL:first];
-    NSMutableArray<NSURL *> *candidates = [NSMutableArray array];
-    for (NSURL *candidate in [PocketJSourceRegistry.shared candidateURLsForURL:first identifier:source]) {
-        [candidates addObject:candidate];
-    }
-    for (NSString *string in explicit) {
-        NSURL *candidate = [NSURL URLWithString:string];
-        if (candidate && ![candidates containsObject:candidate]) [candidates addObject:candidate];
-    }
+    NSArray<NSURL *> *candidates = [PocketJDownloadClient downloadCandidates:descriptor];
     if (!candidates.count) {
         [self finishJob:job file:nil error:PJDownloadError(400, @"A valid HTTPS download URL is required.")];
         return;
@@ -98,7 +91,8 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
     PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:job.identifier
                                                                       remoteURL:candidates.firstObject.absoluteString
                                                                       localPath:target
-                                                                sourceIdentifier:source];
+                                                                sourceIdentifier:nil];
+    request.candidateURLs = candidates;
     request.expectedSize = descriptor[@"size"] ?: @0;
     NSDictionary *hashes = [descriptor[@"hashes"] isKindOfClass:NSDictionary.class] ? descriptor[@"hashes"] : @{};
     request.sha512 = [hashes[@"sha512"] isKindOfClass:NSString.class] ? hashes[@"sha512"] : @"";

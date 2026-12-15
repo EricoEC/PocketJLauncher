@@ -580,16 +580,32 @@ static NSString *const LauncherVerifiedCompletesKey =
 
 - (void)showManualImports:(NSArray<NSDictionary *> *)entries {
     NSString *identity = self.selectedDownloadIdentifier;
-    NSMutableArray *lines = [NSMutableArray array];
-    for (NSDictionary *entry in entries) {
-        [lines addObject:[NSString stringWithFormat:@"%@ · %@", entry[@"fileName"] ?: entry[@"displayName"], entry[@"reasonText"] ?: @""]];
-    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"需要手动补齐文件", nil)
-        message:[lines componentsJoinedByString:@"\n"] preferredStyle:UIAlertControllerStyleAlert];
-    NSURL *page = [NSURL URLWithString:entries.firstObject[@"downloadPageUrl"] ?: @""];
-    if ([page.scheme isEqual:@"https"] && ([page.host isEqual:@"curseforge.com"] || [page.host hasSuffix:@".curseforge.com"])) {
-        [alert addAction:[UIAlertAction actionWithTitle:localize(@"打开首个缺失文件的官方页面", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+        message:[NSString stringWithFormat:localize(@"还缺 %lu 个文件。点文件名查看校验值和官方页面，下载后可一次选择多个文件。", nil), (unsigned long)entries.count]
+        preferredStyle:UIAlertControllerStyleAlert];
+    for (NSDictionary *entry in entries) {
+        NSString *name = [entry[@"fileName"] length] ? entry[@"fileName"] : [NSString stringWithFormat:@"CurseForge #%@", entry[@"fileID"]];
+        [alert addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (![identity isEqual:self.selectedDownloadIdentifier]) return;
+            NSString *hash = [entry[@"sha1"] length] ? [@"SHA-1: " stringByAppendingString:entry[@"sha1"]] :
+                ([entry[@"md5"] length] ? [@"MD5: " stringByAppendingString:entry[@"md5"]] : localize(@"暂无可用哈希", nil));
+            NSString *message = [NSString stringWithFormat:@"%@\n%@/\n%@", entry[@"reasonText"] ?: @"", entry[@"targetSubdir"] ?: @"mods", hash];
+            UIAlertController *detail = [UIAlertController alertControllerWithTitle:name message:message preferredStyle:UIAlertControllerStyleAlert];
+            NSURL *page = [NSURL URLWithString:entry[@"downloadPageUrl"] ?: @""];
+            if ([page.scheme isEqual:@"https"] && ([page.host isEqual:@"curseforge.com"] || [page.host hasSuffix:@".curseforge.com"])) {
+                [detail addAction:[UIAlertAction actionWithTitle:localize(@"打开官方页面", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *open) {
+                    [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+                }]];
+            }
+            [detail addAction:[UIAlertAction actionWithTitle:localize(@"返回列表", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *back) {
+                if ([identity isEqual:self.selectedDownloadIdentifier]) [self showManualImports:entries];
+            }]];
+            [self presentViewController:detail animated:YES completion:nil];
+        }]];
+    }
+    if (PLProfiles.current.selectedProfile[@"pocketjPendingModpack"]) {
+        [alert addAction:[UIAlertAction actionWithTitle:localize(@"重新获取文件信息", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if ([identity isEqual:self.selectedDownloadIdentifier]) [self downloadPendingModpack:(id)PLProfiles.current.selectedProfile[@"pocketjPendingModpack"]];
         }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:localize(@"选择文件并校验", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {

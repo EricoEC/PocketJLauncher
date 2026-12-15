@@ -11,6 +11,9 @@
 static void Check(BOOL value, NSString *message) {
     if (!value) { NSLog(@"FAIL: %@",message); exit(1); }
 }
+@interface PocketJDownloadClient (TestHooks)
++ (NSArray<NSURL *> *)downloadCandidates:(NSDictionary *)descriptor;
+@end
 @interface PocketJModStore (TestHooks)
 - (BOOL)saveCatalog:(NSDictionary *)catalog error:(NSError **)error;
 @end
@@ -42,6 +45,11 @@ static void Check(BOOL value, NSString *message) {
 @end
 
 int main(void) { @autoreleasepool {
+    NSArray<NSURL *> *urls = [PocketJDownloadClient downloadCandidates:@{
+        @"urls": @[NSNull.null, @"http://invalid.example/a", @"https://first.example/a?x=1%2B2", @"https://first.example/a?x=1%2B2", @"https://second.example/a"],
+        @"url": @"https://third.example/a"}];
+    Check(urls.count == 3 && [urls.firstObject.absoluteString isEqual:@"https://first.example/a?x=1%2B2"] &&
+          [urls[1].host isEqual:@"second.example"] && [urls.lastObject.host isEqual:@"third.example"], @"ordered HTTPS fallback addresses");
     NSString *root=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSFileManager *fm=NSFileManager.defaultManager;
     [fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];

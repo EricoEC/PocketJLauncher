@@ -111,7 +111,7 @@ static NSString *PJCurseForgeReasonText(NSString *reason) {
                                   body:body
                                 params:params
                                headers:headers
-                      sourceIdentifier:self.sourceIdentifier];
+                      sourceIdentifier:[endpoint hasSuffix:@"/download-url"] ? nil : self.sourceIdentifier];
     if (!result && !apiKey.length && [officialHost isEqualToString:@"api.curseforge.com"]) {
         self.lastError = [NSError errorWithDomain:@"PocketJ.CurseForge"
                                              code:401
@@ -648,12 +648,13 @@ static NSString *PJCurseForgeReasonText(NSString *reason) {
         }
 
         // Stage 2: Official file metadata downloadUrl.
-        NSString *url = [ModpackUtils isValidDownloadURLString:file[@"downloadUrl"]]
+        BOOL permitted = isAvailable && ![project[@"allowModDistribution"] isEqual:@NO];
+        NSString *url = permitted && [ModpackUtils isValidDownloadURLString:file[@"downloadUrl"]]
             ? [(NSString *)file[@"downloadUrl"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
             : nil;
 
         // Stage 3: Official download-url API (when metadata omitted downloadUrl and file is available).
-        if (!url.length && isAvailable) {
+        if (!url.length && permitted) {
             id dlRoot = [self getEndpoint:[NSString stringWithFormat:@"mods/%lld/files/%lld/download-url", projectID, fileID] params:nil];
             if ([dlRoot isKindOfClass:NSDictionary.class] && [ModpackUtils isValidDownloadURLString:dlRoot[@"data"]]) {
                 url = [(NSString *)dlRoot[@"data"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
