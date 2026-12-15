@@ -89,11 +89,18 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
     }
 }
 
-+ (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown {
-    return [self sendKeyEvent:key down:isDown textOnly:NO];
++ (BOOL)handlesKey:(UIKey *)key {
+    NSUInteger usage = key.keyCode;
+    return usage < sizeof(keycodeTable) / sizeof(keycodeTable[0]) && keycodeTable[usage] != 0;
 }
 
-+ (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown textOnly:(BOOL)textOnly {
++ (BOOL)isNavigationKey:(UIKey *)key {
+    return (key.keyCode >= 79 && key.keyCode <= 82) ||
+        key.keyCode == 40 || key.keyCode == 41 || key.keyCode == 43 || key.keyCode == 88;
+}
+
++ (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown {
+    if (![self handlesKey:key]) return NO;
     char modifiers = 0;
 
     // convert UIKey's modifiers to GLFW
@@ -111,27 +118,19 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
     }
 
     // send the keycode
-    NSUInteger usage = key.keyCode;
-    int keycode = usage < sizeof(keycodeTable) / sizeof(keycodeTable[0]) ? keycodeTable[usage] : 0;
-    if (!textOnly && keycode != 0) {
-        CallbackBridge_nativeSendKey(keycode, 0 /* scancode */, isDown, modifiers);
-    } else if (!textOnly) {
-        NSLog(@"KeyboardInput: Unhandled key %lu", (unsigned long)key.keyCode);
-    }
+    CallbackBridge_nativeSendKey(keycodeTable[key.keyCode], 0, isDown, modifiers);
 
     // Navigation, Escape and control characters are key events, not text.
     // In particular UIKit's arrow constants are in the private-use range.
-    BOOL sentText = NO;
-    if (isDown && !(key.modifierFlags & (UIKeyModifierControl | UIKeyModifierCommand)) &&
+    if (isDown && ![self isNavigationKey:key] && !(key.modifierFlags & (UIKeyModifierControl | UIKeyModifierCommand)) &&
         ![key.characters hasPrefix:@"UIKeyInput"]) {
         for (NSUInteger i = 0; i < key.characters.length; i++) {
             unichar ch = [key.characters characterAtIndex:i];
             if (ch < 0x20 || (ch >= 0x7f && ch <= 0x9f) || (ch >= 0xf700 && ch <= 0xf8ff)) continue;
             CallbackBridge_nativeSendCharMods(ch, modifiers);
-            sentText = YES;
         }
     }
-    return keycode != 0 || sentText;
+    return YES;
 }
 
 @end

@@ -88,7 +88,6 @@ static uint16_t (*pjSDLGetModState)(void);
 static void (*pjSDLSetModState)(uint16_t mods);
 static void (*pjSDLFree)(void *pointer);
 static bool (*pjSDLGetWindowRelativeMouseMode)(void *window);
-static bool (*pjSDLHasKeyboard)(void);
 static bool (*pjSDLGetWindowSize)(void *window, int *width, int *height);
 static atomic_uintptr_t pjSDLRegisteredWindow;
 static atomic_uint pjSDLRegisteredWindowID;
@@ -113,7 +112,6 @@ static void pjSDLResolveFunctions(void) {
         pjSDLSetModState = dlsym(pjSDLHandle, "SDL_SetModState");
         pjSDLFree = dlsym(pjSDLHandle, "SDL_free");
         pjSDLGetWindowRelativeMouseMode = dlsym(pjSDLHandle, "SDL_GetWindowRelativeMouseMode");
-        pjSDLHasKeyboard = dlsym(pjSDLHandle, "SDL_HasKeyboard");
         pjSDLGetWindowSize = dlsym(pjSDLHandle, "SDL_GetWindowSize");
     });
 }
@@ -151,10 +149,6 @@ BOOL PocketJHasSDLWindow(void) {
     return atomic_load(&pjSDLRegisteredWindowID) != 0;
 }
 
-BOOL PocketJSDLHandlesHardwareKeys(void) {
-    return PocketJHasSDLWindow() && pjSDLHasKeyboard && pjSDLHasKeyboard();
-}
-
 BOOL PocketJSDLLogicalSize(int *width, int *height) {
     void *window = (void *)atomic_load(&pjSDLRegisteredWindow);
     return window && pjSDLGetWindowSize && pjSDLGetWindowSize(window, width, height);
@@ -176,7 +170,19 @@ static int pjSDLScancode(int key) {
     if (key >= GLFW_KEY_A && key <= GLFW_KEY_Z) return key - GLFW_KEY_A + 4;
     if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) return key - GLFW_KEY_1 + 30;
     if (key >= GLFW_KEY_F1 && key <= GLFW_KEY_F12) return key - GLFW_KEY_F1 + 58;
+    if (key >= GLFW_KEY_NUMPAD_1 && key <= GLFW_KEY_NUMPAD_9) return key - GLFW_KEY_NUMPAD_1 + 89;
     switch (key) {
+        case GLFW_KEY_CAPS_LOCK: return 57;
+        case GLFW_KEY_SCROLL_LOCK: return 71;
+        case GLFW_KEY_NUM_LOCK: return 83;
+        case GLFW_KEY_NUMPAD_DIVIDE: return 84;
+        case GLFW_KEY_NUMPAD_MULTIPLY: return 85;
+        case GLFW_KEY_NUMPAD_SUBTRACT: return 86;
+        case GLFW_KEY_NUMPAD_ADD: return 87;
+        case GLFW_KEY_NUMPAD_ENTER: return 88;
+        case GLFW_KEY_NUMPAD_0: return 98;
+        case GLFW_KEY_NUMPAD_DECIMAL: return 99;
+        case GLFW_KEY_NUMPAD_EQUAL: return 103;
         case GLFW_KEY_0: return 39;
         case GLFW_KEY_ENTER: return 40;
         case GLFW_KEY_ESCAPE: return 41;
@@ -233,7 +239,13 @@ static void pjSDLSendKey(int key, int action) {
         : ((uint32_t)scancode | 0x40000000u);
     value->down = action != 0;
     value->repeat = action == 2;
-    pjSDLPushEvent(&event);
+    value->mod = pjSDLGetModState ? pjSDLGetModState() : 0;
+    BOOL queued = pjSDLPushEvent(&event);
+#ifndef NDEBUG
+    if ((scancode >= 79 && scancode <= 82) || scancode == 40 || scancode == 41 || scancode == 43 || scancode == 88)
+        NSLog(@"[PocketJ Key] SDL scancode=%d action=%d queued=%d window=%u", scancode, action, queued, windowID);
+#endif
+    (void)queued;
     // SDL_PushEvent queues a synthetic event but does not update the state
     // array that Minecraft also polls for movement and modifier keys.
     if (pjSDLGetKeyboardState) {
@@ -828,6 +840,11 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
         pjSDLSendKey(key, action);
         return;
     }
+#ifndef NDEBUG
+    if ((key >= GLFW_KEY_DPAD_RIGHT && key <= GLFW_KEY_DPAD_UP) || key == GLFW_KEY_ESCAPE ||
+        key == GLFW_KEY_TAB || key == GLFW_KEY_ENTER || key == GLFW_KEY_NUMPAD_ENTER)
+        NSLog(@"[PocketJ Key] GLFW key=%d action=%d ready=%d", key, action, GLFW_invoke_Key && isInputReady);
+#endif
     if (GLFW_invoke_Key && isInputReady) {
         keyDownBuffer[MAX(0, key-31)]=(jbyte)action;
         if (mods == 0) {

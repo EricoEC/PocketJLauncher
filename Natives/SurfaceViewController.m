@@ -80,7 +80,6 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 @property(nonatomic) BOOL hasHoverAnchor;
 @property(nonatomic) CGPoint hoverAnchor;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, UIKey *> *heldHardwareKeys;
-@property(nonatomic, strong) NSMutableSet<NSNumber *> *nativeSDLPresses;
 @property(nonatomic) UIEventButtonMask indirectButtons;
 @property(nonatomic) BOOL surfaceSuspended;
 @property(nonatomic, strong) NSDate *suspendedAt;
@@ -935,29 +934,31 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     if (event.type == UIEventTypePresses) {
         NSSet<UIPress *> *presses = ((UIPressesEvent *)event).allPresses;
         if (!presses.count) return NO;
-        for (UIPress *press in presses) if (!press.key) return NO;
+        BOOL ownsEvent = !self.inputTextField.isFirstResponder;
+        for (UIPress *press in presses) {
+            if (!press.key || ![KeyboardInput handlesKey:press.key] ||
+                (press.key.modifierFlags & UIKeyModifierCommand)) ownsEvent = NO;
+        }
         if (!self.heldHardwareKeys) self.heldHardwareKeys = [NSMutableDictionary new];
         for (UIPress *press in presses) {
             UIKey *key = press.key;
+            if (!key) continue;
             NSNumber *code = @(key.keyCode);
-            if (press.phase == UIPressPhaseBegan && !self.heldHardwareKeys[code] && ![self.nativeSDLPresses containsObject:code]) {
-                BOOL nativeSDLKey = PocketJSDLHandlesHardwareKeys();
-                if (nativeSDLKey) {
-                    if (!self.nativeSDLPresses) self.nativeSDLPresses = [NSMutableSet new];
-                    [self.nativeSDLPresses addObject:code];
-                } else {
-                    self.heldHardwareKeys[code] = key;
-                }
-                [KeyboardInput sendKeyEvent:key down:YES textOnly:nativeSDLKey];
-            } else if (press.phase == UIPressPhaseEnded || press.phase == UIPressPhaseCancelled) {
-                if (self.heldHardwareKeys[code]) {
-                    [KeyboardInput sendKeyEvent:key down:NO];
-                    [self.heldHardwareKeys removeObjectForKey:code];
-                }
-                [self.nativeSDLPresses removeObject:code];
+#ifndef NDEBUG
+            if ([KeyboardInput isNavigationKey:key])
+                NSLog(@"[PocketJ Key] HID=%lu phase=%ld route=%@", (unsigned long)key.keyCode,
+                      (long)press.phase, ownsEvent ? @"game" : @"UIKit");
+#endif
+            if (ownsEvent && press.phase == UIPressPhaseBegan && !self.heldHardwareKeys[code]) {
+                self.heldHardwareKeys[code] = key;
+                [KeyboardInput sendKeyEvent:key down:YES];
+            } else if ((press.phase == UIPressPhaseEnded || press.phase == UIPressPhaseCancelled) &&
+                       self.heldHardwareKeys[code]) {
+                [KeyboardInput sendKeyEvent:key down:NO];
+                [self.heldHardwareKeys removeObjectForKey:code];
             }
         }
-        return YES;
+        return ownsEvent;
     }
     if (event.type != UIEventTypeTouches || !event.allTouches.count) return NO;
     for (UITouch *touch in event.allTouches) {
@@ -983,7 +984,6 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 - (void)releaseMirroredInput:(NSNotification *)notification {
     for (UIKey *key in self.heldHardwareKeys.allValues) [KeyboardInput sendKeyEvent:key down:NO];
     [self.heldHardwareKeys removeAllObjects];
-    [self.nativeSDLPresses removeAllObjects];
     [self updateIndirectButtons:0];
     self.hasHoverAnchor = NO;
 }
