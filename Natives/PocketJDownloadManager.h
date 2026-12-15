@@ -12,23 +12,27 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy) NSString *localPath;
 /// Logical source this file belongs to, for example "minecraft-libraries".
 @property(nonatomic, readonly, copy) NSString *sourceIdentifier;
-/// SHA-1 of the finished file, empty when the source does not publish one.
-@property(nonatomic, copy) NSString *sha1;
-/// SHA-256 of the finished file, empty when the source does not publish one.
-@property(nonatomic, copy) NSString *sha256;
-/// SHA-512 of the finished file, empty when the source does not publish one.
-@property(nonatomic, copy) NSString *sha512;
+/// Optional explicit candidate URLs tried in order. When non-empty, these URLs
+/// are used instead of expanding remoteURL through PocketJSourceRegistry.
+@property(nonatomic, copy, nullable) NSArray<NSURL *> *candidateURLs;
+/// SHA-1 of the finished file, empty or nil when the source does not publish one.
+@property(nonatomic, copy, nullable) NSString *sha1;
+/// SHA-256 of the finished file, empty or nil when the source does not publish one.
+@property(nonatomic, copy, nullable) NSString *sha256;
+/// SHA-512 of the finished file, empty or nil when the source does not publish one.
+@property(nonatomic, copy, nullable) NSString *sha512;
 /// Expected size in bytes, zero when unknown.
 @property(nonatomic, strong) NSNumber *expectedSize;
 /// Optional files do not fail the batch when they cannot be fetched.
 @property(nonatomic) BOOL optional;
+@property(nonatomic) BOOL forceRefresh;
 /// Extra check the caller needs, for example the archive header of a mod.
 /// The file is only accepted when the block returns YES.
 @property(nonatomic, copy, nullable) BOOL (^customVerifier)(NSString *path);
 /// Result of this file, delivered on the main thread.
-@property(nonatomic, copy, nullable) void (^completion)(BOOL success, NSError *_Nullable error);
+@property(atomic, copy, nullable) void (^completion)(BOOL success, NSError *_Nullable error);
 /// Transfer progress of this file, delivered on the main thread.
-@property(nonatomic, copy, nullable) void (^progress)(double fraction);
+@property(atomic, copy, nullable) void (^progress)(double fraction);
 /// Set when the file must not be fetched any more.
 @property(nonatomic) BOOL cancelled;
 /// Set when the file was fetched successfully.
@@ -103,6 +107,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// Check a finished file against the hashes the source published. A file
 /// without a published hash is accepted, a file with one must match.
 + (BOOL)verifyFileAtPath:(NSString *)path sha1:(nullable NSString *)sha1 sha256:(nullable NSString *)sha256;
+/// Full verification including optional SHA-1, SHA-256, SHA-512, expected size
+/// (> 0 enforces exact byte length) and custom verifier block.
++ (BOOL)verifyFileAtPath:(NSString *)path
+                    sha1:(nullable NSString *)sha1
+                  sha256:(nullable NSString *)sha256
+                  sha512:(nullable NSString *)sha512
+            expectedSize:(long long)expectedSize
+                verifier:(nullable BOOL (^)(NSString *path))verifier;
 /// SHA-512 of a file, nil when it cannot be read.
 + (nullable NSString *)sha512ForFileAtPath:(NSString *)path;
 
