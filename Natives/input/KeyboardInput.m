@@ -53,6 +53,7 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
 
     // Some other keys
     keycodeTable[UIKeyboardHIDUsageKeyboardHome] = GLFW_KEY_HOME;
+    keycodeTable[UIKeyboardHIDUsageKeyboardEnd] = GLFW_KEY_END;
     keycodeTable[UIKeyboardHIDUsageKeyboardEscape] = GLFW_KEY_ESCAPE;
     keycodeTable[UIKeyboardHIDUsageKeyboardTab] = GLFW_KEY_TAB;
     keycodeTable[UIKeyboardHIDUsageKeyboardReturnOrEnter] = GLFW_KEY_ENTER;
@@ -89,6 +90,10 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
 }
 
 + (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown {
+    return [self sendKeyEvent:key down:isDown textOnly:NO];
+}
+
++ (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown textOnly:(BOOL)textOnly {
     char modifiers = 0;
 
     // convert UIKey's modifiers to GLFW
@@ -106,26 +111,27 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
     }
 
     // send the keycode
-    int keycode = keycodeTable[key.keyCode];
-    if (keycode != 0) {
+    NSUInteger usage = key.keyCode;
+    int keycode = usage < sizeof(keycodeTable) / sizeof(keycodeTable[0]) ? keycodeTable[usage] : 0;
+    if (!textOnly && keycode != 0) {
         CallbackBridge_nativeSendKey(keycode, 0 /* scancode */, isDown, modifiers);
-    } else {
+    } else if (!textOnly) {
         NSLog(@"KeyboardInput: Unhandled key %lu", (unsigned long)key.keyCode);
     }
 
-    // key.characters.length < 11: skip sending characters if the string starts with UIKeyInput
-    if (isDown && key.characters.length < 11) {
-        for (int i = 0; i < key.characters.length; i++) {
-            int keychar = [key.characters characterAtIndex:i];
-            // Exactly one character event per character. nativeSendCharMods
-            // already falls back to the plain char callback when the backend
-            // does not provide the deprecated char-mods callback, so calling
-            // nativeSendChar as well delivered every character twice.
-            CallbackBridge_nativeSendCharMods(keychar, modifiers);
+    // Navigation, Escape and control characters are key events, not text.
+    // In particular UIKit's arrow constants are in the private-use range.
+    BOOL sentText = NO;
+    if (isDown && !(key.modifierFlags & (UIKeyModifierControl | UIKeyModifierCommand)) &&
+        ![key.characters hasPrefix:@"UIKeyInput"]) {
+        for (NSUInteger i = 0; i < key.characters.length; i++) {
+            unichar ch = [key.characters characterAtIndex:i];
+            if (ch < 0x20 || (ch >= 0x7f && ch <= 0x9f) || (ch >= 0xf700 && ch <= 0xf8ff)) continue;
+            CallbackBridge_nativeSendCharMods(ch, modifiers);
+            sentText = YES;
         }
     }
-
-    return keycode != 0 || isDown;
+    return keycode != 0 || sentText;
 }
 
 @end

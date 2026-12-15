@@ -88,6 +88,8 @@ static uint16_t (*pjSDLGetModState)(void);
 static void (*pjSDLSetModState)(uint16_t mods);
 static void (*pjSDLFree)(void *pointer);
 static bool (*pjSDLGetWindowRelativeMouseMode)(void *window);
+static bool (*pjSDLHasKeyboard)(void);
+static bool (*pjSDLGetWindowSize)(void *window, int *width, int *height);
 static atomic_uintptr_t pjSDLRegisteredWindow;
 static atomic_uint pjSDLRegisteredWindowID;
 static float pjSDLLastX, pjSDLLastY;
@@ -111,6 +113,8 @@ static void pjSDLResolveFunctions(void) {
         pjSDLSetModState = dlsym(pjSDLHandle, "SDL_SetModState");
         pjSDLFree = dlsym(pjSDLHandle, "SDL_free");
         pjSDLGetWindowRelativeMouseMode = dlsym(pjSDLHandle, "SDL_GetWindowRelativeMouseMode");
+        pjSDLHasKeyboard = dlsym(pjSDLHandle, "SDL_HasKeyboard");
+        pjSDLGetWindowSize = dlsym(pjSDLHandle, "SDL_GetWindowSize");
     });
 }
 
@@ -141,6 +145,19 @@ void PocketJRefreshSDLGrabState(void) {
     if ([root isKindOfClass:SurfaceViewController.class]) {
         [(SurfaceViewController *)root updateGrabState];
     }
+}
+
+BOOL PocketJHasSDLWindow(void) {
+    return atomic_load(&pjSDLRegisteredWindowID) != 0;
+}
+
+BOOL PocketJSDLHandlesHardwareKeys(void) {
+    return PocketJHasSDLWindow() && pjSDLHasKeyboard && pjSDLHasKeyboard();
+}
+
+BOOL PocketJSDLLogicalSize(int *width, int *height) {
+    void *window = (void *)atomic_load(&pjSDLRegisteredWindow);
+    return window && pjSDLGetWindowSize && pjSDLGetWindowSize(window, width, height);
 }
 
 static uint32_t pjSDLWindowID(void) {
@@ -177,6 +194,11 @@ static int pjSDLScancode(int key) {
         case GLFW_KEY_COMMA: return 54;
         case GLFW_KEY_PERIOD: return 55;
         case GLFW_KEY_SLASH: return 56;
+        case GLFW_KEY_HOME: return 74;
+        case GLFW_KEY_PAGE_UP: return 75;
+        case GLFW_KEY_DELETE: return 76;
+        case GLFW_KEY_END: return 77;
+        case GLFW_KEY_PAGE_DOWN: return 78;
         case GLFW_KEY_DPAD_RIGHT: return 79;
         case GLFW_KEY_DPAD_LEFT: return 80;
         case GLFW_KEY_DPAD_DOWN: return 81;
@@ -207,6 +229,7 @@ static void pjSDLSendKey(int key, int action) {
         : scancode == 39 ? '0' : scancode == 44 ? ' '
         : scancode == 40 ? '\r' : scancode == 41 ? 27
         : scancode == 42 ? '\b' : scancode == 43 ? '\t'
+        : scancode == 76 ? 127
         : ((uint32_t)scancode | 0x40000000u);
     value->down = action != 0;
     value->repeat = action == 2;
@@ -834,7 +857,7 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
             PJSDLMouseButtonEvent *value = (PJSDLMouseButtonEvent *)&event;
             value->type = action ? 0x401 : 0x402;
             value->windowID = windowID;
-            value->button = button == 1 ? 3 : button == 2 ? 2 : 1;
+            value->button = button == 1 ? 3 : button == 2 ? 2 : button + 1;
             value->down = action != 0;
             value->clicks = 1;
             value->x = (float)cursorX;

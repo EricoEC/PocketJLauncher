@@ -16,3 +16,6 @@ void launchInitialViewController(UIWindow *window);
 void AWTInputBridge_sendKey(int keycode);
 void PocketJRegisterSDLWindow(void *window);
 void PocketJRefreshSDLGrabState(void);
+BOOL PocketJHasSDLWindow(void);
+BOOL PocketJSDLHandlesHardwareKeys(void);
+BOOL PocketJSDLLogicalSize(int *width, int *height);

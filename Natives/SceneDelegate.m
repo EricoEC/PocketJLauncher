@@ -1,8 +1,22 @@
 #import "SceneDelegate.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
+#import "SurfaceViewController.h"
 
 extern UIWindow *mainWindow;
+
+// Route game input before UIKit focus navigation or the embedded SDL view
+// can handle the same press/click. Launcher UI still uses normal dispatch.
+@interface PocketJGameRoutingWindow : UIWindow
+@end
+@implementation PocketJGameRoutingWindow
+- (void)sendEvent:(UIEvent *)event {
+    UIViewController *root = self.rootViewController;
+    if ([root isKindOfClass:SurfaceViewController.class] &&
+        [(SurfaceViewController *)root routeGameWindowEvent:event]) return;
+    [super sendEvent:event];
+}
+@end
 
 @interface SceneDelegate ()
 
@@ -13,7 +27,7 @@ extern UIWindow *mainWindow;
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
     UIWindowScene *windowScene = (UIWindowScene *)scene;
-    self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
+    self.window = [[PocketJGameRoutingWindow alloc] initWithWindowScene:windowScene];
     self.window.frame = windowScene.coordinateSpace.bounds;
     mainWindow = self.window;
     launchInitialViewController(self.window);

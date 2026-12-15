@@ -50,10 +50,14 @@ static uint16_t (*pjSDLGetModState)(void);
 static void (*pjSDLSetModState)(uint16_t);
 static void (*pjSDLFree)(void *);
 static bool (*pjSDLGetWindowRelativeMouseMode)(void *);
+static bool (*pjSDLHasKeyboard)(void);
+static bool (*pjSDLGetWindowSize)(void *, int *, int *);
 static atomic_uintptr_t pjSDLRegisteredWindow;
 static atomic_uint pjSDLRegisteredWindowID;
 static BOOL isGrabbing;
-static bool relative;
+static bool relative, hasKeyboard;
+static bool getKeyboard(void) { return hasKeyboard; }
+static bool getSize(void *window, int *w, int *h) { assert(window == (void *)42); *w = 393; *h = 852; return true; }
 static unsigned enumerations, idQueries;
 static uint32_t getID(void *window) { assert(window == (void *)42); idQueries++; return 7; }
 static bool getRelative(void *window) { assert(window == (void *)42); return relative; }
@@ -66,6 +70,8 @@ static void *fakeSymbol(void *handle, const char *name) {
     if (!strcmp(name, "SDL_PushEvent")) return push;
     if (!strcmp(name, "SDL_free")) return free;
     if (!strcmp(name, "SDL_GetWindowRelativeMouseMode")) return getRelative;
+    if (!strcmp(name, "SDL_HasKeyboard")) return getKeyboard;
+    if (!strcmp(name, "SDL_GetWindowSize")) return getSize;
     return NULL;
 }
 #define dlopen fakeOpen
@@ -79,6 +85,11 @@ int main(void) { @autoreleasepool {
     assert(pjSDLWindowID() == 7 && idQueries == 1);
     for (int i = 0; i < 10000; i++) assert(pjSDLWindowID() == 7);
     assert(!enumerations && idQueries == 1);
+    int width = 0, height = 0;
+    assert(PocketJSDLLogicalSize(&width, &height) && width == 393 && height == 852);
+    assert(!PocketJSDLHandlesHardwareKeys());
+    hasKeyboard = true;
+    assert(PocketJSDLHandlesHardwareKeys());
     relative = true;
     PocketJRefreshSDLGrabState();
     assert(isGrabbing && testRoot.updates == 1);

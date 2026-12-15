@@ -76,8 +76,11 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     shouldTriggerClick, shouldTriggerHaptic, slideableHotbar, toggleHidden;
 
 @property(nonatomic) BOOL enableMouseGestures, enableHotbarGestures;
-@property(nonatomic) BOOL mouseLookDropLogged;
+@property(nonatomic) BOOL externalPointerActive;
+@property(nonatomic) BOOL hasHoverAnchor;
+@property(nonatomic) CGPoint hoverAnchor;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, UIKey *> *heldHardwareKeys;
+@property(nonatomic, strong) NSMutableSet<NSNumber *> *nativeSDLPresses;
 @property(nonatomic) UIEventButtonMask indirectButtons;
 @property(nonatomic) BOOL surfaceSuspended;
 @property(nonatomic, strong) NSDate *suspendedAt;
@@ -189,7 +192,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 
     
     UIHoverGestureRecognizer *hoverGesture = [[NSClassFromString(@"UIHoverGestureRecognizer") alloc] initWithTarget:self action:@selector(surfaceOnHover:)];
-    [self.touchView addGestureRecognizer:hoverGesture];
+    [self.view addGestureRecognizer:hoverGesture];
 
     self.tapGesture = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(surfaceOnClick:)];
@@ -236,7 +239,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     virtualMouseFrame = CGRectMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2, 18, 27);
     self.mousePointerView = [[UIImageView alloc] initWithFrame:virtualMouseFrame];
     self.mousePointerView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleRightMargin |UIViewAutoresizingFlexibleBottomMargin;
-    self.mousePointerView.hidden = !virtualMouseEnabled;
+    [self updateTouchCursorVisibility];
     self.mousePointerView.image = [UIImage imageNamed:@"MousePointer"];
     self.mousePointerView.userInteractionEnabled = NO;
     [self.touchView addSubview:self.mousePointerView];
@@ -272,18 +275,21 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         NSLog(@"Input: Mouse connected!");
         GCMouse* mouse = note.object;
         [self updateIndirectButtons:0];
-        [self registerMouseCallbacks:mouse];
-        self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
+        if (!PocketJHasSDLWindow()) [self registerMouseCallbacks:mouse];
+        [self setExternalPointerActive:YES];
         [self setNeedsUpdateOfPrefersPointerLocked];
     }];
     self.mouseDisconnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSLog(@"Input: Mouse disconnected!");
         GCMouse* mouse = note.object;
-        mouse.mouseInput.mouseMovedHandler = nil;
-        mouse.mouseInput.leftButton.pressedChangedHandler = nil;
-        mouse.mouseInput.middleButton.pressedChangedHandler = nil;
-        mouse.mouseInput.rightButton.pressedChangedHandler = nil;
-        [mouse.mouseInput.auxiliaryButtons makeObjectsPerformSelector:@selector(setPressedChangedHandler:) withObject:nil];
+        if (!PocketJHasSDLWindow()) {
+            mouse.mouseInput.mouseMovedHandler = nil;
+            mouse.mouseInput.leftButton.pressedChangedHandler = nil;
+            mouse.mouseInput.middleButton.pressedChangedHandler = nil;
+            mouse.mouseInput.rightButton.pressedChangedHandler = nil;
+            [mouse.mouseInput.auxiliaryButtons makeObjectsPerformSelector:@selector(setPressedChangedHandler:) withObject:nil];
+        }
+        if (!GCMouse.current) [self setExternalPointerActive:NO];
         [self setNeedsUpdateOfPrefersPointerLocked];
         if (getPrefBool(@"controll.hardware_hide")) {
             self.ctrlView.hidden = NO;
@@ -291,6 +297,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     }];
     if (GCMouse.current != nil) {
         [self registerMouseCallbacks:GCMouse.current];
+        [self setExternalPointerActive:YES];
     }
     
 
@@ -300,8 +307,8 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         GCController* controller = note.object;
         [ControllerInput initKeycodeTable];
         [ControllerInput registerControllerCallbacks:controller];
-        self.mousePointerView.hidden = isGrabbing;
         virtualMouseEnabled = YES;
+        [self updateTouchCursorVisibility];
         if (getPrefBool(@"control.hardware_hide")) {
             self.ctrlView.hidden = YES;
         }
@@ -450,7 +457,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     self.mouseSpeed = getPrefFloat(@"control.mouse_speed") / 100.0;
 
     virtualMouseEnabled = getPrefBool(@"control.virtmouse_enable");
-    self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
+    [self updateTouchCursorVisibility];
 
     // Update virtual mouse scale
     CGFloat mouseScale = getPrefFloat(@"control.mouse_scale") / 100.0;
@@ -549,8 +556,8 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         self.mousePointerView.frame = virtualMouseFrame;
     }
     self.scrollPanGesture.enabled = !isGrabbing;
-    self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
-    self.mouseLookDropLogged = NO;
+    [self updateTouchCursorVisibility];
+    self.hasHoverAnchor = NO;
     [self setNeedsUpdateOfPrefersPointerLocked];
 
     // Update buttons visibility
@@ -918,39 +925,50 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     //}
 }
 
-- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    NSMutableSet *unhandled = [presses mutableCopy];
-    for (UIPress *press in presses) {
-        if (press.key && [KeyboardInput sendKeyEvent:press.key down:YES]) {
-            if (!self.heldHardwareKeys) self.heldHardwareKeys = [NSMutableDictionary new];
-            self.heldHardwareKeys[@(press.key.keyCode)] = press.key;
-            [unhandled removeObject:press];
+// The window owns hardware key events, not UIKit focus navigation, the SDL
+// UIKit view, and the launcher responder chain simultaneously.
+- (BOOL)routeGameWindowEvent:(UIEvent *)event {
+    if (self.presentedViewController || !self.menuView.hidden || self.startupOverlay.superview) {
+        [self releaseMirroredInput:nil];
+        return NO;
+    }
+    if (event.type == UIEventTypePresses) {
+        NSSet<UIPress *> *presses = ((UIPressesEvent *)event).allPresses;
+        if (!presses.count) return NO;
+        for (UIPress *press in presses) if (!press.key) return NO;
+        if (!self.heldHardwareKeys) self.heldHardwareKeys = [NSMutableDictionary new];
+        for (UIPress *press in presses) {
+            UIKey *key = press.key;
+            NSNumber *code = @(key.keyCode);
+            if (press.phase == UIPressPhaseBegan && !self.heldHardwareKeys[code] && ![self.nativeSDLPresses containsObject:code]) {
+                BOOL nativeSDLKey = PocketJSDLHandlesHardwareKeys();
+                if (nativeSDLKey) {
+                    if (!self.nativeSDLPresses) self.nativeSDLPresses = [NSMutableSet new];
+                    [self.nativeSDLPresses addObject:code];
+                } else {
+                    self.heldHardwareKeys[code] = key;
+                }
+                [KeyboardInput sendKeyEvent:key down:YES textOnly:nativeSDLKey];
+            } else if (press.phase == UIPressPhaseEnded || press.phase == UIPressPhaseCancelled) {
+                if (self.heldHardwareKeys[code]) {
+                    [KeyboardInput sendKeyEvent:key down:NO];
+                    [self.heldHardwareKeys removeObjectForKey:code];
+                }
+                [self.nativeSDLPresses removeObject:code];
+            }
         }
+        return YES;
     }
-    if (unhandled.count) [super pressesBegan:unhandled withEvent:event];
-}
-
-- (NSSet<UIPress *> *)releaseHardwarePresses:(NSSet<UIPress *> *)presses {
-    NSMutableSet *unhandled = [presses mutableCopy];
-    for (UIPress *press in presses) {
-        if (!press.key) continue;
-        NSNumber *code = @(press.key.keyCode);
-        if (!self.heldHardwareKeys[code]) continue;
-        [KeyboardInput sendKeyEvent:press.key down:NO];
-        [self.heldHardwareKeys removeObjectForKey:code];
-        [unhandled removeObject:press];
+    if (event.type != UIEventTypeTouches || !event.allTouches.count) return NO;
+    for (UITouch *touch in event.allTouches) {
+        if (touch.type != UITouchTypeIndirectPointer || touch.window != self.view.window) return NO;
     }
-    return unhandled;
-}
-
-- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    NSSet *unhandled = [self releaseHardwarePresses:presses];
-    if (unhandled.count) [super pressesEnded:unhandled withEvent:event];
-}
-
-- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    NSSet *unhandled = [self releaseHardwarePresses:presses];
-    if (unhandled.count) [super pressesCancelled:unhandled withEvent:event];
+    // SDL's embedded view might be the hit target. Consume pointer clicks
+    // here so the click still uses the coordinates sent by PocketJ.
+    for (UITouch *touch in event.allTouches) {
+        if (touch.phase != UITouchPhaseStationary) [self handleIndirectTouch:touch event:event phase:touch.phase];
+    }
+    return YES;
 }
 
 - (void)updateIndirectButtons:(UIEventButtonMask)buttons {
@@ -965,96 +983,106 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 - (void)releaseMirroredInput:(NSNotification *)notification {
     for (UIKey *key in self.heldHardwareKeys.allValues) [KeyboardInput sendKeyEvent:key down:NO];
     [self.heldHardwareKeys removeAllObjects];
+    [self.nativeSDLPresses removeAllObjects];
     [self updateIndirectButtons:0];
+    self.hasHoverAnchor = NO;
 }
 
-// Mirroring can deliver UIKit pointer events without exposing a GCMouse.
-// Keep a single button source to avoid double clicks with native mice.
+- (void)updateTouchCursorVisibility {
+    self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled || self.externalPointerActive;
+}
+
+- (void)setExternalPointerActive:(BOOL)active {
+    _externalPointerActive = active;
+    [self updateTouchCursorVisibility];
+}
+
+- (void)sendExternalPointer:(CGPoint)point relative:(BOOL)relative {
+    CGFloat scaleX = self.screenScale * (isGrabbing ? 1 : resolutionScale);
+    CGFloat scaleY = scaleX;
+    CGSize bounds = self.touchView.bounds.size;
+    int width = 0, height = 0;
+    if (bounds.width > 0 && bounds.height > 0 &&
+        PocketJSDLLogicalSize(&width, &height) && width > 0 && height > 0) {
+        scaleX = width / bounds.width;
+        scaleY = height / bounds.height;
+    }
+    // Do not send hardware pointer coordinates through the touch-only
+    // virtual cursor (its position, speed and clamping are unrelated).
+    CallbackBridge_nativeSendCursorPos(relative ? ACTION_MOVE_MOTION : ACTION_MOVE,
+        point.x * scaleX, point.y * scaleY);
+}
+
+- (void)handleIndirectTouch:(UITouch *)touch event:(UIEvent *)event phase:(UITouchPhase)phase {
+    PocketJRefreshSDLGrabState();
+    [self setExternalPointerActive:YES];
+    CGPoint point = [touch locationInView:self.touchView];
+    if (!isGrabbing) {
+        [self sendExternalPointer:point relative:NO];
+    } else if (!GCMouse.current && phase == UITouchPhaseMoved) {
+        CGPoint previous = self.hasHoverAnchor ? self.hoverAnchor : [touch previousLocationInView:self.touchView];
+        [self sendExternalPointer:CGPointMake(point.x - previous.x, point.y - previous.y) relative:YES];
+    }
+    self.hoverAnchor = point;
+    self.hasHoverAnchor = phase != UITouchPhaseCancelled;
+    // A native mouse already supplies button events (SDL or GameController).
+    if (!GCMouse.current) {
+        UIEventButtonMask buttons = event.buttonMask;
+        if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) buttons = 0;
+        else if (!buttons) buttons = self.indirectButtons ?: UIEventButtonMaskPrimary;
+        [self updateIndirectButtons:buttons];
+    }
+}
+
 - (NSSet *)routeIndirectTouches:(NSSet *)touches event:(UIEvent *)event phase:(UITouchPhase)phase {
     NSMutableSet *direct = [touches mutableCopy];
     for (UITouch *touch in touches) {
         if (touch.type != UITouchTypeIndirectPointer) continue;
         [direct removeObject:touch];
-        if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
-            [self updateIndirectButtons:0];
-            continue;
-        }
-        if (!isGrabbing && (!virtualMouseEnabled || GCMouse.mice.count == 0)) {
-            [self sendTouchPoint:[touch locationInView:self.rootView]
-                withEvent:phase == UITouchPhaseBegan ? ACTION_DOWN : ACTION_MOVE];
-        } else if (isGrabbing && phase == UITouchPhaseMoved && GCMouse.mice.count == 0) {
-            CGPoint now = [touch locationInView:self.rootView];
-            CGPoint previous = [touch previousLocationInView:self.rootView];
-            [self sendTouchPoint:CGPointMake(now.x - previous.x, now.y - previous.y) withEvent:ACTION_MOVE_MOTION];
-        }
-        if (phase == UITouchPhaseBegan && GCMouse.mice.count == 0 && event.buttonMask)
-            [self updateIndirectButtons:event.buttonMask];
+        [self handleIndirectTouch:touch event:event phase:phase];
     }
     return direct;
 }
 
 - (BOOL)prefersPointerLocked {
-    // This is only a request to UIKit. The system may refuse it, and hosts
-    // that embed the launcher in a container never grant it, so mouse input
-    // must never depend on the answer. See -physicalMouseLookAllowed.
-    return GCMouse.mice.count > 0 && (isGrabbing || virtualMouseEnabled);
-}
-
-- (BOOL)systemPointerLocked {
-    UIScene *scene = self.view.window.windowScene;
-    return scene != nil && scene.pointerLockState.locked;
-}
-
-/// A physical mouse may rotate the camera while the game owns the cursor.
-- (BOOL)physicalMouseLookAllowed {
-    if (isGrabbing) return YES;
-    if (virtualMouseEnabled) return YES;
-    return [self systemPointerLocked];
+    // Keep the platform pointer in menus; lock is only a request in-game.
+    return GCMouse.current != nil && isGrabbing;
 }
 
 - (void)registerMouseCallbacks:(GCMouse *)mouse {
     NSLog(@"Input: Got mouse %@", mouse);
-    mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
-        // UIKit pointer lock is advisory. Requiring pointerLockState.locked
-        // dropped every physical mouse delta whenever the system refused the
-        // request, so the player could never control the camera. The game
-        // owning the cursor is the authoritative signal instead.
-        if (![self physicalMouseLookAllowed]) {
-            if (!self.mouseLookDropLogged) {
-                self.mouseLookDropLogged = YES;
-                NSLog(@"[Input] Physical mouse motion ignored: cursor not grabbed, "
-                    @"virtual mouse off, pointer lock %@",
-                    [self systemPointerLocked] ? @"granted" : @"not granted");
-            }
-            return;
+    __weak typeof(self) weakSelf = self;
+    mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput *input, float deltaX, float deltaY) {
+        // SDL installs its own native mouse callbacks. GLFW uses these;
+        // menu position comes from UIKit hover, not a second cursor.
+        if (!PocketJHasSDLWindow() && isGrabbing) {
+            [weakSelf sendExternalPointer:CGPointMake(deltaX, -deltaY) relative:YES];
         }
-        self.mouseLookDropLogged = NO;
-        [self sendTouchPoint:CGPointMake(deltaX, -deltaY) withEvent:ACTION_MOVE_MOTION];
     };
 
     mouse.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, pressed, 0);
+        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, pressed, 0);
     };
     mouse.mouseInput.middleButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, pressed, 0);
+        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, pressed, 0);
     };
     mouse.mouseInput.rightButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, pressed, 0);
+        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, pressed, 0);
     };
     // GLFW can handle up to 8 mouse buttons, the first 3 buttons are reserved for left,middle,right
     for (int i = 0; i < MIN(mouse.mouseInput.auxiliaryButtons.count, 5); i++) {
         mouse.mouseInput.auxiliaryButtons[i].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-            CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_4 + i, pressed, 0);
+            if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_4 + i, pressed, 0);
         };
     }
 
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
         // Workaround MC-121772 (macOS/iOS feature)
-        CallbackBridge_nativeSendScroll(value, value);
+        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendScroll(value, value);
     };
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
         // Workaround MC-121772 (macOS/iOS feature)
-        CallbackBridge_nativeSendScroll(-value, -value);
+        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendScroll(-value, -value);
     };
 
     if (getPrefBool(@"control.hardware_hide")) {
@@ -1107,26 +1135,21 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (void)surfaceOnHover:(UIGestureRecognizer *)sender {
-    if (isGrabbing) return;
-    
-    CGPoint point = [sender locationInView:self.rootView];
-    // NSLog(@"Mouse move!!");
-    // NSLog(@"Mouse pos = %f, %f", point.x, point.y);
-    switch (sender.state) {
-        case UIGestureRecognizerStateBegan:
-            [self sendTouchPoint:point withEvent:ACTION_DOWN];
-            break;
-        case UIGestureRecognizerStateChanged:
-            [self sendTouchPoint:point withEvent:ACTION_MOVE];
-            break;
-        case UIGestureRecognizerStateEnded:
-        case UIGestureRecognizerStateCancelled:
-            [self sendTouchPoint:point withEvent:ACTION_UP];
-            break;
-        default:
-            // point = CGPointMake(-1, -1);
-            break;
+    if (self.presentedViewController || !self.menuView.hidden || self.startupOverlay.superview) return;
+    if (sender.state != UIGestureRecognizerStateBegan && sender.state != UIGestureRecognizerStateChanged) {
+        self.hasHoverAnchor = NO;
+        return;
     }
+    PocketJRefreshSDLGrabState();
+    [self setExternalPointerActive:YES];
+    CGPoint point = [sender locationInView:self.touchView];
+    if (!isGrabbing) {
+        [self sendExternalPointer:point relative:NO];
+    } else if (!GCMouse.current && self.hasHoverAnchor && sender.state == UIGestureRecognizerStateChanged) {
+        [self sendExternalPointer:CGPointMake(point.x - self.hoverAnchor.x, point.y - self.hoverAnchor.y) relative:YES];
+    }
+    self.hoverAnchor = point;
+    self.hasHoverAnchor = YES;
 }
 
 -(void)surfaceOnLongpress:(UILongPressGestureRecognizer *)sender
@@ -1239,7 +1262,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
                 case SPECIALBTN_VIRTUALMOUSE:
                     if (!isGrabbing && !held) {
                         virtualMouseEnabled = !virtualMouseEnabled;
-                        self.mousePointerView.hidden = !virtualMouseEnabled;
+                        [self updateTouchCursorVisibility];
                         setPrefBool(@"control.virtmouse_enable", virtualMouseEnabled);
                         [self setNeedsUpdateOfPrefersPointerLocked];
                     }
@@ -1542,7 +1565,8 @@ int touchesMovedCount;
     if (!touches.count) return;
     if (isGrabbing && [self.touchController routeTouches:touches view:self.surfaceView ended:NO]) return;
     [super touchesBegan:touches withEvent:event];
-    int i = 0;
+    [self setExternalPointerActive:NO];
+    self.hasHoverAnchor = NO;
     for (UITouch *touch in touches) {
         CGPoint locationInView = [touch locationInView:self.rootView];
         CGFloat screenScale = [[UIScreen mainScreen] scale];
