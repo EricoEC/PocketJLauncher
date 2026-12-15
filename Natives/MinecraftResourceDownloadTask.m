@@ -3,11 +3,10 @@
 
 #import "authenticator/BaseAuthenticator.h"
 #import "installer/modpack/ModpackAPI.h"
-#import "AFNetworking.h"
-#import "LauncherNavigationController.h"
-#import "LauncherPreferences.h"
 #import "MinecraftResourceDownloadTask.h"
 #import "MinecraftResourceUtils.h"
+#import "Core/PJLaunchCoordinator.h"
+#import "PocketJSharedResources.h"
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
 #import "PLProfiles.h"
@@ -16,8 +15,9 @@
 #import "utils.h"
 
 @interface MinecraftResourceDownloadTask ()
-@property AFURLSessionManager* manager;
+@property(atomic) BOOL stopped;
 @property(atomic) BOOL terminalFailureDelivered;
+@property BOOL registrationClosed, stageScheduled;
 /// How many files of the batch were registered and how many finished.
 @property(atomic) NSUInteger registeredFileCount;
 @property(atomic) NSUInteger finishedFileCount;
@@ -29,11 +29,10 @@
 
 - (instancetype)init {
     self = [super init];
-    // TODO: implement background download
-    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration defaultSessionConfiguration];
-    configuration.timeoutIntervalForRequest = 86400;
-    //backgroundSessionConfigurationWithIdentifier:@"com.Erico.PocketJLauncher.downloadtask"];
-    self.manager = [[AFURLSessionManager alloc] initWithSessionConfiguration:configuration];
+    _gameRoot = [@(PocketJGetEnv("POCKETJ_GAME_DIR")) copy];
+    _profileName = [PLProfiles.current.selectedProfileName copy];
+    _targetProfile = [PLProfiles.current.selectedProfile mutableCopy];
+    _installingPackage = _targetProfile[@"pocketjPendingModpack"] != nil;
     self.fileList = [NSMutableArray new];
     self.progressList = [NSMutableArray new];
     self.requestsByName = [NSMutableDictionary new];
@@ -50,7 +49,12 @@
 /// through the progress tree of this task.
 /// See PLAN_v1.8.md P2-01 and P2-02.
 - (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path success:(void (^)())success {
-    BOOL fileExists = [NSFileManager.defaultManager fileExistsAtPath:path];
+    return [self createDownloadTask:url size:size sha:sha altName:altName toPath:path candidates:nil sha512:nil success:success];
+}
+
+- (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path candidates:(NSArray<NSString *> *)urls sha512:(NSString *)sha512 success:(dispatch_block_t)success {
+    if (self.stopped || self.progress.cancelled || self.terminalFailureDelivered) return nil;
+    BOOL fileExists = !self.coreOnly && [NSFileManager.defaultManager fileExistsAtPath:path];
     NSString *entryClass = self.metadata[@"mainClass"];
     BOOL checksFabricEntry = [altName hasPrefix:@"net.fabricmc:fabric-loader:"] &&
         [entryClass hasPrefix:@"net.fabricmc.loader."] && [entryClass hasSuffix:@".KnotClient"];
@@ -58,18 +62,23 @@
     // moved into place, so the verifier has to check the path it is given.
     // Reading the final path here made every fresh download fail the check.
     BOOL (^verifyFile)(NSString *) = ^BOOL(NSString *candidatePath){
-        if ([candidatePath.pathExtension.lowercaseString isEqualToString:@"jar"]) {
-            NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:candidatePath error:nil];
-            if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
-                [attributes[NSFileSize] unsignedLongLongValue] == 0) return NO;
+        NSString *extension = path.pathExtension.lowercaseString;
+        if ([@[@"jar", @"zip", @"mrpack"] containsObject:extension]) {
+            NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:candidatePath];
+            NSData *header = [file readDataOfLength:4];
+            [file closeFile];
+            if (header.length != 4 || memcmp(header.bytes, "PK\003\004", 4)) return NO;
         }
-        if (![self checkSHA:sha forFile:candidatePath altName:altName]) return NO;
+        if ([extension isEqual:@"json"] && !sha.length && !sha512.length) {
+            NSData *data = [NSData dataWithContentsOfFile:candidatePath];
+            if (!data || ![[NSJSONSerialization JSONObjectWithData:data options:0 error:nil] isKindOfClass:NSDictionary.class]) return NO;
+        }
         if (!checksFabricEntry) return YES;
         NSString *entry = [[entryClass stringByReplacingOccurrencesOfString:@"." withString:@"/"] stringByAppendingString:@".class"];
         UZKArchive *archive = [[UZKArchive alloc] initWithPath:candidatePath error:nil];
         return [[archive extractDataFromFile:entry error:nil] length] > 0;
     };
-    if (fileExists && verifyFile(path)) {
+    if (fileExists && [PocketJDownloadManager verifyFileAtPath:path sha1:sha sha256:nil sha512:sha512 expectedSize:size verifier:verifyFile]) {
         NSLog(@"[MCDL] Reusing verified local file %@", altName ?: path.lastPathComponent);
         if (success) success();
         return nil;
@@ -78,6 +87,13 @@
     }
 
     NSString *name = altName ?: path.lastPathComponent;
+    NSString *identifier = [NSString stringWithFormat:@"mcdl:%@:%@", path.stringByStandardizingPath, altName ?: @""];
+    @synchronized (self) {
+        PJDownloadRequest *existing = self.requestsByName[name];
+        if (existing && [existing.identifier isEqual:identifier] && !success &&
+            [existing.sha1 isEqual:(sha ?: @"")] && [(existing.sha512 ?: @"") isEqual:(sha512 ?: @"")]) return nil;
+        if (existing) name = path;
+    }
     NSURL *downloadURL = url.length ? [NSURL URLWithString:url] : nil;
     if (!downloadURL.host.length ||
         ![@[@"https", @"http"] containsObject:downloadURL.scheme.lowercaseString ?: @""]) {
@@ -105,10 +121,19 @@
 
     NSString *sourceIdentifier = [PocketJSourceRegistry.shared identifierForURL:downloadURL];
     PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:
-        [NSString stringWithFormat:@"mcdl:%@", name]
+        identifier
                                                                       remoteURL:downloadURL.absoluteString
                                                                       localPath:path
                                                                 sourceIdentifier:sourceIdentifier];
+    NSMutableArray *candidates = [NSMutableArray array];
+    for (NSString *raw in urls) {
+        NSURL *candidate = [raw isKindOfClass:NSString.class] ? [NSURL URLWithString:raw] : nil;
+        if (candidate.host.length && [candidate.scheme.lowercaseString isEqual:@"https"] && !candidate.user && !candidate.password && ![candidates containsObject:candidate])
+            [candidates addObject:candidate];
+    }
+    request.candidateURLs = candidates;
+    request.forceRefresh = self.coreOnly;
+    request.sha512 = sha512;
     request.sha1 = sha ?: @"";
     request.expectedSize = @(size);
     request.customVerifier = ^BOOL(NSString *verifiedPath) {
@@ -120,20 +145,27 @@
     };
     request.completion = ^(BOOL succeeded, NSError *error) {
         typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf.progress.cancelled) return;
         if (succeeded) {
+            progress.completedUnitCount = progress.totalUnitCount;
             verified.completedUnitCount = 1;
-            if (success) success();
-            [strongSelf fileDidFinish];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (strongSelf.stopped || strongSelf.progress.cancelled) return;
+                if (success) success();
+                [strongSelf fileDidFinish];
+            });
             return;
         }
         if (strongSelf.progress.cancelled) return;
         [strongSelf finishDownloadWithError:error file:name];
     };
     NSLog(@"[MCDL] Downloading %@", name);
-    self.requestsByName[name] = request;
-    self.registeredFileCount++;
-    [PocketJDownloadManager.shared enqueueRequest:request];
+    @synchronized (self) {
+        if (self.stopped || self.terminalFailureDelivered) return nil;
+        self.requestsByName[name] = request;
+        self.registeredFileCount++;
+        [PocketJDownloadManager.shared enqueueRequest:request];
+    }
     // The manager owns the transfer, so there is no session task to resume.
     return nil;
 }
@@ -144,8 +176,9 @@
 
 /// Fetch one file of the batch again.
 - (void)retryFileNamed:(NSString *)name {
-    PJDownloadRequest *request = self.requestsByName[name];
-    if (!request) return;
+    PJDownloadRequest *request;
+    @synchronized (self) { request = self.requestsByName[name]; }
+    if (!request || request.finished || self.stopped || self.terminalFailureDelivered) return;
     request.cancelled = NO;
     request.finished = NO;
     [PocketJDownloadManager.shared enqueueRequest:request];
@@ -153,112 +186,152 @@
 
 /// Stop one file of the batch.
 - (void)cancelFileNamed:(NSString *)name {
-    PJDownloadRequest *request = self.requestsByName[name];
+    PJDownloadRequest *request;
+    @synchronized (self) { request = self.requestsByName[name]; }
     if (!request) return;
     [PocketJDownloadManager.shared cancelRequest:request];
 }
 
-/// One file of the batch finished. The batch completion runs once every
-/// registered file is on disk.
-- (void)fileDidFinish {
-    NSUInteger finished = ++self.finishedFileCount;
-    NSUInteger registered = self.registeredFileCount;
-    if (!registered || finished < registered) return;
-    void (^completion)(void) = self.batchCompletion;
-    if (!completion) return;
-    self.batchCompletion = nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        completion();
+// Registration can finish before or after the last transfer (including zero transfers).
+- (void)advanceIfReady {
+    @synchronized (self) {
+        if (!self.registrationClosed || self.stageScheduled || self.progress.cancelled ||
+            self.finishedFileCount != self.registeredFileCount) return;
+        self.stageScheduled = YES;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (self.stopped || self.progress.cancelled || self.terminalFailureDelivered) return;
+        dispatch_block_t apply = self.batchCompletion;
+        self.batchCompletion = nil;
+        if (apply) apply();
+        if (self.progress.cancelled || self.terminalFailureDelivered) return;
+        self.progress.completedUnitCount += 1;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_block_t done = self.stageCompletion;
+            self.stageCompletion = nil;
+            if (done && !self.stopped && !self.progress.cancelled) done();
+            [self clearCallbacks];
+        });
     });
 }
 
-- (void)downloadVersionMetadata:(NSDictionary *)version success:(void (^)())success {
-    // Download base json
-    NSString *versionStr = version[@"id"];
-    if ([versionStr isEqualToString:@"latest-release"]) {
-        versionStr = getPrefObject(@"internal.latest_version.release");
-    } else if ([versionStr isEqualToString:@"latest-snapshot"]) {
-        versionStr = getPrefObject(@"internal.latest_version.snapshot");
+- (void)fileDidFinish {
+    @synchronized (self) { self.finishedFileCount++; }
+    [self advanceIfReady];
+}
+
+- (void)finishPackageRegistration {
+    @synchronized (self) { self.registrationClosed = YES; }
+    [self advanceIfReady];
+}
+
+// This synchronous adapter runs only on the installation/catalog worker.
++ (NSDictionary *)versionManifest {
+    ModpackAPI *api = [[ModpackAPI alloc] initWithURL:@"https://piston-meta.mojang.com"];
+    api.sourceIdentifier = @"minecraft-meta";
+    NSDictionary *manifest = [api getEndpoint:@"mc/game/version_manifest_v2.json" params:nil];
+    if (![manifest isKindOfClass:NSDictionary.class] || ![manifest[@"versions"] isKindOfClass:NSArray.class]) return nil;
+    for (id entry in manifest[@"versions"]) {
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"id"] isKindOfClass:NSString.class] ||
+            ![entry[@"url"] isKindOfClass:NSString.class]) return nil;
     }
+    return manifest;
+}
 
-    NSString *path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", PocketJGetEnv("POCKETJ_GAME_DIR"), versionStr];
-    // Find it again to resolve latest-*
-    version = (id)[MinecraftResourceUtils findVersion:versionStr inList:remoteVersionList];
-
-    void(^completionBlock)(void) = ^{
-        self.metadata = parseJSONFromFile(path);
-        if (self.metadata[@"NSErrorObject"]) {
-            [self finishDownloadWithErrorString:[self.metadata[@"NSErrorObject"] localizedDescription]];
-            return;
++ (NSArray<NSString *> *)auditMetadata:(NSDictionary *)metadata root:(NSString *)root {
+    NSMutableArray *issues = [NSMutableArray array];
+    BOOL (^check)(NSString *, NSDictionary *) = ^BOOL(NSString *relative, NSDictionary *item) {
+        NSString *path = [root stringByAppendingPathComponent:relative];
+        if (![PocketJDownloadManager verifyFileAtPath:path sha1:item[@"sha1"] sha256:item[@"sha256"]
+            sha512:nil expectedSize:[item[@"size"] longLongValue] verifier:nil]) {
+            [issues addObject:relative];
+            return NO;
         }
-        if (self.metadata[@"inheritsFrom"]) {
-            NSMutableDictionary *inheritsFromDict = parseJSONFromFile([NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", PocketJGetEnv("POCKETJ_GAME_DIR"), self.metadata[@"inheritsFrom"]]);
-            if (inheritsFromDict) {
-                [MinecraftResourceUtils processVersion:self.metadata inheritsFrom:inheritsFromDict];
-                self.metadata = inheritsFromDict;
-            }
-        }
-        [MinecraftResourceUtils tweakVersionJson:self.metadata];
-        success();
+        if (![item[@"sha1"] length] && ![item[@"sha256"] length])
+            [issues addObject:[@"无哈希：" stringByAppendingString:relative]];
+        return YES;
     };
+    for (NSDictionary *lib in metadata[@"libraries"]) {
+        if ([lib[@"skip"] boolValue]) continue;
+        NSDictionary *item = lib[@"downloads"][@"artifact"];
+        NSString *path = item[@"path"];
+        if (![path isKindOfClass:NSString.class] || !path.length) { [issues addObject:lib[@"name"]]; continue; }
+        if ([path hasPrefix:@"../versions/"]) path = [path substringFromIndex:3];
+        else path = [@"libraries" stringByAppendingPathComponent:path];
+        if ([path.pathComponents containsObject:@".."]) { [issues addObject:path]; continue; }
+        check(path, item);
+    }
+    NSDictionary *index = metadata[@"assetIndex"];
+    if (![index isKindOfClass:NSDictionary.class] || ![PJLaunchCoordinator validIdentifier:index[@"id"]]) return issues;
+    NSString *relative = [NSString stringWithFormat:@"assets/indexes/%@.json", index[@"id"]];
+    if (!check(relative, index)) return issues;
+    NSDictionary *assets = parseJSONFromFile([root stringByAppendingPathComponent:relative]);
+    if (![assets[@"objects"] isKindOfClass:NSDictionary.class]) { [issues addObject:relative]; return issues; }
+    for (NSString *name in assets[@"objects"]) @autoreleasepool {
+        if ([name hasSuffix:@"/minecraft.icns"]) continue;
+        NSDictionary *object = assets[@"objects"][name];
+        NSString *hash = [object isKindOfClass:NSDictionary.class] ? object[@"hash"] : nil;
+        if (![ModpackUtils isValidHexHash:hash expectedLength:40] || [name.pathComponents containsObject:@".."] || name.isAbsolutePath) {
+            [issues addObject:name]; continue;
+        }
+        NSString *path = [assets[@"map_to_resources"] boolValue] ? [@"resources" stringByAppendingPathComponent:name] :
+            [NSString stringWithFormat:@"assets/objects/%@/%@", [hash substringToIndex:2], hash];
+        check(path, @{@"sha1":hash, @"size":object[@"size"] ?: @0});
+    }
+    return issues;
+}
 
-    if (!version) {
-        // This is likely local version, check if json exists and has inheritsFrom
-        NSMutableDictionary *json = parseJSONFromFile(path);
-        if (json[@"NSErrorObject"]) {
-            [self finishDownloadWithErrorString:[json[@"NSErrorObject"] localizedDescription]];
+- (void)downloadVersionMetadata:(NSDictionary *)version success:(dispatch_block_t)success {
+    NSString *requested = version[@"id"];
+    if (![PJLaunchCoordinator validIdentifier:requested]) {
+        [self finishDownloadWithErrorString:localize(@"游戏版本无效。", nil)];
+        return;
+    }
+    NSString *versions = [self.gameRoot stringByAppendingPathComponent:@"versions"];
+    NSString *(^jsonPath)(NSString *) = ^NSString *(NSString *identifier) {
+        return [versions stringByAppendingPathComponent:[NSString stringWithFormat:@"%1$@/%1$@.json", identifier]];
+    };
+    NSString *selectedPath = jsonPath(requested);
+    NSDictionary *local = parseJSONFromFile(selectedPath);
+    NSString *base = local[@"inheritsFrom"] ?: requested;
+    if (![PJLaunchCoordinator validIdentifier:base]) {
+        [self finishDownloadWithErrorString:localize(@"父版本无效。", nil)];
+        return;
+    }
+    NSString *path = jsonPath(base);
+    if (!self.maintenance && ![NSFileManager.defaultManager fileExistsAtPath:path.stringByDeletingLastPathComponent] &&
+        [PocketJSharedResources hasInstalledCoreVersion:base]) {
+        [PocketJSharedResources deployCoreVersion:base toInstancePath:self.gameRoot inHome:nil reusedSharedCore:NULL error:nil];
+    }
+    dispatch_block_t assemble = ^{
+        if (self.progress.cancelled) return;
+        NSMutableDictionary *parent = parseJSONFromFile(path);
+        if (![parent[@"id"] isEqual:base] || ![parent[@"libraries"] isKindOfClass:NSArray.class] ||
+            ![parent[@"downloads"] isKindOfClass:NSDictionary.class] || ![parent[@"downloads"][@"client"] isKindOfClass:NSDictionary.class]) {
+            [self finishDownloadWithErrorString:[NSString stringWithFormat:localize(@"无法读取客户端清单：%@", nil), path]];
             return;
-        } else if (json[@"inheritsFrom"]) {
-            version = (id)[MinecraftResourceUtils findVersion:json[@"inheritsFrom"] inList:remoteVersionList];
-            path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", PocketJGetEnv("POCKETJ_GAME_DIR"), json[@"inheritsFrom"]];
-            if (!version) {
-                // JIT activation intentionally invalidates the global version
-                // list. A Forge installer can finish before that list has been
-                // fetched again, so resolve its Mojang parent here instead of
-                // constructing a request from a nil URL.
-                NSString *parentVersion = json[@"inheritsFrom"];
-                NSURL *manifestURL = [NSURL URLWithString:
-                    @"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"];
-                [[[NSURLSession sharedSession] dataTaskWithURL:manifestURL
-                    completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                    NSDictionary *manifest = data.length
-                        ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-                    NSDictionary *resolved = nil;
-                    for (NSDictionary *candidate in manifest[@"versions"] ?: @[]) {
-                        if ([candidate[@"id"] isEqualToString:parentVersion]) {
-                            resolved = candidate;
-                            break;
-                        }
-                    }
-                    if (error || !resolved[@"url"]) {
-                        [self finishDownloadWithErrorString:error.localizedDescription ?:
-                            [NSString stringWithFormat:localize(@"无法获取 Minecraft %@ 的下载信息。", nil), parentVersion]];
-                        return;
-                    }
-                    NSString *parentPath = [NSString stringWithFormat:
-                        @"%1$s/versions/%2$@/%2$@.json", PocketJGetEnv("POCKETJ_GAME_DIR"), parentVersion];
-                    NSString *resolvedURL = resolved[@"url"];
-                    NSURLSessionDownloadTask *parentTask = [self createDownloadTask:resolvedURL
-                        size:[resolved[@"size"] unsignedLongLongValue]
-                        sha:resolvedURL.stringByDeletingLastPathComponent.lastPathComponent
-                        altName:nil toPath:parentPath success:completionBlock];
-                    [parentTask resume];
-                }] resume];
+        }
+        if (![requested isEqual:base]) {
+            NSMutableDictionary *child = parseJSONFromFile(selectedPath);
+            if (![child[@"id"] isEqual:requested] || ![child[@"inheritsFrom"] isEqual:base]) {
+                [self finishDownloadWithErrorString:localize(@"加载器版本配置无效。", nil)];
                 return;
             }
-        } else {
-            completionBlock();
-            return;
+            [MinecraftResourceUtils processVersion:child inheritsFrom:parent];
         }
+        parent[@"pocketjClientID"] = base;
+        self.metadata = parent;
+        [MinecraftResourceUtils tweakVersionJson:parent];
+        success();
+    };
+    NSDictionary *remote = [requested isEqual:base] && version[@"url"] ? version : nil;
+    if (!remote && ![NSFileManager.defaultManager fileExistsAtPath:path] && !self.coreOnly) {
+        remote = (id)[MinecraftResourceUtils findVersion:base inList:[MinecraftResourceDownloadTask versionManifest][@"versions"]];
     }
-
-    versionStr = version[@"id"];
-    NSString *url = version[@"url"];
-    NSString *sha = url.stringByDeletingLastPathComponent.lastPathComponent;
-    NSUInteger size = [version[@"size"] unsignedLongLongValue];
-
-    NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:nil toPath:path success:completionBlock];
-    [task resume];
+    if (self.coreOnly || !remote[@"url"]) { assemble(); return; }
+    NSString *url = remote[@"url"];
+    [self createDownloadTask:url size:[remote[@"size"] unsignedLongLongValue]
+        sha:remote[@"sha1"] ?: url.stringByDeletingLastPathComponent.lastPathComponent altName:nil toPath:path success:assemble];
 }
 
 #pragma mark - Minecraft installation
@@ -269,16 +342,20 @@
         success();
         return;
     }
+    if (![assetIndex isKindOfClass:NSDictionary.class] || ![PJLaunchCoordinator validIdentifier:assetIndex[@"id"]]) {
+        [self finishDownloadWithErrorString:localize(@"资源索引标识无效。", nil)];
+        return;
+    }
     NSString *name = [NSString stringWithFormat:@"assets/indexes/%@.json", assetIndex[@"id"]];
-    NSString *path = [@(PocketJGetEnv("POCKETJ_GAME_DIR")) stringByAppendingPathComponent:name];
+    NSString *path = [self.gameRoot stringByAppendingPathComponent:name];
     NSString *url = assetIndex[@"url"];
-    NSString *sha = url.stringByDeletingLastPathComponent.lastPathComponent;
+    NSString *sha = assetIndex[@"sha1"] ?: url.stringByDeletingLastPathComponent.lastPathComponent;
     NSUInteger size = [assetIndex[@"size"] unsignedLongLongValue];
     NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:name toPath:path success:^{
         NSDictionary *index = parseJSONFromFile(path);
         if (!index || index[@"NSErrorObject"] || ![index[@"objects"] isKindOfClass:NSDictionary.class]) {
             [self finishDownloadWithErrorString:[NSString stringWithFormat:
-                localize(@"资源索引 %@ 无法读取。请开启完整性检查后重试。", nil), name]];
+                localize(@"资源索引 %@ 无法读取。请修复实例后重试。", nil), name]];
             return;
         }
         self.metadata[@"assetIndexObj"] = index;
@@ -318,14 +395,21 @@
             }
         }
 
-        NSString *path = [NSString stringWithFormat:@"%s/libraries/%@", PocketJGetEnv("POCKETJ_GAME_DIR"), artifact[@"path"]];
+        if ([library[@"skip"] boolValue]) continue;
+        NSString *relative = artifact[@"path"];
+        NSString *clientID = self.metadata[@"pocketjClientID"];
+        BOOL client = library == [self.metadata[@"libraries"] lastObject];
+        if (!client && (![relative isKindOfClass:NSString.class] || !relative.length || relative.isAbsolutePath ||
+            [relative.pathComponents containsObject:@".."] || [relative containsString:@"\\"])) {
+            [self finishDownloadWithErrorString:localize(@"运行库路径无效。", nil)];
+            return nil;
+        }
+        NSString *path = [self.gameRoot stringByAppendingPathComponent:client
+            ? [NSString stringWithFormat:@"versions/%1$@/%1$@.jar", clientID]
+            : [@"libraries" stringByAppendingPathComponent:relative]];
         NSString *sha = artifact[@"sha1"];
         NSUInteger size = [artifact[@"size"] unsignedLongLongValue];
         NSString *url = artifact[@"url"];
-        if ([library[@"skip"] boolValue]) {
-            NSLog(@"[MDCL] Skipped library %@", name);
-            continue;
-        }
 
         NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:name toPath:path success:nil];
         if (task) {
@@ -345,15 +429,21 @@
     }
     for (NSString *name in assets[@"objects"]) {
         NSDictionary *object = assets[@"objects"][name];
-        NSString *hash = object[@"hash"];
+        NSString *hash = [object isKindOfClass:NSDictionary.class] ? object[@"hash"] : nil;
+        if (![hash isKindOfClass:NSString.class] || hash.length != 40 || [hash rangeOfCharacterFromSet:
+            [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet].location != NSNotFound ||
+            [name.pathComponents containsObject:@".."] || name.isAbsolutePath) {
+            [self finishDownloadWithErrorString:localize(@"资源索引包含无效的路径或哈希。", nil)];
+            return nil;
+        }
         NSString *pathname = [NSString stringWithFormat:@"%@/%@", [hash substringToIndex:2], hash];
         NSUInteger size = [object[@"size"] unsignedLongLongValue];
 
         NSString *path;
         if ([assets[@"map_to_resources"] boolValue]) {
-            path = [NSString stringWithFormat:@"%s/resources/%@", PocketJGetEnv("POCKETJ_GAME_DIR"), name];
+            path = [NSString stringWithFormat:@"%s/resources/%@", self.gameRoot.UTF8String, name];
         } else {
-            path = [NSString stringWithFormat:@"%s/assets/objects/%@", PocketJGetEnv("POCKETJ_GAME_DIR"), pathname];
+            path = [NSString stringWithFormat:@"%s/assets/objects/%@", self.gameRoot.UTF8String, pathname];
         }
 
         /* Special case for 1.19+
@@ -361,7 +451,6 @@
          * However, if an IOException occurs, it won't try to set.
          * We skip downloading the icon file to workaround this. */
         if ([name hasSuffix:@"/minecraft.icns"]) {
-            [NSFileManager.defaultManager removeItemAtPath:path error:nil];
             continue;
         }
 
@@ -383,61 +472,31 @@
         NSArray *assetTasks = [self downloadClientAssets];
         if (!assetTasks || self.progress.cancelled) return;
 
-        if (self.downloadPlanReady) self.downloadPlanReady(self.fileList.count > 0);
+        void (^plan)(BOOL) = self.downloadPlanReady;
+        if (plan) plan(self.fileList.count > 0);
 
-        // The sentinel holds launch until both queues have been assembled.
-        self.progress.totalUnitCount--;
-        self.textProgress.totalUnitCount--;
-        if (self.progress.totalUnitCount == 0) {
-            self.progress.totalUnitCount = 1;
-            self.progress.completedUnitCount = 1;
-            self.textProgress.totalUnitCount = 1;
-            self.textProgress.completedUnitCount = 1;
-        } else {
-            [libTasks makeObjectsPerformSelector:@selector(resume)];
-            [assetTasks makeObjectsPerformSelector:@selector(resume)];
-        }
         [self.metadata removeObjectForKey:@"assetIndexObj"];
+        [self finishPackageRegistration];
     }];
 }
 
 - (void)downloadVersion:(NSDictionary *)version {
     [self prepareForDownload];
-    // A new batch starts with an empty list, so the state of an earlier
-    // installation is not mixed into this one.
-    [PocketJDownloadManager.shared registerRequests:@[]];
-    if (!getPrefBool(@"general.check_sha") && !self.forceIntegrityCheck) {
-        NSString *versionId = version[@"id"];
-        if ([versionId isEqualToString:@"latest-release"]) {
-            versionId = getPrefObject(@"internal.latest_version.release");
-        } else if ([versionId isEqualToString:@"latest-snapshot"]) {
-            versionId = getPrefObject(@"internal.latest_version.snapshot");
-        }
-
-        NSString *path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json",
-            PocketJGetEnv("POCKETJ_GAME_DIR"), versionId];
-        NSMutableDictionary *local = parseJSONFromFile(path);
-        NSString *parentId = local[@"inheritsFrom"];
-        if (parentId.length) {
-            NSString *parentPath = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json",
-                PocketJGetEnv("POCKETJ_GAME_DIR"), parentId];
-            NSMutableDictionary *parent = parseJSONFromFile(parentPath);
-            if (parent && !parent[@"NSErrorObject"]) {
-                [MinecraftResourceUtils processVersion:local inheritsFrom:parent];
-                local = parent;
-            } else {
-                local = nil;
-            }
-        }
-        if (local && !local[@"NSErrorObject"]) {
-            self.metadata = local;
-            [MinecraftResourceUtils tweakVersionJson:self.metadata];
-            [self queueVersionResources];
-            return;
-        }
-    }
+    if (self.stopped) return;
     [self downloadVersionMetadata:version success:^{
-        [self queueVersionResources];
+        if (self.coreOnly) {
+            NSDictionary *client = self.metadata[@"downloads"][@"client"];
+            NSString *base = self.metadata[@"pocketjClientID"];
+            NSString *path = [self.gameRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"versions/%1$@/%1$@.jar", base]];
+            if (![ModpackUtils isValidHexHash:client[@"sha1"] expectedLength:40]) {
+                [self finishDownloadWithErrorString:localize(@"缺少客户端校验值，已保留原文件。", nil)];
+                return;
+            }
+            [self createDownloadTask:client[@"url"] size:[client[@"size"] unsignedLongLongValue] sha:client[@"sha1"] altName:nil toPath:path];
+            [self finishPackageRegistration];
+        } else {
+            [self queueVersionResources];
+        }
     }];
 }
 
@@ -445,43 +504,29 @@
 
 - (void)downloadModpackFromAPI:(ModpackAPI *)api detail:(NSDictionary *)modDetail atIndex:(NSUInteger)selectedVersion {
     [self prepareForDownload];
-    self.forceIntegrityCheck=YES;
+    if (self.stopped) return;
 
-    NSString *url = modDetail[@"versionUrls"][selectedVersion];
-    NSUInteger size = [modDetail[@"versionSizes"][selectedVersion] unsignedLongLongValue];
-    NSString *sha = modDetail[@"versionHashes"][selectedVersion];
-    NSString *name = [[modDetail[@"title"] lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    name = [name stringByReplacingOccurrencesOfString:@" " withString:@"_"];
-    NSString *cacheRoot = [@(PocketJGetEnv("POCKETJ_GAME_DIR"))
+    id (^field)(NSString *) = ^id(NSString *key) {
+        NSArray *list = modDetail[key];
+        return [list isKindOfClass:NSArray.class] && selectedVersion < list.count ? list[selectedVersion] : nil;
+    };
+    NSString *url = field(@"versionUrls");
+    if (![url isKindOfClass:NSString.class] || !url.length) {
+        [self finishDownloadWithErrorString:localize(@"整合包缺少下载地址。", nil)];
+        return;
+    }
+    NSUInteger size = [field(@"versionSizes") respondsToSelector:@selector(unsignedLongLongValue)] ? [field(@"versionSizes") unsignedLongLongValue] : 0;
+    NSString *sha = [field(@"versionHashes") isKindOfClass:NSString.class] ? field(@"versionHashes") : nil;
+    NSString *sha512 = [field(@"versionSha512s") isKindOfClass:NSString.class] ? field(@"versionSha512s") : nil;
+    NSString *cacheRoot = [self.gameRoot
         stringByAppendingPathComponent:@".pocketj-cache/modpacks"];
     NSData *identity=[url dataUsingEncoding:NSUTF8StringEncoding]; unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(identity.bytes,(CC_LONG)identity.length,digest);
     NSMutableString *packageID=[NSMutableString string]; for (NSUInteger i=0;i<sizeof(digest);i++) [packageID appendFormat:@"%02x",digest[i]];
     NSString *packagePath = [cacheRoot stringByAppendingPathComponent:[packageID stringByAppendingPathExtension:@"zip"]];
 
-    NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:nil toPath:packagePath success:^{
+    NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:nil toPath:packagePath candidates:nil sha512:sha512 success:^{
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSString *relative = PLProfiles.current.selectedProfile[@"gameDir"] ?: @"";
-        if ([relative hasPrefix:@"./"]) relative = [relative substringFromIndex:2];
-        NSString *path = relative.length
-            ? [@(PocketJGetEnv("POCKETJ_GAME_DIR")) stringByAppendingPathComponent:relative]
-            : [NSString stringWithFormat:@"%s/custom_gamedir/%@", PocketJGetEnv("POCKETJ_GAME_DIR"), name];
-        [api downloader:self submitDownloadTasksFromPackage:packagePath toPath:path];
-
-        // The download plan starts with one sentinel unit so that the package
-        // download cannot finish the whole operation before its contents have
-        // been inspected. Once every dependency has been queued, remove that
-        // sentinel. The progress can now finish naturally when the remaining
-        // files complete (or immediately when all files were reused).
-        @synchronized (self) {
-            self.progress.totalUnitCount = MAX(0, self.progress.totalUnitCount - 1);
-            self.textProgress.totalUnitCount = self.progress.totalUnitCount;
-            if (self.progress.totalUnitCount == 0) {
-                self.progress.totalUnitCount = 1;
-                self.progress.completedUnitCount = 1;
-                self.textProgress.totalUnitCount = 1;
-                self.textProgress.completedUnitCount = 1;
-            }
-        }
+            if (!self.progress.cancelled) [api downloader:self submitDownloadTasksFromPackage:packagePath toPath:self.gameRoot];
         });
     }];
     [task resume];
@@ -490,14 +535,10 @@
 #pragma mark - Utilities
 
 - (void)installLocalModpackFromAPI:(ModpackAPI *)api package:(NSString *)package {
-    [self prepareForDownload]; self.forceIntegrityCheck=YES;
-    [api downloader:self submitDownloadTasksFromPackage:package toPath:@(PocketJGetEnv("POCKETJ_GAME_DIR"))];
-    @synchronized (self) {
-        if (self.progress.cancelled) return;
-        self.progress.totalUnitCount=MAX(0,self.progress.totalUnitCount-1);
-        self.textProgress.totalUnitCount=self.progress.totalUnitCount;
-        if (!self.progress.totalUnitCount) { self.progress.totalUnitCount=1; self.progress.completedUnitCount=1; self.textProgress.totalUnitCount=1; self.textProgress.completedUnitCount=1; }
-    }
+    [self prepareForDownload];
+    if (self.stopped) return;
+    [api downloader:self submitDownloadTasksFromPackage:package toPath:self.gameRoot];
+
 }
 
 - (void)prepareForDownload {
@@ -506,7 +547,7 @@
     self.textProgress = [NSProgress new];
     self.textProgress.kind = NSProgressKindFile;
     self.textProgress.fileOperationKind = NSProgressFileOperationKindDownloading;
-    self.textProgress.totalUnitCount = -1;
+    self.textProgress.totalUnitCount = 1;
     self.textProgress.pausable = YES;
 
     self.progress = [NSProgress new];
@@ -527,57 +568,52 @@
     }
 }
 
-- (void)cancel {
-    [self.progress cancel];
-    [self.textProgress cancel];
-    [PocketJDownloadManager.shared cancel];
-    [self.manager invalidateSessionCancelingTasks:YES resetSession:YES];
+- (void)clearCallbacks {
+    self.stageCompletion = nil;
+    self.batchCompletion = nil;
+    self.downloadPlanReady = nil;
+    self.handleError = nil;
+    @synchronized (self) {
+        for (PJDownloadRequest *request in self.requestsByName.allValues) {
+            request.completion = nil;
+            request.progress = nil;
+        }
+        [self.requestsByName removeAllObjects];
+    }
 }
 
-- (void)setNetworkTasksSuspended:(BOOL)suspended {
-    // The transfers belong to the shared download manager, so the pause has
-    // to reach it. The session of this task is kept for the requests that
-    // still use it.
-    if (suspended) {
-        [PocketJDownloadManager.shared pause];
-    } else {
-        [PocketJDownloadManager.shared resume];
-    }
-    [self.manager.session
-        getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
-            for (NSURLSessionTask *task in tasks) {
-                if (suspended) {
-                    [task suspend];
-                } else {
-                    [task resume];
-                }
-            }
-        }];
+- (void)cancel {
+    @synchronized (self) { self.stopped = YES; }
+    [self.progress cancel];
+    [self.textProgress cancel];
+    [self clearCallbacks];
+    [PocketJDownloadManager.shared cancel];
 }
 
 - (void)pause {
-    [self setNetworkTasksSuspended:YES];
+    [PocketJDownloadManager.shared pause];
     [self.progress pause];
     [self.textProgress pause];
 }
 
 - (void)resume {
-    [self setNetworkTasksSuspended:NO];
+    [PocketJDownloadManager.shared resume];
     [self.progress resume];
     [self.textProgress resume];
 }
 
 - (void)finishDownloadWithErrorString:(NSString *)error {
     @synchronized (self) {
-        if (self.terminalFailureDelivered) return;
+        if (self.stopped || self.terminalFailureDelivered) return;
         self.terminalFailureDelivered = YES;
     }
     [self.progress cancel];
     // The batch is over, so the shared manager stops as well.
     [PocketJDownloadManager.shared cancel];
-    [self.manager invalidateSessionCancelingTasks:YES resetSession:YES];
-    showDialog(localize(@"Error", nil), error);
-    if (self.handleError) self.handleError();
+    dispatch_async(dispatch_get_main_queue(), ^{ showDialog(localize(@"安装失败", nil), error); });
+    dispatch_block_t failure = self.handleError;
+    if (failure) failure();
+    [self clearCallbacks];
 }
 
 - (void)finishDownloadWithError:(NSError *)error file:(NSString *)file {
@@ -598,58 +634,11 @@
         BaseAuthenticator.current != nil &&
         [BaseAuthenticator.current.authData[@"username"] length] > 0;
     if (!accessible) {
-        [self.progress cancel];
         if (show) {
             [self finishDownloadWithErrorString:localize(@"请先选择一个本地账户或 Microsoft 账户。", nil)];
         }
     }
     return accessible;
-}
-
-// Check SHA of the file
-- (BOOL)checkSHAIgnorePref:(NSString *)sha forFile:(NSString *)path altName:(NSString *)altName logSuccess:(BOOL)logSuccess {
-    if (sha.length == 0) {
-        // When sha = skip, only check for file existence
-        BOOL existence = [NSFileManager.defaultManager fileExistsAtPath:path];
-        if (existence) {
-            NSLog(@"[MCDL] Warning: couldn't find SHA for %@, have to assume it's good.", path);
-        }
-        return existence;
-    }
-
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (data == nil) {
-        NSLog(@"[MCDL] SHA1 checker: file doesn't exist: %@", altName ? altName : path.lastPathComponent);
-        return NO;
-    }
-
-    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1(data.bytes, (CC_LONG)data.length, digest);
-    NSMutableString *localSHA = [NSMutableString stringWithCapacity:CC_SHA1_DIGEST_LENGTH * 2];
-    for(int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) {
-        [localSHA appendFormat:@"%02x", digest[i]];
-    }
-
-    BOOL check = [sha isEqualToString:localSHA];
-    if (!check || (getPrefBool(@"general.debug_logging") && logSuccess)) {
-        NSLog(@"[MCDL] SHA1 %@ for %@%@",
-          (check ? @"passed" : @"failed"), 
-          (altName ? altName : path.lastPathComponent),
-          (check ? @"" : [NSString stringWithFormat:@" (expected: %@, got: %@)", sha, localSHA]));
-    }
-    return check;
-}
-
-- (BOOL)checkSHA:(NSString *)sha forFile:(NSString *)path altName:(NSString *)altName logSuccess:(BOOL)logSuccess {
-    if (getPrefBool(@"general.check_sha") || self.forceIntegrityCheck) {
-        return [self checkSHAIgnorePref:sha forFile:path altName:altName logSuccess:logSuccess];
-    } else {
-        return [NSFileManager.defaultManager fileExistsAtPath:path];
-    }
-}
-
-- (BOOL)checkSHA:(NSString *)sha forFile:(NSString *)path altName:(NSString *)altName {
-    return [self checkSHA:sha forFile:path altName:altName logSuccess:altName==nil];
 }
 
 @end

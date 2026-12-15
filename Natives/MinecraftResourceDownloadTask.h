@@ -3,19 +3,25 @@
 @class ModpackAPI;
 
 @interface MinecraftResourceDownloadTask : NSObject
++ (NSDictionary *)versionManifest;
++ (NSArray<NSString *> *)auditMetadata:(NSDictionary *)metadata root:(NSString *)root;
+@property(nonatomic) BOOL maintenance, coreOnly;
 @property NSProgress *progress, *textProgress;
 @property NSMutableArray *fileList, *progressList;
 @property NSMutableDictionary* metadata;
-@property(nonatomic, copy) void(^handleError)(void);
-/// A newly-created instance must resolve and verify its version files once,
-/// even when the user's normal launch-time integrity check is disabled.
-@property(nonatomic) BOOL forceIntegrityCheck;
+@property(atomic, copy) void(^handleError)(void);
+@property(nonatomic, readonly, copy) NSString *gameRoot, *profileName;
+@property(nonatomic, readonly) NSMutableDictionary *targetProfile;
+@property(atomic, copy) dispatch_block_t stageCompletion;
+@property(nonatomic, readonly) BOOL installingPackage;
+- (void)finishPackageRegistration;
+- (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)name toPath:(NSString *)path candidates:(NSArray<NSString *> *)urls sha512:(NSString *)sha512 success:(dispatch_block_t)success;
 /// Called after the original downloader has checked local metadata, client,
 /// libraries and assets and knows whether any file must be downloaded.
-@property(nonatomic, copy) void(^downloadPlanReady)(BOOL needsDownload);
+@property(atomic, copy) void(^downloadPlanReady)(BOOL needsDownload);
 /// Called when every registered file of the batch finished. The overrides of
 /// a modpack have to be written after this, never before.
-@property(nonatomic, copy, nullable) void(^batchCompletion)(void);
+@property(atomic, copy) void(^batchCompletion)(void);
 
 - (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path;
 - (void)finishDownloadWithErrorString:(NSString *)error;
