@@ -20,6 +20,10 @@
 #import "installer/FabricInstallViewController.h"
 #import "installer/ForgeInstallViewController.h"
 #import "installer/ModpackInstallViewController.h"
+#import "Core/PJComponentResolver.h"
+#import "Core/PJInstanceManager.h"
+#import "PJInstanceCopyViewController.h"
+#import "PJInstanceVariantsViewController.h"
 #import "PocketJArchiveService.h"
 #import "PocketJDownloadManager.h"
 #import "PocketJInstanceLayout.h"
@@ -67,6 +71,16 @@ NSNotificationName const LauncherOpenModManagerNotification =
                 image:[UIImage pj_symbolNamed:@"plus.rectangle.on.folder"]
                 identifier:nil handler:^(UIAction *action) {
                     [self actionCreateUnifiedInstance];
+                }],
+            [UIAction actionWithTitle:localize(@"使用已安装核心", nil)
+                image:[UIImage pj_symbolNamed:@"cpu"]
+                identifier:nil handler:^(UIAction *action) {
+                    [self actionCreateFromInstalledCore];
+                }],
+            [UIAction actionWithTitle:localize(@"复制现有实例", nil)
+                image:[UIImage pj_symbolNamed:@"doc.on.doc"]
+                identifier:nil handler:^(UIAction *action) {
+                    [self actionCopyExistingInstance];
                 }],
             [UIAction actionWithTitle:localize(@"导入压缩包", nil)
                 image:[UIImage pj_symbolNamed:@"square.and.arrow.down"]
@@ -899,6 +913,176 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self presentNavigatedViewController:vc];
 }
 
+- (void)actionCreateFromInstalledCore {
+    PJInstanceManager *manager = [PJInstanceManager defaultManager];
+    NSArray<PJInstalledCoreInfo *> *cores = [manager availableInstalledCores];
+    if (!cores.count) {
+        showDialog(localize(@"暂无已安装核心", nil),
+                   localize(@"当前还没有可复用的已安装 Minecraft 核心，请先新建实例下载一个游戏版本。", nil));
+        return;
+    }
+
+    UIAlertController *coreSheet = [UIAlertController
+        alertControllerWithTitle:localize(@"使用已安装核心", nil)
+        message:localize(@"选择已安装的游戏核心，无需重新下载客户端与共享资源。", nil)
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    coreSheet.popoverPresentationController.barButtonItem = self.createButtonItem;
+
+    for (PJInstalledCoreInfo *core in cores) {
+        NSString *title = [NSString stringWithFormat:localize(@"Minecraft %@ · 已安装 · 无需重新下载", nil),
+                           core.minecraftVersion];
+        [coreSheet addAction:[UIAlertAction actionWithTitle:title
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction *action) {
+            [self chooseLoaderForInstalledCore:core];
+        }]];
+    }
+    [coreSheet addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+    [self presentViewController:coreSheet animated:YES completion:nil];
+}
+
+- (void)chooseLoaderForInstalledCore:(PJInstalledCoreInfo *)core {
+    UIAlertController *loaderSheet = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"Minecraft %@", core.minecraftVersion]
+        message:localize(@"仅显示此 Minecraft 版本支持的加载器。", nil)
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    loaderSheet.popoverPresentationController.barButtonItem = self.createButtonItem;
+
+    for (NSString *loader in core.supportedLoaders) {
+        NSString *display = [PJComponentResolver displayNameForLoader:loader];
+        [loaderSheet addAction:[UIAlertAction actionWithTitle:display
+                                                        style:UIAlertActionStyleDefault
+                                                      handler:^(UIAlertAction *action) {
+            [self promptNewInstanceForCore:core.minecraftVersion loader:loader];
+        }]];
+    }
+    [loaderSheet addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
+                                                    style:UIAlertActionStyleCancel
+                                                  handler:nil]];
+    [self presentViewController:loaderSheet animated:YES completion:nil];
+}
+
+- (void)promptNewInstanceForCore:(NSString *)minecraftVersion loader:(NSString *)loader {
+    PJInstanceManager *manager = [PJInstanceManager defaultManager];
+    NSString *loaderDisplay = [PJComponentResolver displayNameForLoader:loader];
+    NSString *preferred = [NSString stringWithFormat:@"%@ %@", minecraftVersion, loaderDisplay];
+    NSString *suggested = [manager availableInstanceNameFromPreferredName:preferred];
+
+    UIAlertController *prompt = [UIAlertController
+        alertControllerWithTitle:localize(@"从现有核心创建实例", nil)
+        message:[NSString stringWithFormat:localize(@"Minecraft %@（%@）· 复用共享核心，无需重复下载。", nil),
+                 minecraftVersion, loaderDisplay]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = suggested;
+        field.placeholder = localize(@"实例名称", nil);
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    if (![loader isEqualToString:@"vanilla"]) {
+        [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = localize(@"可选：指定加载器版本号（留空稍后选择）", nil);
+            field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+        }];
+    }
+    [prompt addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
+                                               style:UIAlertActionStyleCancel
+                                             handler:nil]];
+    [prompt addAction:[UIAlertAction actionWithTitle:localize(@"创建", nil)
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+        NSString *name = [prompt.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *loaderVersion = prompt.textFields.count > 1
+            ? [prompt.textFields[1].text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+            : @"";
+        NSError *error = nil;
+        BOOL reused = NO;
+        PJInstanceSnapshot *created = [manager createInstanceNamed:name
+                                                 fromInstalledCore:minecraftVersion
+                                                            loader:loader
+                                                     loaderVersion:loaderVersion
+                                                        reusedCore:&reused
+                                                             error:&error];
+        if (!created || error) {
+            showDialog(localize(@"无法创建实例", nil), error.localizedDescription);
+            return;
+        }
+        [self activateInstanceNamed:created.instanceName];
+        [self reloadInstanceNames];
+        [self.tableView reloadData];
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:@"LauncherProfilesDidChangeNotification"
+                          object:nil];
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+
+- (void)actionCopyExistingInstance {
+    [self reloadInstanceNames];
+    if (!self.instanceNames.count) {
+        showDialog(localize(@"暂无可复制的实例", nil),
+                   localize(@"请先创建或导入至少一个实例。", nil));
+        return;
+    }
+    if (self.instanceNames.count == 1) {
+        [self presentCopySheetForInstanceNamed:self.instanceNames.firstObject];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:localize(@"选择要复制的实例", nil)
+        message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    sheet.popoverPresentationController.barButtonItem = self.createButtonItem;
+    for (NSString *name in self.instanceNames) {
+        [sheet addAction:[UIAlertAction actionWithTitle:name
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [self presentCopySheetForInstanceNamed:name];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentCopySheetForInstanceNamed:(NSString *)name {
+    PJInstanceManager *manager = [PJInstanceManager defaultManager];
+    PJInstanceSnapshot *snapshot = [manager captureSnapshotForInstanceNamed:name];
+    if (!snapshot) {
+        showDialog(localize(@"无法读取实例", nil), localize(@"未找到源实例目录。", nil));
+        return;
+    }
+    PJInstanceCopyViewController *vc = [[PJInstanceCopyViewController alloc]
+        initWithSourceSnapshot:snapshot instanceManager:manager];
+    __weak typeof(self) weakSelf = self;
+    vc.didFinishCopying = ^(NSString *createdName) {
+        [weakSelf reloadInstanceNames];
+        [weakSelf.tableView reloadData];
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:@"LauncherProfilesDidChangeNotification"
+                          object:nil];
+        showDialog(localize(@"实例已复制", nil),
+                   [NSString stringWithFormat:localize(@"已创建副本“%@”，共享核心未重复下载。", nil), createdName]);
+    };
+    [self presentNavigatedViewController:vc];
+}
+
+- (void)presentVariantsForInstanceNamed:(NSString *)name {
+    NSString *path = [self.instancesRoot stringByAppendingPathComponent:name];
+    PJInstanceVariantsViewController *vc = [[PJInstanceVariantsViewController alloc]
+        initWithInstanceName:name instancePath:path];
+    __weak typeof(self) weakSelf = self;
+    vc.didChangeActiveVariant = ^{
+        [weakSelf reloadInstanceNames];
+        [weakSelf.tableView reloadData];
+    };
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
 - (void)actionEditProfile:(NSDictionary *)profile {
     LauncherProfileEditorViewController *vc = [LauncherProfileEditorViewController new];
     vc.instanceName = getPrefObject(@"general.game_directory") ?: @"default";
@@ -1025,13 +1209,20 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     BOOL current =
         [name isEqualToString:getPrefObject(@"general.game_directory")];
 
+    NSString *instancePath = [self.instancesRoot stringByAppendingPathComponent:name];
+    NSArray<PJRuntimeVariant *> *variants = [[PJInstanceManager defaultManager] variantsForInstanceAtPath:instancePath];
     cell.imageView.image = [UIImage pj_symbolNamed:
         current ? @"folder.fill" : @"folder"];
     cell.textLabel.text = name;
-    cell.detailTextLabel.text = version.length
-        ? [NSString stringWithFormat:@"%@ · %@",
-            [self loaderNameForProfile:profile], version]
-        : localize(@"尚未配置 Minecraft 版本", nil);
+    if (version.length) {
+        NSString *baseDetail = [NSString stringWithFormat:@"%@ · %@",
+            [self loaderNameForProfile:profile], version];
+        cell.detailTextLabel.text = variants.count > 1
+            ? [NSString stringWithFormat:localize(@"%@ · %lu 个运行配置", nil), baseDetail, (unsigned long)variants.count]
+            : baseDetail;
+    } else {
+        cell.detailTextLabel.text = localize(@"尚未配置 Minecraft 版本", nil);
+    }
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 }
 
@@ -1075,11 +1266,21 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             [self presentModManagerForInstanceNamed:name];
         }]];
+    [actions addAction:[UIAlertAction actionWithTitle:localize(@"切换加载器 / 管理组件", nil)
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self presentVariantsForInstanceNamed:name];
+        }]];
+    [actions addAction:[UIAlertAction actionWithTitle:localize(@"复制实例", nil)
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self presentCopySheetForInstanceNamed:name];
+        }]];
     [actions addAction:[UIAlertAction actionWithTitle:localize(@"资源与世界存档", nil)
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             NSString *path = [self.instancesRoot stringByAppendingPathComponent:name];
+            PJRuntimeVariant *activeVariant = [[PJInstanceManager defaultManager] activeVariantForInstanceAtPath:path];
+            NSString *gameDir = activeVariant ? [activeVariant resolvedGameDirectoryInInstancePath:path] : path;
             PocketJResourceLibraryViewController *resources =
-                [[PocketJResourceLibraryViewController alloc] initWithInstanceName:name instancePath:path];
+                [[PocketJResourceLibraryViewController alloc] initWithInstanceName:name instancePath:gameDir];
             [self.navigationController pushViewController:resources animated:YES];
         }]];
     [actions addAction:[UIAlertAction actionWithTitle:localize(@"编辑实例", nil)
@@ -1133,9 +1334,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
     UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
     NSString *instanceName = self.instanceNames[indexPath.row];
-    NSString *message = [NSString stringWithFormat:
-        localize(@"将永久删除实例“%@”及其中的存档、模组、资源包和游戏配置。此操作无法撤销。", nil),
-        instanceName];
+    NSString *deletePath = [self.instancesRoot stringByAppendingPathComponent:instanceName];
+    PJInstanceManager *instanceManager = [PJInstanceManager defaultManager];
+    PJInstanceDeletionScope *scope = [instanceManager deletionScopeForInstanceAtPath:deletePath];
+    NSString *message = scope.humanReadableSummary.length
+        ? scope.humanReadableSummary
+        : [NSString stringWithFormat:
+            localize(@"将永久删除实例“%@”及其中的存档、模组、资源包和游戏配置。共享核心不会被删除。此操作无法撤销。", nil),
+            instanceName];
     UIAlertController *confirmAlert = [UIAlertController
         alertControllerWithTitle:localize(@"确认删除实例？", nil)
         message:message
@@ -1157,10 +1363,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             }
             if (fallback) [self activateInstanceNamed:fallback];
         }
-        NSString *path =
-            [self.instancesRoot stringByAppendingPathComponent:instanceName];
         NSError *error = nil;
-        if (![NSFileManager.defaultManager removeItemAtPath:path error:&error]) {
+        if (![instanceManager deleteInstanceAtPath:deletePath error:&error]) {
             showDialog(localize(@"无法删除实例", nil), error.localizedDescription);
             return;
         }
@@ -1230,8 +1434,10 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     NSString *path = [self.instancesRoot
         stringByAppendingPathComponent:instanceName];
+    PJRuntimeVariant *activeVariant = [[PJInstanceManager defaultManager] activeVariantForInstanceAtPath:path];
+    NSString *targetPath = activeVariant ? [activeVariant resolvedGameDirectoryInInstancePath:path] : path;
     ModManagerViewController *controller = [[ModManagerViewController alloc]
-        initWithInstanceName:instanceName instancePath:path];
+        initWithInstanceName:instanceName instancePath:targetPath];
     [self.navigationController pushViewController:controller animated:YES];
 }
 

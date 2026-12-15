@@ -4,6 +4,8 @@
 #import "installer/FabricUtils.h"
 #import "LauncherPreferences.h"
 #import "LauncherProfileEditorViewController.h"
+#import "Core/PJComponentResolver.h"
+#import "Core/PJInstanceManager.h"
 #import "PocketJCompatPreflight.h"
 #import "PocketJInstanceLayout.h"
 #import "MinecraftResourceUtils.h"
@@ -239,6 +241,15 @@
               @"customClass": PickTextField.class
         }];
     }
+    NSArray<NSString *> *supportedLoaderKeys = [PJComponentResolver supportedLoadersForMinecraftVersion:minecraftVersion ?: @""];
+    NSMutableArray<NSString *> *supportedLoaderTitles = [NSMutableArray arrayWithCapacity:supportedLoaderKeys.count];
+    for (NSString *loaderKey in supportedLoaderKeys) {
+        if ([loaderKey isEqualToString:@"vanilla"]) {
+            [supportedLoaderTitles addObject:localize(@"Vanilla（无模组加载器）", nil)];
+        } else {
+            [supportedLoaderTitles addObject:[PJComponentResolver displayNameForLoader:loaderKey]];
+        }
+    }
     NSMutableArray *loaderItems = [NSMutableArray arrayWithArray:@[
         @{@"key": @"loader_header"},
         @{
@@ -246,11 +257,8 @@
         @"icon": @"shippingbox",
         @"title": @"模组加载器",
         @"type": self.typePickField,
-        @"pickKeys": @[@"vanilla", @"fabric", @"forge", @"neoforge", @"quilt"],
-        @"pickList": @[
-            localize(@"Vanilla（无模组加载器）", nil),
-            @"Fabric", @"Forge", @"NeoForge", @"Quilt"
-        ],
+        @"pickKeys": supportedLoaderKeys,
+        @"pickList": supportedLoaderTitles,
         },
         (self.loaderVersionItem = @{
             @"key": @"pocketjLoaderVersion",
@@ -646,6 +654,7 @@
                                                            declaredInManifest:nil
                                                                pinnedVersion:self.profile[@"pocketjLwjglVersion"]];
     }
+    [PLProfiles.current ensureInstanceUUID];
     [PLProfiles.current save];
     // Keep the Prism metadata of the instance in sync with the profile, so the
     // components always describe the instance that is about to be launched.
@@ -663,9 +672,9 @@
     // tab shell presents this editor from a regular navigation controller.
 }
 
-/// Write `instance.cfg` and `mmc-pack.json` for the edited instance.
+/// Write `instance.cfg`, `mmc-pack.json`, and isolated variant metadata for the edited instance.
 - (void)writeInstanceMetadata {
-    NSString *name = self.profile[@"name"];
+    NSString *name = self.instanceName.length ? self.instanceName : self.profile[@"name"];
     if (!name.length) return;
     NSString *instancePath = [PocketJInstanceLayout instanceRootForName:name];
     NSFileManager *manager = NSFileManager.defaultManager;
@@ -677,12 +686,39 @@
     }
     NSString *minecraftVersion = self.profile[@"pocketjMinecraftVersion"];
     if (!minecraftVersion.length) minecraftVersion = self.profile[@"lastVersionId"];
+    NSString *selectedLoader = self.profile[@"pocketjLoader"] ?: @"vanilla";
+    NSString *selectedLoaderVersion = self.profile[@"pocketjLoaderVersion"] ?: @"";
     [PocketJInstanceLayout writeMetadataInInstance:instancePath
                                               name:name
                                   minecraftVersion:minecraftVersion ?: @""
-                                           loader:self.profile[@"pocketjLoader"] ?: @"vanilla"
-                                    loaderVersion:self.profile[@"pocketjLoaderVersion"] ?: @""
+                                           loader:selectedLoader
+                                    loaderVersion:selectedLoaderVersion
                                             error:nil];
+
+    // If an existing instance switched loaders inside the editor, isolate the new
+    // loader in its own runtime variant so the previous loader's mods stay intact.
+    BOOL loaderChanged = !self.creatingNewInstance &&
+        self.originalLoader.length > 0 &&
+        (![selectedLoader isEqualToString:self.originalLoader] ||
+         ![selectedLoaderVersion isEqualToString:self.originalLoaderVersion ?: @""]);
+    if (loaderChanged) {
+        PJInstanceManager *instanceManager = [PJInstanceManager defaultManager];
+        PJRuntimeVariant *variant = [PJRuntimeVariant variantWithMinecraftVersion:minecraftVersion ?: @""
+                                                                           loader:selectedLoader
+                                                                    loaderVersion:selectedLoaderVersion
+                                                                  relativeGameDir:nil];
+        PJRuntimeVariant *saved = [instanceManager addOrUpdateVariant:variant
+                                                     inInstanceAtPath:instancePath
+                                           allowSharedSavesWithBackup:NO
+                                                                error:NULL];
+        if (saved) {
+            [instanceManager switchInstanceAtPath:instancePath
+                                      toVariantID:saved.variantID
+                                missingComponents:NULL
+                                            error:NULL];
+            [PLProfiles updateCurrent];
+        }
+    }
 }
 
 - (BOOL)isPickFieldAtSection:(NSString *)section key:(NSString *)key {

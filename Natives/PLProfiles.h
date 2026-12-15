@@ -8,10 +8,14 @@
 + (PLProfiles *)current;
 + (void)updateCurrent;
 
-//+ (id)profile:(NSMutableDictionary *)profile resolveKey:(id)key;
++ (id)profile:(NSDictionary *)profile resolveKey:(id)key;
 + (NSString *)resolveKeyForCurrentProfile:(id)key;
 
 - (id)initWithCurrentInstance;
+/// Loads profiles bound strictly to `instancePath` without reading or mutating
+/// global `POCKETJ_GAME_DIR` or `PLProfiles.current`. Non-destructive on init.
+- (instancetype)initWithInstancePath:(NSString *)instancePath;
+
 - (NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSString *> *> *)profiles;
 
 /// The selected profile.
@@ -30,6 +34,20 @@
 - (NSArray<NSString *> *)sortedProfileNames;
 - (NSString *)selectedProfileName;
 - (void)setSelectedProfileName:(NSString *)name;
+
+/// Stable UUID decoupled from the mutable instance folder or display name.
+- (NSString *)instanceUUID;
+/// Ensures a stable UUID exists on `profileDict` (reusing `.pocketj-instance-id`
+/// if present) without saving until requested.
+- (NSString *)ensureInstanceUUID;
+/// Currently active runtime variant identifier declared on the selected profile.
+- (NSString *)activeVariantID;
+
+/// Atomically applies component/variant fields (`pocketjMinecraftVersion`,
+/// `pocketjLoader`, `pocketjLoaderVersion`, `pocketjActiveVariant`,
+/// `lastVersionId`, `gameDir`, `pocketjLoaderInstallPending`, plus optional
+/// `launchOverrides`) to the selected profile while preserving unrelated keys.
+- (BOOL)applyVariantDescriptor:(NSDictionary *)descriptor save:(BOOL)save;
 
 /// Write values into the selected profile and save the file.
 ///
