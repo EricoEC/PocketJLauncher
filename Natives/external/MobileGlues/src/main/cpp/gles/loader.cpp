@@ -80,13 +80,19 @@ void load_libs() {
     gles = open_lib(gles3_lib, gles_override);
     egl = open_lib(egl_lib, egl_override);
 #else
-    gles = (void*)(~(uintptr_t)0);
-    egl = (void*)(~(uintptr_t)0);
+    // RTLD_NEXT depends on dyld's image ordering and can miss ANGLE when
+    // it was loaded earlier or with RTLD_LOCAL. Open the bundled frameworks
+    // directly, rather than resolving our own exported EGL/GL wrappers.
+    constexpr int flags = RTLD_LOCAL | RTLD_NOW | RTLD_FIRST;
+    egl = dlopen("@loader_path/libEGL.framework/libEGL", flags);
+    if (!egl) LOG_V("[MobileGlues] Could not open bundled EGL: %s", dlerror());
+    gles = dlopen("@loader_path/libGLESv2.framework/libGLESv2", flags);
+    if (!gles) LOG_V("[MobileGlues] Could not open bundled GLES: %s", dlerror());
 #endif
 }
 
 void* proc_address(void* lib, const char* name) {
-    return dlsym(lib, name);
+    return lib ? dlsym(lib, name) : nullptr;
 }
 
 void set_hardware() {
@@ -218,7 +224,7 @@ void InitGLESCapabilities() {
     }
 }
 
-void init_target_gles() {
+bool init_target_gles() {
     init_gl_state();
 
     memset(&g_gles_func, 0, sizeof(g_gles_func));
@@ -600,6 +606,12 @@ void init_target_gles() {
 
     //    LOG_D("glBruh() @ 0x%x", GLES.glBruh)
 
+    if (!GLES.glGetString || !GLES.glGetIntegerv || !GLES.glGetStringi ||
+        !GLES.glGetString(GL_VERSION) || !GLES.glGetString(GL_RENDERER)) {
+        LOG_V("[MobileGlues] Required GLES queries unavailable");
+        return false;
+    }
+
     LOG_D("Initializing %s @ hardware", RENDERERNAME)
     set_hardware();
 
@@ -618,4 +630,5 @@ void init_target_gles() {
             g_gles_func.glDrawElementsBaseVertex = nullptr;
         }
     }
+    return true;
 }

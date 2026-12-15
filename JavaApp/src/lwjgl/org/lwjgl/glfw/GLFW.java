@@ -1024,6 +1024,18 @@ public class GLFW
     public static long glfwCreateWindow(int width, int height, CharSequence title, long monitor, long share) {
         // Create an ACTUAL EGL context
         long ptr = nglfwCreateContext(share);
+        if (ptr == 0) {
+            GLFWErrorCallback callback = mGLFWErrorCallback;
+            if (callback != null) {
+                ByteBuffer message = memUTF8("PocketJ could not initialize the graphics renderer.");
+                try {
+                    callback.invoke(GLFW_PLATFORM_ERROR, memAddress(message));
+                } finally {
+                    memFree(message);
+                }
+            }
+            return 0;
+        }
         //nativeEglMakeCurrent(ptr);
         GLFWWindowProperties win = new GLFWWindowProperties();
         // win.width = width;

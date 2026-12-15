@@ -83,10 +83,19 @@ int pocketjInitOpenGL() {
     }
     JNI_LWJGL_changeRenderer(renderer.UTF8String);
     // Preload renderer library
-    dlopen([NSString stringWithFormat:@"@rpath/%@", renderer].UTF8String, RTLD_GLOBAL);
-
-    return !br_init();
-    //return 0;
+    void *library = dlopen([NSString stringWithFormat:@"@rpath/%@", renderer].UTF8String, RTLD_NOW | RTLD_GLOBAL);
+    if (!library) {
+        NSLog(@"[Renderer] Failed to load %@: %s", renderer, dlerror());
+        return 1;
+    }
+    if ([renderer isEqualToString:@ RENDERER_NAME_MOBILEGLUES]) {
+        bool (*isReady)(void) = dlsym(library, "pocketj_mobileglues_ready");
+        if (!isReady || !isReady()) {
+            NSLog(@"[Renderer] MobileGlues could not initialize bundled ANGLE");
+            return 1;
+        }
+    }
+    return !br_init || !br_init();
 }
 
 void pocketjSetWindowHint(int hint, int value) {
@@ -124,8 +133,8 @@ void* pocketjCreateContext(basic_render_window_t* contextSrc) {
 
     static BOOL inited = NO;
     if (!inited) {
+        if (pocketjInitOpenGL() != 0) return NULL;
         inited = YES;
-        pocketjInitOpenGL();
     }
 
     return br_init_context(contextSrc);

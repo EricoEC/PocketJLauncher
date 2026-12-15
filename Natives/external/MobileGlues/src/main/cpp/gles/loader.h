@@ -17,7 +17,7 @@ extern "C"
     void* proc_address(void* lib, const char* name);
     extern void *gles, *egl;
 
-    void init_target_gles();
+    bool init_target_gles();
 
     void load_libs();
 

@@ -127,6 +127,12 @@ if ! /usr/bin/xcrun dyld_info -exports "${PAYLOAD_APP}/PocketJLauncher" | /usr/b
   exit 1
 fi
 
+# Do not ship a stale renderer library without the checked ANGLE startup path.
+if ! /usr/bin/xcrun dyld_info -exports "${PAYLOAD_APP}/Frameworks/libmobileglues.dylib" | /usr/bin/grep -E '[[:space:]]_pocketj_mobileglues_ready$' >/dev/null; then
+  echo "error: Bundled MobileGlues is missing its ANGLE readiness check"
+  exit 1
+fi
+
 # The Swift compiler generates the host extension-point definition directly
 # in the wrapper's Extensions directory. Preserve it while the native payload
 # replaces that wrapper; without it ExtensionFoundation reports

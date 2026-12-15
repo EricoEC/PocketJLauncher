@@ -46,6 +46,12 @@ void init_perfetto() {
 }
 #endif
 
+#ifdef __APPLE__
+extern "C" bool pocketj_mobileglues_ready() {
+    return g_initialized != 0;
+}
+#endif
+
 void proc_init() {
     init_config();
 
@@ -58,8 +64,11 @@ void proc_init() {
     init_settings();
 
     load_libs();
-    init_target_egl();
-    init_target_gles();
+    if (!init_target_egl()) return;
+    if (!init_target_gles()) {
+        destroy_temp_egl_ctx();
+        return;
+    }
     set_multidraw_setting();
 
     init_settings_post();
@@ -73,4 +82,7 @@ void proc_init() {
     destroy_temp_egl_ctx();
 #endif
     g_initialized = 1;
+#ifdef __APPLE__
+    LOG_V("[MobileGlues] Bundled ANGLE initialized");
+#endif
 }

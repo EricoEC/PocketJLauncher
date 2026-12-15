@@ -17,7 +17,7 @@ static EGLDisplay eglDisplay = EGL_NO_DISPLAY;
 static EGLSurface eglSurface = EGL_NO_SURFACE;
 static EGLContext eglContext = EGL_NO_CONTEXT;
 
-void init_target_egl() {
+bool init_target_egl() {
   LOAD_EGL(eglGetProcAddress);
   LOAD_EGL(eglBindAPI);
   LOAD_EGL(eglInitialize);
@@ -32,6 +32,14 @@ void init_target_egl() {
   LOAD_EGL(eglTerminate);
   LOAD_EGL(eglGetError);
 
+  if (!egl_eglGetDisplay || !egl_eglInitialize || !egl_eglBindAPI ||
+      !egl_eglChooseConfig || !egl_eglCreateContext || !egl_eglCreatePbufferSurface ||
+      !egl_eglMakeCurrent || !egl_eglGetError || !egl_eglDestroySurface ||
+      !egl_eglDestroyContext || !egl_eglTerminate) {
+    LOG_V("[MobileGlues] Required EGL entry points unavailable");
+    return false;
+  }
+
   EGLint configAttribs[] = {EGL_RED_SIZE,
                             8,
                             EGL_GREEN_SIZE,
@@ -43,10 +51,10 @@ void init_target_egl() {
                             EGL_SURFACE_TYPE,
                             EGL_PBUFFER_BIT,
                             EGL_RENDERABLE_TYPE,
-                            EGL_OPENGL_ES2_BIT,
+                            EGL_OPENGL_ES3_BIT,
                             EGL_NONE};
 
-  EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+  EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
 
   EGLint pbAttribs[] = {EGL_WIDTH, 32, EGL_HEIGHT, 32, EGL_NONE};
 
@@ -110,7 +118,7 @@ void init_target_egl() {
   }
 
   LOG_V("EGL initialized successfully");
-  return;
+  return true;
 
 cleanup:
   if (eglSurface != EGL_NO_SURFACE) {
@@ -122,7 +130,11 @@ cleanup:
   if (eglDisplay != EGL_NO_DISPLAY) {
     egl_eglTerminate(eglDisplay);
   }
-  LOG_E("EGL initialization failed");
+  eglDisplay = EGL_NO_DISPLAY;
+  eglSurface = EGL_NO_SURFACE;
+  eglContext = EGL_NO_CONTEXT;
+  LOG_V("[MobileGlues] EGL initialization failed");
+  return false;
 }
 
 void destroy_temp_egl_ctx() {
@@ -131,9 +143,13 @@ void destroy_temp_egl_ctx() {
   LOAD_EGL(eglMakeCurrent);
   LOAD_EGL(eglTerminate);
 
-  egl_eglMakeCurrent(eglDisplay, 0, 0, EGL_NO_CONTEXT);
+  if (eglDisplay == EGL_NO_DISPLAY) return;
+  egl_eglMakeCurrent(eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   egl_eglDestroySurface(eglDisplay, eglSurface);
   egl_eglDestroyContext(eglDisplay, eglContext);
 
   egl_eglTerminate(eglDisplay);
+  eglDisplay = EGL_NO_DISPLAY;
+  eglSurface = EGL_NO_SURFACE;
+  eglContext = EGL_NO_CONTEXT;
 }
