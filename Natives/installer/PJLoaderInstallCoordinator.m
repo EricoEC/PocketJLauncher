@@ -56,7 +56,13 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
 }
 - (void)clear {
     NSDictionary *stored = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:self.path]);
-    if ([stored[@"token"] isEqual:_job[@"token"]]) [NSFileManager.defaultManager removeItemAtPath:self.path error:nil];
+    if ([stored[@"token"] isEqual:_job[@"token"]]) {
+        [NSFileManager.defaultManager removeItemAtPath:self.path error:nil];
+        if ([[NSUUID alloc] initWithUUIDString:_job[@"token"]]) {
+            NSString *dir = [_root stringByAppendingPathComponent:[@".pocketj-forge-" stringByAppendingString:_job[@"token"]]];
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        }
+    }
 }
 - (BOOL)matchesManifest:(NSDictionary *)manifest {
     if (![manifest[@"id"] isEqual:_versionID] || ![manifest[@"inheritsFrom"] isEqual:_job[@"pocketjMinecraftVersion"]] ||
@@ -65,6 +71,11 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
     BOOL forge = [_job[@"pocketjLoader"] isEqual:@"forge"];
     NSString *mc = _job[@"pocketjMinecraftVersion"], *build = _job[@"pocketjLoaderVersion"];
     if (forge && ![build hasPrefix:[mc stringByAppendingString:@"-"]]) build = [NSString stringWithFormat:@"%@-%@",mc,build];
+    NSArray *args = [manifest[@"arguments"] isKindOfClass:NSDictionary.class] ? manifest[@"arguments"][@"game"] : nil;
+    if ([args isKindOfClass:NSArray.class]) {
+        NSUInteger index = [args indexOfObject:forge ? @"--fml.forgeVersion" : @"--fml.neoForgeVersion"];
+        if (index != NSNotFound && index+1 < args.count && [args[index+1] isEqual:forge ? [build substringFromIndex:mc.length+1] : build]) return YES;
+    }
     for (id lib in manifest[@"libraries"]) {
         if (![lib isKindOfClass:NSDictionary.class] || ![lib[@"name"] isKindOfClass:NSString.class]) continue;
         NSArray *parts = [lib[@"name"] componentsSeparatedByString:@":"];
@@ -91,6 +102,13 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
         if (![rel isKindOfClass:NSString.class] || !rel.length || rel.isAbsolutePath || [rel.pathComponents containsObject:@".."] || [rel containsString:@"\\"]) return json.lastPathComponent;
         if ([artifact[@"url"] isEqual:@""]) product = YES;
         if (!validFile([[_root stringByAppendingPathComponent:@"libraries"] stringByAppendingPathComponent:rel],artifact)) return rel;
+    }
+    if (!product) {
+        NSString *build = _job[@"pocketjLoaderVersion"];
+        BOOL neo = [_job[@"pocketjLoader"] isEqual:@"neoforge"];
+        if (!neo && ![build hasPrefix:[mc stringByAppendingString:@"-"]]) build = [NSString stringWithFormat:@"%@-%@",mc,build];
+        NSString *jar = [NSString stringWithFormat:neo ? @"libraries/net/neoforged/neoforge/%1$@/neoforge-%1$@-client.jar" : @"libraries/net/minecraftforge/forge/%1$@/forge-%1$@-client.jar",build];
+        if (!validFile([_root stringByAppendingPathComponent:jar],@{})) return jar;
     }
     if ([_versionID isEqual:@"1.21.11-forge-61.2.5"]) {
         NSString *jar = @"libraries/net/minecraftforge/forge/1.21.11-61.2.5/forge-1.21.11-61.2.5-client.jar";

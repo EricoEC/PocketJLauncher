@@ -48,8 +48,12 @@ static inline NSArray<NSDictionary *> *PJLoaderDependencyPlan(NSArray<NSDictiona
             if (![path isEqual:artifact[@"path"]] || [embeddedFiles containsObject:[@"maven/" stringByAppendingString:path]]) continue;
             // Conflicting checksums at the same Maven path cannot both be satisfied.
             if (byPath[path] && ![byPath[path][@"sha1"] isEqual:sha.lowercaseString]) return nil;
-            if (byPath[path]) continue;
             NSNumber *size = [artifact[@"size"] isKindOfClass:NSNumber.class] ? artifact[@"size"] : @0;
+            if (byPath[path]) {
+                long long previous = [byPath[path][@"size"] longLongValue];
+                if (previous && size.longLongValue > 0 && previous != size.longLongValue) return nil;
+                if (previous || size.longLongValue <= 0) continue;
+            }
             NSMutableDictionary *entry = [@{@"name":name, @"path":path, @"url":url,
                 @"sha1":sha.lowercaseString, @"size":@(MAX(0, size.longLongValue))} mutableCopy];
             if ([url.host.lowercaseString isEqual:@"libraries.minecraft.net"] &&

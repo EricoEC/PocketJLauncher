@@ -19,3 +19,5 @@ JLI_Launch_func *pJLI_Launch;
 
 int launchJVM(NSString *username, id launchTarget, int width, int height, int minVersion);
 int PocketJRequiredJavaVersionForMinecraft(NSString *versionID);
+
+int PocketJLaunchLoader(NSString *jar, NSString *workspace, int minVersion);

@@ -309,7 +309,7 @@ int PocketJRequiredJavaVersionForMinecraft(NSString *versionID) {
     return required;
 }
 
-int launchJVM(NSString *username, id launchTarget, int width, int height, int minVersion) {
+static int launchWithWorkspace(NSString *username, id launchTarget, int width, int height, int minVersion, NSString *workspace) {
     NSLog(@"[JavaLauncher] Beginning JVM launch");
 
     init_loadDefaultEnv();
@@ -415,7 +415,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         }
     } else {
         defaultJRETag = @"execute_jar";
-        gameDir = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
+        gameDir = workspace ?: @(PocketJGetEnv("POCKETJ_GAME_DIR"));
         launchJar = YES;
     }
     NSLog(@"[JavaLauncher] Looking for Java %d or later", minVersion);
@@ -473,8 +473,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             }
         }
     }
-    BOOL isLoaderInstaller = launchJar &&
-        [NSUserDefaults.standardUserDefaults stringForKey:@"PocketJPendingLoaderKind"].length > 0;
+    BOOL isLoaderInstaller = launchJar && workspace.length > 0;
     if (isLoaderInstaller && allocmem > 768) {
         NSLog(@"[Loader Installer] Capping installer heap from %d MB to 768 MB",
             allocmem);
@@ -492,7 +491,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     }
 
     // Setup options.txt
-    [MinecraftOptionUtils setupOptionsAtGameDir:gameDir];
+    if (!isLoaderInstaller) [MinecraftOptionUtils setupOptionsAtGameDir:gameDir];
     
     int margc = -1;
     const char *margv[1000];
@@ -773,4 +772,14 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
                    "java", "openjdk",
                    /* (const_jargs != NULL) ? JNI_TRUE : */ JNI_FALSE,
                    JNI_TRUE, JNI_FALSE, JNI_TRUE);
+}
+
+int launchJVM(NSString *username, id launchTarget, int width, int height, int minVersion) {
+    return launchWithWorkspace(username, launchTarget, width, height, minVersion, nil);
+}
+
+int PocketJLaunchLoader(NSString *jar, NSString *workspace, int minVersion) {
+    if (!jar.length || !workspace.length) return -1;
+    PocketJSetEnv("POCKETJ_SKIP_JNI_GLFW", "1", 1);
+    return launchWithWorkspace(nil, jar, 854, 480, minVersion, workspace);
 }
