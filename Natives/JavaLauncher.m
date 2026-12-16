@@ -309,6 +309,9 @@ int PocketJRequiredJavaVersionForMinecraft(NSString *versionID) {
     return required;
 }
 
+static _Atomic(BOOL) loaderJVMUsed;
+BOOL PocketJLoaderJVMUsed(void) { return loaderJVMUsed; }
+
 static int launchWithWorkspace(NSString *username, id launchTarget, int width, int height, int minVersion, NSString *workspace) {
     NSLog(@"[JavaLauncher] Beginning JVM launch");
 
@@ -582,7 +585,7 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
         margv[++margc]="-Dauthlibinjector.side=client";
     }
     margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/patchjna_agent.jar=", librariesPath].UTF8String;
-    if(getPrefBool(@"general.cosmetica")) {
+    if(!isLoaderInstaller && getPrefBool(@"general.cosmetica")) {
         margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/arc_dns_injector.jar=23.95.137.176", librariesPath].UTF8String;
     }
 
@@ -664,7 +667,7 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
             cacio_classpath = [NSString stringWithFormat:@"%@:%@/%@", cacio_classpath, cacio_libs_path, file];
         }
     }
-    margv[++margc] = cacio_classpath.UTF8String;
+    if (!isLoaderInstaller) margv[++margc] = cacio_classpath.UTF8String;
 
     BOOL hasExtendedVirtualAddressing = getEntitlementValue(@"com.apple.developer.kernel.extended-virtual-addressing");
     BOOL needsIOS27CompressedClassSpaceWorkaround = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27;
@@ -686,7 +689,7 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
         }
     }
 
-    init_loadCustomJvmFlags(&margc, (const char **)margv);
+    if (!isLoaderInstaller) init_loadCustomJvmFlags(&margc, (const char **)margv);
     NSLog(@"[Init] Found JLI lib");
 
     NSMutableArray<NSString *> *classpathEntries = [NSMutableArray array];
@@ -712,9 +715,13 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
     if (launchJar) {
         classpath = [classpath stringByAppendingFormat:@":%@", launchTarget];
     }
-    margv[++margc] = "-cp";
-    margv[++margc] = classpath.UTF8String;
-    margv[++margc] = "com.erico.pocketj.PocketJLauncher";
+    // Match the tested java -jar invocation. The normal launcher preloads
+    // Cacio and its own classpath (including a different Gson version).
+    if (!isLoaderInstaller) {
+        margv[++margc] = "-cp";
+        margv[++margc] = classpath.UTF8String;
+        margv[++margc] = "com.erico.pocketj.PocketJLauncher";
+    }
 
     if (launchJar) {
         margv[++margc] = "-jar";
@@ -762,6 +769,7 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
     // Free split VC
     tmpRootVC = nil;
 
+    if (isLoaderInstaller) loaderJVMUsed = YES;
     return pJLI_Launch(++margc, margv,
                    0, NULL, // sizeof(const_jargs) / sizeof(char *), const_jargs,
                    0, NULL, // sizeof(const_appclasspath) / sizeof(char *), const_appclasspath,
@@ -779,7 +787,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
 }
 
 int PocketJLaunchLoader(NSString *jar, NSString *workspace, int minVersion) {
-    if (!jar.length || !workspace.length) return -1;
+    if (!jar.length || !workspace.length || loaderJVMUsed) return -1;
     PocketJSetEnv("POCKETJ_SKIP_JNI_GLFW", "1", 1);
     return launchWithWorkspace(nil, jar, 854, 480, minVersion, workspace);
 }

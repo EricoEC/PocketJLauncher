@@ -21,3 +21,4 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
 int PocketJRequiredJavaVersionForMinecraft(NSString *versionID);
 
 int PocketJLaunchLoader(NSString *jar, NSString *workspace, int minVersion);
+BOOL PocketJLoaderJVMUsed(void);

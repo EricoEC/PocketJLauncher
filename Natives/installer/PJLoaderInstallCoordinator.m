@@ -8,6 +8,7 @@ static BOOL component(id value) {
 }
 static BOOL validFile(NSString *path, NSDictionary *artifact) {
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (artifact[@"size"] && ![artifact[@"size"] isKindOfClass:NSNumber.class]) return NO;
     unsigned long long size = [artifact[@"size"] unsignedLongLongValue];
     if (![attrs.fileType isEqual:NSFileTypeRegular] || !attrs.fileSize || (size && size != attrs.fileSize)) return NO;
     NSString *sha = artifact[@"sha1"];
@@ -41,7 +42,9 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
 - (NSString *)path { return [_root stringByAppendingPathComponent:@".pocketj-loader-job.json"]; }
 + (instancetype)resumeAt:(NSString *)root identity:(NSString *)identity {
     NSDictionary *entry = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@".pocketj-loader-job.json"]]);
-    if (![entry[@"identity"] isEqual:identity] || !component(entry[@"token"])) return nil;
+    if (![entry[@"identity"] isEqual:identity] || !component(entry[@"token"]) ||
+        ![[NSUUID alloc] initWithUUIDString:entry[@"token"]] || ![entry[@"repair"] isKindOfClass:NSNumber.class] ||
+        ![entry[@"stage"] isKindOfClass:NSString.class]) return nil;
     PJLoaderInstallCoordinator *result = [[self alloc] initAt:root identity:identity profile:entry repair:[entry[@"repair"] boolValue]];
     if (result) result->_job = entry;
     return result;
@@ -84,23 +87,55 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
     }
     return NO;
 }
+- (NSString *)receiptPath {
+    return [_root stringByAppendingPathComponent:[NSString stringWithFormat:@".pocketj-cache/loaders/%@.receipt.json",_versionID]];
+}
+- (BOOL)recordInstaller:(NSDictionary *)installer version:(NSDictionary *)version error:(NSError **)error {
+    if (![self matchesManifest:version]) return NO;
+    NSMutableDictionary *receipt = [@{@"manifest":version} mutableCopy];
+    NSDictionary *data = installer[@"data"];
+    if ([data isKindOfClass:NSDictionary.class] && [data[@"PATCHED_SHA"] isKindOfClass:NSDictionary.class]) {
+        NSString *quoted = data[@"PATCHED_SHA"][@"client"];
+        if ([quoted isKindOfClass:NSString.class]) {
+            NSString *hash = [quoted stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"'"]];
+            if (hash.length == 40) receipt[@"sha1"] = hash.lowercaseString;
+        }
+    }
+    if (![NSFileManager.defaultManager createDirectoryAtPath:self.receiptPath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    return [[NSJSONSerialization dataWithJSONObject:receipt options:0 error:error] writeToFile:self.receiptPath options:NSDataWritingAtomic error:error];
+}
 - (NSString *)invalidFile {
     NSString *mc = _job[@"pocketjMinecraftVersion"];
     NSString *base = [_root stringByAppendingPathComponent:[NSString stringWithFormat:@"versions/%1$@/%1$@",mc]];
     NSDictionary *vanilla = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:[base stringByAppendingPathExtension:@"json"]]);
+    if (![vanilla[@"downloads"] isKindOfClass:NSDictionary.class]) return base.lastPathComponent;
     NSDictionary *client = vanilla[@"downloads"][@"client"];
+    if (![client isKindOfClass:NSDictionary.class]) return base.lastPathComponent;
     if (![vanilla[@"id"] isEqual:mc] || !client[@"sha1"] || !validFile([base stringByAppendingPathExtension:@"jar"],client)) return base.lastPathComponent;
     NSString *json = [_root stringByAppendingPathComponent:[NSString stringWithFormat:@"versions/%1$@/%1$@.json",_versionID]];
     NSDictionary *manifest = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:json]);
     if (![self matchesManifest:manifest]) return json.lastPathComponent;
+    NSDictionary *receipt = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:self.receiptPath]);
+    NSDictionary *expected = receipt[@"manifest"];
+    if (expected) {
+        if (![expected isKindOfClass:NSDictionary.class]) return json.lastPathComponent;
+        for (NSString *key in @[@"libraries",@"mainClass",@"arguments",@"minecraftArguments"]) {
+            if (expected[key] && ![manifest[key] isEqual:expected[key]]) return json.lastPathComponent;
+        }
+    }
     BOOL product = NO;
     for (id lib in manifest[@"libraries"]) {
         if (![lib isKindOfClass:NSDictionary.class]) return json.lastPathComponent;
+        if (lib[@"downloads"] && ![lib[@"downloads"] isKindOfClass:NSDictionary.class]) return json.lastPathComponent;
         NSDictionary *artifact = lib[@"downloads"][@"artifact"];
+        if (artifact && ![artifact isKindOfClass:NSDictionary.class]) return json.lastPathComponent;
         if (!artifact && !lib[@"downloads"]) continue; // Legacy, checked by the game downloader.
         NSString *rel = artifact[@"path"];
         if (![rel isKindOfClass:NSString.class] || !rel.length || rel.isAbsolutePath || [rel.pathComponents containsObject:@".."] || [rel containsString:@"\\"]) return json.lastPathComponent;
-        if ([artifact[@"url"] isEqual:@""]) product = YES;
+        if ([artifact[@"url"] isEqual:@""] && [rel hasSuffix:@"-client.jar"]) {
+            if (receipt[@"sha1"] && ![receipt[@"sha1"] isEqual:artifact[@"sha1"]]) return rel;
+            product = YES;
+        }
         if (!validFile([[_root stringByAppendingPathComponent:@"libraries"] stringByAppendingPathComponent:rel],artifact)) return rel;
     }
     if (!product) {
@@ -108,9 +143,9 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
         BOOL neo = [_job[@"pocketjLoader"] isEqual:@"neoforge"];
         if (!neo && ![build hasPrefix:[mc stringByAppendingString:@"-"]]) build = [NSString stringWithFormat:@"%@-%@",mc,build];
         NSString *jar = [NSString stringWithFormat:neo ? @"libraries/net/neoforged/neoforge/%1$@/neoforge-%1$@-client.jar" : @"libraries/net/minecraftforge/forge/%1$@/forge-%1$@-client.jar",build];
-        if (!validFile([_root stringByAppendingPathComponent:jar],@{})) return jar;
+        if (!validFile([_root stringByAppendingPathComponent:jar],receipt ?: @{})) return jar;
     }
-    if ([_versionID isEqual:@"1.21.11-forge-61.2.5"]) {
+    if (!receipt && [_versionID isEqual:@"1.21.11-forge-61.2.5"]) {
         NSString *jar = @"libraries/net/minecraftforge/forge/1.21.11-61.2.5/forge-1.21.11-61.2.5-client.jar";
         if (!product || !validFile([_root stringByAppendingPathComponent:jar],@{@"sha1":@"f2a31288eeb181a9004f90c8921fe76196e72bf1"})) return jar;
     }

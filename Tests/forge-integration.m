@@ -23,6 +23,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         assert([NSFileManager.defaultManager fileExistsAtPath:[@"libraries" stringByAppendingPathComponent:entry[@"path"]]]);
     }
     if (!strcmp(argv[2],"start")) {
+        assert([job recordInstaller:PJLoaderJSONDictionary([NSData dataWithContentsOfFile:@"install_profile.json"]) version:version error:nil]);
         assert(job.invalidFile && [job checkpoint:@"patch" error:nil]);
         assert(![PJLoaderInstallCoordinator resumeAt:root identity:@"another instance"]);
         NSString *dir = [job stagingDirectory:nil]; assert(dir);

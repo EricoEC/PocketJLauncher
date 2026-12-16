@@ -701,7 +701,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (BOOL)isCurrentLoaderJob:(PJLoaderInstallCoordinator *)job {
-    return job && [job.root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))] &&
+    const char *current = PocketJGetEnv("POCKETJ_GAME_DIR");
+    return job && current && [job.root isEqual:@(current)] &&
         [job.job[@"identity"] isEqual:self.selectedDownloadIdentifier] &&
         [job.job[@"variant"] isEqual:PLProfiles.current.selectedProfile[@"pocketjActiveVariant"] ?: @""];
 }
@@ -712,7 +713,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (![self isCurrentLoaderJob:job]) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"加载器安装未完成", nil)
         message:[NSString stringWithFormat:localize(@"%@\n已保留校验通过的文件。", nil), reason] preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:localize(@"重试", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    if (PocketJLoaderJVMUsed()) alert.message = [alert.message stringByAppendingString:localize(@"\n请重新打开 PocketJ 后再试。",nil)];
+    else [alert addAction:[UIAlertAction actionWithTitle:localize(@"重试", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         if ([self isCurrentLoaderJob:job]) [self installPendingLoaderForProfile:job.job.mutableCopy sender:nil forceInstaller:YES];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
@@ -744,7 +746,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)resumeLoaderInstallation {
-    if (self.loaderJob || self.task || self.loaderInstallTask || self.jitEnabling || self.auditBusy) return;
+    if (self.loaderJob || self.task || self.loaderInstallTask || self.jitEnabling || self.auditBusy || PocketJLoaderJVMUsed()) return;
     const char *current = PocketJGetEnv("POCKETJ_GAME_DIR");
     if (!current || !*current || !PLProfiles.current.selectedProfileName.length) return;
     NSString *root = @(current);
@@ -781,7 +783,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 self.loaderJob = job;
             }
             NSError *error = nil;
-            if (![job checkpoint:patch || [job.job[@"stage"] isEqual:@"retry"] ? @"retry" : @"prepare" error:&error]) {
+            BOOL recovering = patch || [job.job[@"stage"] isEqual:@"retry"];
+            if (![job checkpoint:recovering ? @"retry" : @"prepare" error:&error]) {
                 [self loaderFailed:error.localizedDescription job:job]; return;
             }
             // The ordinary resource task verifies and reuses the vanilla client,
@@ -814,13 +817,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [self presentViewController:progress animated:YES completion:^{
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
                 int result = PocketJLaunchLoader(path, workspace, PocketJRequiredJavaVersionForMinecraft(minecraftVersion));
+                NSString *invalid = result ? nil : job.invalidFile;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [progress dismissViewControllerAnimated:YES completion:^{
                         self.loaderJob = nil;
                         self.activeDownloadIdentifier = nil;
                         [self postTaskActive:NO];
                         if (result != 0) [self loaderFailed:[NSString stringWithFormat:localize(@"生成客户端失败（%d）",nil),result] job:job];
-                        else [self resumeLoaderInstallation];
+                        else {
+                            if (invalid) [self loaderFailed:invalid job:job];
+                            else [self acceptVerifiedLoader:job];
+                        }
                     }];
                 });
             });
@@ -855,6 +862,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         if (!plan) failure = localize(@"加载器清单不可读或同一组件的校验信息冲突。", nil);
         else if (profile[@"json"] && ![job matchesManifest:version]) failure = localize(@"安装包与所选游戏或加载器版本不匹配。",nil);
         else if (plan.count && !managedRoot) failure = localize(@"加载器的依赖目录不是实例目录或 PocketJ 共享目录。", nil);
+        if (!failure && version) {
+            NSError *receiptError = nil;
+            if (![job recordInstaller:profile version:version error:&receiptError]) failure = receiptError.localizedDescription ?: localize(@"无法保存加载器校验清单。",nil);
+        }
         for (NSDictionary *entry in plan) {
             if (failure) break;
             NSString *target = libraries;
@@ -916,6 +927,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)installPendingLoaderForProfile:(NSMutableDictionary *)profile sender:(UIButton *)sender forceInstaller:(BOOL)forceInstaller {
     if (self.loaderInstallTask || self.loaderJob || self.jitEnabling || self.task) return;
+    if (PocketJLoaderJVMUsed()) { showDialog(localize(@"需要重新打开 PocketJ",nil),localize(@"重新打开后可继续安装。",nil)); return; }
     NSString *loader = profile[@"pocketjLoader"] ?: @"vanilla";
     NSString *minecraftVersion = profile[@"pocketjMinecraftVersion"] ?: profile[@"lastVersionId"];
     if ([minecraftVersion isEqualToString:@"latest-release"]) {
@@ -1169,6 +1181,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)launchMinecraft:(UIButton *)sender {
     if (self.auditBusy || self.loaderJob || self.loaderInstallTask || self.jitEnabling) return;
+    if (PocketJLoaderJVMUsed()) { showDialog(localize(@"需要重新打开 PocketJ",nil),localize(@"本次安装使用的 Java 已结束，请重新打开应用后启动游戏。",nil)); return; }
     if (!self.versionTextField.hasText) {
         [self.versionTextField becomeFirstResponder];
         return;
@@ -1686,7 +1699,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (finished.maintenance) {
         if (!finished.coreOnly && [PJLoaderInstallCoordinator handles:next[@"pocketjLoader"]]) {
             UIAlertController *ready = [UIAlertController alertControllerWithTitle:localize(@"安装验证完成",nil) message:metadata[@"id"] preferredStyle:UIAlertControllerStyleAlert];
-            [ready addAction:[UIAlertAction actionWithTitle:localize(@"开始游戏",nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (PocketJLoaderJVMUsed()) ready.message = localize(@"请重新打开 PocketJ 后启动游戏。",nil);
+            else [ready addAction:[UIAlertAction actionWithTitle:localize(@"开始游戏",nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 if ([identity isEqual:self.selectedDownloadIdentifier]) [self launchMinecraft:nil];
             }]];
             [ready addAction:[UIAlertAction actionWithTitle:localize(@"完成",nil) style:UIAlertActionStyleCancel handler:nil]];

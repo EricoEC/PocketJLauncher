@@ -11,6 +11,7 @@
 - (BOOL)checkpoint:(NSString *)stage error:(NSError **)error;
 - (void)clear;
 - (BOOL)matchesManifest:(NSDictionary *)manifest;
+- (BOOL)recordInstaller:(NSDictionary *)installer version:(NSDictionary *)version error:(NSError **)error;
 - (NSString *)invalidFile;
 - (NSString *)stagingDirectory:(NSError **)error;
 @end
