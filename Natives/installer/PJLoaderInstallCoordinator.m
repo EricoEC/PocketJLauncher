@@ -138,6 +138,13 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
         }
         if (!validFile([[_root stringByAppendingPathComponent:@"libraries"] stringByAppendingPathComponent:rel],artifact)) return rel;
     }
+    // LaunchWrapper-era Forge embeds a plain loader JAR, not a patched classifier.
+    if (!product && [manifest[@"mainClass"] isEqual:@"net.minecraft.launchwrapper.Launch"]) {
+        NSString *build = _job[@"pocketjLoaderVersion"];
+        if (![build hasPrefix:[mc stringByAppendingString:@"-"]]) build = [NSString stringWithFormat:@"%@-%@",mc,build];
+        NSString *plain = [NSString stringWithFormat:@"libraries/net/minecraftforge/forge/%1$@/forge-%1$@.jar",build];
+        return validFile([_root stringByAppendingPathComponent:plain],@{}) ? nil : plain;
+    }
     if (!product) {
         NSString *build = _job[@"pocketjLoaderVersion"];
         BOOL neo = [_job[@"pocketjLoader"] isEqual:@"neoforge"];
