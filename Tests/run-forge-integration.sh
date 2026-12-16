@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+qa="$HOME/Library/Caches/PocketJ-QA"
+cache="$qa/artifacts/forge-61.2.5"
+[[ -f "$cache/installer.jar" ]] || { echo 'Run python3 Tests/seed-forge-cache.py GAME_ROOT INSTALLER_JAR first'; exit 1; }
+run=$(mktemp -d "$qa/runs/forge.XXXXXX")
+trap 'rm -rf "$run"' EXIT
+clang -fobjc-arc -Wno-incompatible-pointer-types -framework Foundation -INatives/installer Tests/forge-integration.m Natives/installer/PJLoaderInstallCoordinator.m -o "$run/check"
+root="$run/测试 实例"
+cp -cR "$cache" "$root" || cp -R "$cache" "$root"
+cd "$root"
+echo '74513382a8b92ca003530a4300318d355132b0e1  installer.jar' | shasum -c -
+unzip -qo installer.jar install_profile.json version.json
+unzip -Z1 installer.jar >entries
+printf 'sentinel' >launcher_profiles.json
+log="$qa/reports/${run##*/}.log"
+run_patch() {
+  local stage
+  stage=$("$run/check" "$root" start)
+  ln -sfn "$stage" "$run/target"
+  "$(/usr/libexec/java_home -v 21)/bin/java" -Djava.awt.headless=true -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Xmx768m -jar installer.jar --installClient "$run/target" >>"$log" 2>&1 || { tail -30 "$log"; exit 1; }
+  "$run/check" "$root" verify
+  "$run/check" "$root" reuse
+  test "$(cat launcher_profiles.json)" = sentinel
+  echo "f2a31288eeb181a9004f90c8921fe76196e72bf1  $jar" | shasum -c -
+}
+jar=libraries/net/minecraftforge/forge/1.21.11-61.2.5/forge-1.21.11-61.2.5-client.jar
+[[ ! -e "$jar" ]]
+run_patch
+printf X | dd of="$jar" bs=1 seek=100 conv=notrunc 2>/dev/null
+"$run/check" "$root" reject
+run_patch
+mv "$jar" "$jar.hidden"
+"$run/check" "$root" reject
+echo "PASS: clean generation, interrupted checkpoint, reuse, same-size corruption repair, missing product. $log"
