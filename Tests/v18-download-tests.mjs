@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -125,6 +125,9 @@ function serveSlowPayload(req, res, payload, totalDelayMs, chunks, onDone) {
     sendNext();
 }
 
+// Optional integration mode: serve the real, cached Forge dependency locally.
+const forgeRoot = process.env.PJ_FORGE_FIXTURE;
+const gson = forgeRoot && readFileSync(join(forgeRoot, 'libraries/com/google/code/gson/gson/2.10.1/gson-2.10.1.jar'));
 const server = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
 
@@ -136,6 +139,8 @@ const server = http.createServer((req, res) => {
     }
 
     const hit = recordHit(urlPath, req);
+    if (urlPath === '/forge-reset') { req.socket.destroy(); return; }
+    if (urlPath === '/forge-gson' && gson) { serveRangedPayload(req, res, gson, '"gson"'); return; }
 
     if (urlPath === '/good' || urlPath === '/good-alt') {
         serveRangedPayload(req, res, payloadA, '"v1-a"');
@@ -296,6 +301,7 @@ const harness = `
 #import <Foundation/Foundation.h>
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
+#import "installer/PJLoaderDependencies.h"
 
 /* Stubs for the launcher preference access. */
 id getPrefObject(NSString *key) { return nil; }
@@ -404,6 +410,30 @@ int main(void) {
         PocketJDownloadManager *manager = PocketJDownloadManager.shared;
         manager.maxConcurrentDownloads = 2;
 
+        NSString *fixture = NSProcessInfo.processInfo.environment[@"PJ_FORGE_FIXTURE"];
+        if (fixture.length) {
+            NSDictionary *version = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:[fixture stringByAppendingPathComponent:@"version.json"]]);
+            NSDictionary *install = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:[fixture stringByAppendingPathComponent:@"install_profile.json"]]);
+            NSArray *plan = PJLoaderDependencyPlan(@[install,version], [NSSet set]);
+            NSDictionary *entry = nil;
+            for (NSDictionary *item in plan) {
+                assert(![item[@"path"] hasSuffix:@"-client.jar"]);
+                if ([item[@"name"] isEqual:@"com.google.code.gson:gson:2.10.1"]) entry = item;
+            }
+            assert(entry && entry[@"alternate"]);
+            NSString *dest = [root stringByAppendingPathComponent:entry[@"path"]];
+            NSString *other = [dest stringByReplacingOccurrencesOfString:@"2.10.1" withString:@"2.13.2"];
+            writeFile(other,refB);
+            PJDownloadRequest *req = [[PJDownloadRequest alloc] initWithIdentifier:@"forge-gson" remoteURL:endpoint(@"/forge-reset") localPath:dest sourceIdentifier:nil];
+            req.candidateURLs = @[endpointURL(@"/forge-reset"),endpointURL(@"/not-found"),endpointURL(@"/bad-payload"),endpointURL(@"/forge-gson")];
+            req.sha1 = entry[@"sha1"]; req.expectedSize = entry[@"size"];
+            [manager registerRequests:@[req]]; [manager start];
+            assert(waitFor(manager,1,20) && manager.finishedCount == 1);
+            assert([[PocketJDownloadManager sha1ForFileAtPath:dest] isEqual:entry[@"sha1"]]);
+            assert([[NSData dataWithContentsOfFile:other] isEqual:refB]);
+            assert(hitsForPath(@"/forge-reset") > 0 && hitsForPath(@"/not-found") > 0 && hitsForPath(@"/bad-payload") > 0 && hitsForPath(@"/forge-gson") == 1);
+            puts("PASS: Forge Gson 2.10.1 reset -> 404 -> bad bytes -> verified fallback; sibling version untouched.");
+        }
         /* 3. Basic download with SHA-1 + SHA-256 + SHA-512 + expectedSize. */
         {
             NSString *target = [root stringByAppendingPathComponent:@"out/full.bin"];

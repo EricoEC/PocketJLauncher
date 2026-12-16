@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+repo=$PWD
 qa="$HOME/Library/Caches/PocketJ-QA"
 build=${1:-61.2.5}
 case "$build" in
@@ -19,6 +20,7 @@ cd "$root"
 echo "$sha  installer.jar" | shasum -c -
 unzip -qo installer.jar install_profile.json version.json
 unzip -Z1 installer.jar >entries
+PJ_FORGE_FIXTURE="$root" node "$repo/Tests/v18-download-tests.mjs"
 printf 'sentinel' >launcher_profiles.json
 log="$qa/reports/${run##*/}.log"
 run_patch() {
