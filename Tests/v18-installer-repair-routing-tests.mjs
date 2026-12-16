@@ -12,5 +12,7 @@ const action = launcher.slice(launcher.indexOf('downloadTask.installerProductFai
 assert.match(action, /repairIdentity isEqual:owner.selectedDownloadIdentifier/);
 assert.match(action, /net\.minecraftforge[\s\S]*pocketjLoaderVersion.*parts\[2\]/);
 assert.match(action, /installPendingLoaderForProfile:installerProfile sender:nil forceInstaller:YES/);
-assert.doesNotMatch(action, /installVersion:/);
-console.log('PASS: missing generated dependency bypasses network download and opens the matching loader installer action after cleanup.');
+assert.doesNotMatch(action, /installVersion:|UIAlertController|运行安装器/);
+assert.doesNotMatch(read('installer/ForgeInstallViewController.m'), /enterModInstallerWithPath|hitEnterAfterWindowShown/);
+assert.doesNotMatch(read('LauncherProfilesViewController.m'), /PocketJPendingLoaderBeforeVersions/);
+console.log('PASS: missing generated dependency bypasses network download and automatically starts matching loader repair after cleanup.');

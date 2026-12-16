@@ -5,6 +5,8 @@
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
 #import "LauncherNavigationController.h"
+#import "PLProfiles.h"
+#import "LauncherPreferences.h"
 #import "JavaLauncher.h"
 #import "WFWorkflowProgressView.h"
 #import "ios_uikit_bridge.h"
@@ -826,93 +828,25 @@ static LauncherNavigationController *PocketJLauncherNavigationController(UIViewC
     
     [self.dataLock unlock];
     
-    self.currentDownloadIndexPath = indexPath;
-    
-    tableView.allowsSelection = NO;
-    [self switchToLoadingState];
-    self.progressView.fractionCompleted = 0;
-
-    ForgeVersionCell *cell = (ForgeVersionCell *)[tableView cellForRowAtIndexPath:indexPath];
-    cell.accessoryView = self.progressView;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-
-    NSString *jarURL = [NSString stringWithFormat:self.endpoints[self.currentVendor][@"installer"], versionString];
-    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"tmp.jar"];
-    NSDebugLog(@"[%@ Installer] Downloading %@", self.currentVendor, jarURL);
-
-    // The installer is fetched by the shared download manager, so the mirrors
-    // of the same logical source are tried as well.
-    PJDownloadRequest *downloadRequest = [[PJDownloadRequest alloc]
-        initWithIdentifier:[NSString stringWithFormat:@"installer:%@", jarURL]
-                  remoteURL:jarURL
-                  localPath:outPath
-            sourceIdentifier:[PocketJSourceRegistry.shared identifierForURL:[NSURL URLWithString:jarURL]]];
-    __weak typeof(self) weakSelf = self;
-    downloadRequest.progress = ^(double fraction) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.progressView.fractionCompleted = fraction;
-        });
-    };
-    downloadRequest.completion = ^(BOOL succeeded, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            tableView.allowsSelection = YES;
-            [self resetCellAppearance:indexPath];
-            self.currentDownloadIndexPath = nil;
-            
-            if (error || !succeeded) {
-                if (error.code != NSURLErrorCancelled) {
-                    NSDebugLog(@"Error: %@", error);
-                    showDialog(localize(@"Error", nil), error.localizedDescription ?: localize(@"安装器下载失败。", nil));
-                }
-                [self switchToReadyState];
-                return;
-            }
-            
-            LauncherNavigationController *navVC =
-                PocketJLauncherNavigationController(self);
-            if (!navVC) {
-                showDialog(localize(@"无法启动安装器", nil),
-                    localize(@"启动页面尚未就绪，请返回后重试。", nil));
-                [self switchToReadyState];
-                return;
-            }
-            NSArray *beforeVersions = [NSFileManager.defaultManager
-                contentsOfDirectoryAtPath:[NSString stringWithFormat:
-                    @"%s/versions", PocketJGetEnv("POCKETJ_GAME_DIR")] error:nil] ?: @[];
-            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-            [defaults setObject:self.targetInstanceName ?: @""
-                         forKey:@"PocketJPendingLoaderInstance"];
-            [defaults setObject:self.targetProfileName ?: @""
-                         forKey:@"PocketJPendingLoaderProfile"];
-            [defaults setObject:self.currentVendor.lowercaseString
-                         forKey:@"PocketJPendingLoaderKind"];
-            [defaults setObject:minecraftVersion ?: self.presetGameVersion ?: @""
-                         forKey:@"PocketJPendingLoaderMinecraftVersion"];
-            [defaults setObject:beforeVersions
-                         forKey:@"PocketJPendingLoaderBeforeVersions"];
-            
-            // Dismiss search controller first if it's active, then dismiss main view controller
-            if (self.searchController.isActive) {
-                [self.searchController dismissViewControllerAnimated:NO completion:^{
-                    [self dismissViewControllerAnimated:YES completion:^{
-                        [navVC enterModInstallerWithPath:outPath
-                            hitEnterAfterWindowShown:YES
-                            requiredJavaVersion:PocketJRequiredJavaVersionForMinecraft(minecraftVersion)];
-                    }];
-                }];
-            } else {
-                [self dismissViewControllerAnimated:YES completion:^{
-                    [navVC enterModInstallerWithPath:outPath
-                        hitEnterAfterWindowShown:YES
-                        requiredJavaVersion:PocketJRequiredJavaVersionForMinecraft(minecraftVersion)];
-                }];
-            }
-        });
-    };
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [PocketJDownloadManager.shared enqueueRequest:downloadRequest];
-    });
+    LauncherNavigationController *nav = PocketJLauncherNavigationController(self);
+    NSString *name = PLProfiles.current.selectedProfileName;
+    NSString *instance = getPrefObject(@"general.game_directory");
+    if (!nav || !name.length || !instance.length || !minecraftVersion.length ||
+        (self.targetProfileName.length && ![self.targetProfileName isEqual:name]) ||
+        (self.targetInstanceName.length && ![self.targetInstanceName isEqual:instance])) {
+        showDialog(localize(@"无法安装加载器",nil),localize(@"请先选择目标实例和运行配置。",nil));
+        return;
+    }
+    NSMutableDictionary *profile = PLProfiles.current.selectedProfile.mutableCopy;
+    profile[@"pocketjMinecraftVersion"] = minecraftVersion;
+    profile[@"pocketjLoader"] = self.currentVendor.lowercaseString;
+    profile[@"pocketjLoaderVersion"] = versionString;
+    self.searchController.active = NO;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (![instance isEqual:getPrefObject(@"general.game_directory")] || ![name isEqual:PLProfiles.current.selectedProfileName]) return;
+        nav.tabBarController.selectedViewController = nav;
+        [nav installPendingLoaderForProfile:profile sender:nil];
+    }];
 }
 
 - (void)addVersionToList:(NSString *)version {

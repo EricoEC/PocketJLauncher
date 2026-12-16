@@ -408,12 +408,19 @@ static BOOL PJCompParseMCVersion(NSString *version, NSInteger *outMajor, NSInteg
         NSString *lower = candidate.lowercaseString;
         if (![lower containsString:kind]) continue;
         if ([kind isEqualToString:@"forge"] && [lower containsString:@"neoforge"]) continue;
-        if (loaderVersion.length && ![lower containsString:loaderVersion.lowercaseString]) continue;
+        BOOL forge = [kind isEqual:@"forge"] || [kind isEqual:@"neoforge"];
+        if (forge && loaderVersion.length) {
+            NSString *prefix = [minecraftVersion stringByAppendingString:@"-"];
+            NSString *build = [loaderVersion hasPrefix:prefix] ? [loaderVersion substringFromIndex:prefix.length] : loaderVersion;
+            NSString *expected = [kind isEqual:@"forge"] ? [NSString stringWithFormat:@"%@-forge-%@",minecraftVersion,build] : [@"neoforge-" stringByAppendingString:loaderVersion];
+            if (![candidate isEqual:expected]) continue;
+        } else if (loaderVersion.length && ![lower containsString:loaderVersion.lowercaseString]) continue;
         NSString *jsonPath = [[versionsDir stringByAppendingPathComponent:candidate]
             stringByAppendingPathComponent:[candidate stringByAppendingPathExtension:@"json"]];
         NSDictionary *json = PJCompReadJSON(jsonPath);
         if (!json) continue;
         NSString *inherits = [json[@"inheritsFrom"] isKindOfClass:NSString.class] ? json[@"inheritsFrom"] : @"";
+        if (forge && (![json[@"id"] isEqual:candidate] || ![inherits isEqual:minecraftVersion] || ![json[@"mainClass"] isKindOfClass:NSString.class] || ![json[@"mainClass"] length])) continue;
         if (inherits.length && ![inherits isEqualToString:minecraftVersion]) continue;
         if (!inherits.length && ![candidate containsString:minecraftVersion]) continue;
         return candidate;

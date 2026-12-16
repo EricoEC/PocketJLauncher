@@ -1,3 +1,4 @@
+#import "PJInstallerProduct.h"
 #import "PJResourceAudit.h"
 #import "PJLaunchCoordinator.h"
 #import "../PocketJDownloadManager.h"
@@ -39,7 +40,7 @@ static BOOL PJValidDigest(NSString *digest, NSUInteger length) {
         if (lib == [metadata[@"libraries"] lastObject] && [path hasPrefix:@"../versions/"]) path = [path substringFromIndex:3];
         else path = [@"libraries" stringByAppendingPathComponent:path];
         if ([path.pathComponents containsObject:@".."] || [path containsString:@"\\"]) { issues[path] = @{}; continue; }
-        check(path, item);
+        if (!check(path, item) && PJIsInstallerProduct(lib)) issues[path] = @{@"installerProduct": @YES};
     }
     NSDictionary *index = metadata[@"assetIndex"];
     if (![index isKindOfClass:NSDictionary.class] || ![PJLaunchCoordinator validIdentifier:index[@"id"]]) return issues;

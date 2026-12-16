@@ -20,6 +20,7 @@
 #import "LauncherPreferences.h"
 #import "installer/FabricUtils.h"
 #import "installer/PJLoaderDependencies.h"
+#import "installer/PJLoaderInstallCoordinator.h"
 #import "installer/modpack/ModpackAPI.h"
 #import "installer/modpack/ModrinthAPI.h"
 #import "installer/modpack/CurseForgeAPI.h"
@@ -73,6 +74,8 @@ static NSString *const LauncherVerifiedCompletesKey =
 @property(nonatomic) BOOL auditBusy;
 @property(nonatomic) BOOL activeTaskRequiresDownload;
 @property(nonatomic, copy) NSString *activeDownloadIdentifier;
+@property(nonatomic, strong) PJLoaderInstallCoordinator *loaderJob;
+@property(nonatomic) double dependencyProgress;
 @property(nonatomic, strong) PJDownloadRequest *loaderInstallTask;
 @property(nonatomic, strong) NSMutableSet<PJDownloadRequest *> *loaderDependencyRequests;
 @property(nonatomic, weak) UIDocumentPickerViewController *manualPicker;
@@ -90,6 +93,11 @@ static NSString *const LauncherVerifiedCompletesKey =
 
 @implementation LauncherNavigationController
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.presentedViewController) [self resumeLoaderInstallation];
+}
+
 - (BOOL)shouldAutorotate {
     return YES;
 }
@@ -103,7 +111,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 }
 
 - (void)postTaskActive:(BOOL)active {
-    double fraction = self.task ? self.task.progress.fractionCompleted : 0.0;
+    double fraction = self.task ? self.task.progress.fractionCompleted : (self.loaderInstallTask ? self.dependencyProgress : 0.0);
     if (self.jitReadyFeedback) fraction = 1.0;
     [NSNotificationCenter.defaultCenter
         postNotificationName:LauncherTaskStateDidChangeNotification
@@ -112,7 +120,7 @@ static NSString *const LauncherVerifiedCompletesKey =
                         @"active": @(active),
                         @"paused": @(self.currentTaskPaused),
                         @"downloading": @(self.activeTaskRequiresDownload),
-                        @"loaderInstalling": @(self.loaderInstallTask != nil),
+                        @"loaderInstalling": @(self.loaderInstallTask != nil || (self.loaderJob && !self.task)),
                         @"jitEnabling": @(self.jitEnabling),
                         @"jitReady": @(self.jitReadyFeedback),
                         @"fraction": @(MAX(0.0, MIN(fraction, 1.0))),
@@ -168,7 +176,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 }
 
 - (BOOL)hasActiveLaunchTask {
-    BOOL hasTask = self.task != nil || self.loaderInstallTask != nil || self.jitEnabling;
+    BOOL hasTask = self.loaderJob || self.task != nil || self.loaderInstallTask != nil || self.jitEnabling;
     return hasTask &&
         [self.activeDownloadIdentifier
             isEqualToString:self.selectedDownloadIdentifier];
@@ -275,6 +283,7 @@ static NSString *const LauncherVerifiedCompletesKey =
             isKindOfClass:NSDictionary.class]) {
         return YES;
     }
+    if ([PLProfiles.current.selectedProfile[@"pocketjLoaderInstallPending"] boolValue]) return YES;
     id verified = PLProfiles.current.selectedProfile[@"pocketjResourcesVerified"];
     if ([verified isKindOfClass:NSNumber.class]) return ![verified boolValue];
     if ([[self downloadStatesForKey:LauncherVerifiedCompletesKey]
@@ -324,6 +333,8 @@ static NSString *const LauncherVerifiedCompletesKey =
 
     if (self.jitEnabling) return;
 
+    [self.loaderJob clear];
+    self.loaderJob = nil;
     if (loaderTask) {
         self.loaderInstallTask = nil;
         NSSet *dependencies = self.loaderDependencyRequests;
@@ -689,35 +700,138 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     UIApplication.sharedApplication.idleTimerDisabled = !enabled;
 }
 
+- (BOOL)isCurrentLoaderJob:(PJLoaderInstallCoordinator *)job {
+    return job && [job.root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))] &&
+        [job.job[@"identity"] isEqual:self.selectedDownloadIdentifier] &&
+        [job.job[@"variant"] isEqual:PLProfiles.current.selectedProfile[@"pocketjActiveVariant"] ?: @""];
+}
+
+- (void)loaderFailed:(NSString *)reason job:(PJLoaderInstallCoordinator *)job {
+    [job clear];
+    self.loaderJob = nil;
+    if (![self isCurrentLoaderJob:job]) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"加载器安装未完成", nil)
+        message:[NSString stringWithFormat:localize(@"%@\n已保留校验通过的文件。", nil), reason] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"重试", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        if ([self isCurrentLoaderJob:job]) [self installPendingLoaderForProfile:job.job.mutableCopy sender:nil forceInstaller:YES];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)acceptVerifiedLoader:(PJLoaderInstallCoordinator *)job {
+    if (![self isCurrentLoaderJob:job]) return;
+    PLProfiles *profiles = PLProfiles.current;
+    NSMutableDictionary *profile = profiles.selectedProfile;
+    NSDictionary *old = profile.copy;
+    for (NSString *key in @[@"pocketjLoader", @"pocketjLoaderVersion", @"pocketjMinecraftVersion"]) profile[key] = job.job[key];
+    profile[@"lastVersionId"] = job.versionID;
+    profile[@"pocketjLoaderInstallPending"] = @NO;
+    profile[@"pocketjResourcesVerified"] = @NO;
+    NSError *error = saveJSONToFile(profiles.profileDict, profiles.profilePath);
+    if (error) {
+        [profile setDictionary:old];
+        [self loaderFailed:error.localizedDescription job:job];
+        return;
+    }
+    [job clear];
+    self.loaderJob = nil;
+    [self clearSelectedDownloadInterrupted];
+    [self reloadProfileList];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"LauncherProfilesDidChangeNotification" object:nil];
+    // Validate inherited libraries and assets too. Never enter a second JVM here.
+    [self installVersion:job.versionID maintenance:YES coreOnly:NO];
+}
+
+- (void)resumeLoaderInstallation {
+    if (self.loaderJob || self.task || self.loaderInstallTask || self.jitEnabling || self.auditBusy) return;
+    const char *current = PocketJGetEnv("POCKETJ_GAME_DIR");
+    if (!current || !*current || !PLProfiles.current.selectedProfileName.length) return;
+    NSString *root = @(current);
+    PJLoaderInstallCoordinator *job = [PJLoaderInstallCoordinator resumeAt:root identity:self.selectedDownloadIdentifier];
+    if (![self isCurrentLoaderJob:job]) return;
+    [self verifyOrPrepareLoader:job];
+}
+
+- (void)verifyOrPrepareLoader:(PJLoaderInstallCoordinator *)initial {
+    __block PJLoaderInstallCoordinator *job = initial;
+    self.loaderJob = job;
+    self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
+    self.launchTaskPhase = localize(@"正在验证加载器文件…", nil);
+    [self postTaskActive:YES];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        NSString *issue = job.invalidFile;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.loaderJob != job) return;
+            self.activeDownloadIdentifier = nil;
+            [self postTaskActive:NO];
+            if (![self isCurrentLoaderJob:job]) { self.loaderJob = nil; return; }
+            if (!issue) { [self acceptVerifiedLoader:job]; return; }
+            // One recovery attempt after process termination; never loop on a bad patch.
+            BOOL patch = [job.job[@"stage"] hasPrefix:@"patch"];
+            if ([job.job[@"stage"] isEqual:@"patch-retry"]) {
+                [self loaderFailed:[NSString stringWithFormat:localize(@"文件缺失或校验失败：%@",nil),issue] job:job];
+                return;
+            }
+            if (patch) {
+                NSMutableDictionary *retry = job.job.mutableCopy;
+                retry[@"pocketjActiveVariant"] = job.job[@"variant"];
+                [job clear];
+                job = [[PJLoaderInstallCoordinator alloc] initAt:job.root identity:self.selectedDownloadIdentifier profile:retry repair:YES];
+                self.loaderJob = job;
+            }
+            NSError *error = nil;
+            if (![job checkpoint:patch || [job.job[@"stage"] isEqual:@"retry"] ? @"retry" : @"prepare" error:&error]) {
+                [self loaderFailed:error.localizedDescription job:job]; return;
+            }
+            // The ordinary resource task verifies and reuses the vanilla client,
+            // shared libraries and assets, but must not launch vanilla afterwards.
+            [self installVersion:job.job[@"pocketjMinecraftVersion"] maintenance:NO coreOnly:NO];
+        });
+    });
+}
+
 - (void)presentPendingLoaderInstallerAtPath:(NSString *)path
                                      loader:(NSString *)loader
                            minecraftVersion:(NSString *)minecraftVersion
                               loaderVersion:(NSString *)loaderVersion {
-    NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
-    profile[@"pocketjResourcesVerified"] = @NO;
-    [PLProfiles.current save];
-    NSArray *before = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
-        [NSString stringWithFormat:@"%s/versions", PocketJGetEnv("POCKETJ_GAME_DIR")] error:nil] ?: @[];
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    [defaults setObject:getPrefObject(@"general.game_directory") ?: @"" forKey:@"PocketJPendingLoaderInstance"];
-    [defaults setObject:PLProfiles.current.selectedProfileName ?: @"" forKey:@"PocketJPendingLoaderProfile"];
-    [defaults setObject:loader forKey:@"PocketJPendingLoaderKind"];
-    [defaults setObject:minecraftVersion forKey:@"PocketJPendingLoaderMinecraftVersion"];
-    [defaults setObject:loaderVersion forKey:@"PocketJPendingLoaderVersion"];
-    [defaults setObject:before forKey:@"PocketJPendingLoaderBeforeVersions"];
-    [self setInteractionEnabled:YES forDownloading:YES];
-    [self postTaskActive:NO];
-    int requiredJava = PocketJRequiredJavaVersionForMinecraft(minecraftVersion);
-    NSLog(@"[Loader Installer] %@ %@ for Minecraft %@ will use Java %d",
-        loader, loaderVersion, minecraftVersion, requiredJava);
-    [self enterModInstallerWithPath:path
-            hitEnterAfterWindowShown:YES
-            requiredJavaVersion:requiredJava];
+    PJLoaderInstallCoordinator *job = self.loaderJob;
+    self.loaderJob = nil;
+    [self invokeAfterJITEnabled:^{
+        if (![self isCurrentLoaderJob:job] || self.loaderJob || self.task) return;
+        NSError *error = nil;
+        NSString *stage = [job.job[@"stage"] isEqual:@"retry"] ? @"patch-retry" : @"patch";
+        NSString *workspace = [job stagingDirectory:&error];
+        if (!workspace || ![job checkpoint:stage error:&error]) {
+            [self loaderFailed:error.localizedDescription job:job]; return;
+        }
+        self.loaderJob = job;
+        self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
+        self.launchTaskPhase = [NSString stringWithFormat:localize(@"正在生成 %@ %@ 客户端…",nil),loader.capitalizedString,loaderVersion];
+        [self postTaskActive:YES];
+        UIAlertController *progress = [UIAlertController alertControllerWithTitle:self.launchTaskPhase
+            message:localize(@"请保持前台。如应用自动退出，重新打开 PocketJ 即可继续验证。",nil) preferredStyle:UIAlertControllerStyleAlert];
+        [self presentViewController:progress animated:YES completion:^{
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                int result = PocketJLaunchLoader(path, workspace, PocketJRequiredJavaVersionForMinecraft(minecraftVersion));
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [progress dismissViewControllerAnimated:YES completion:^{
+                        self.loaderJob = nil;
+                        self.activeDownloadIdentifier = nil;
+                        [self postTaskActive:NO];
+                        if (result != 0) [self loaderFailed:[NSString stringWithFormat:localize(@"生成客户端失败（%d）",nil),result] job:job];
+                        else [self resumeLoaderInstallation];
+                    }];
+                });
+            });
+        }];
+    }];
 }
 
 - (void)prepareLoaderDependenciesForInstaller:(NSString *)installer root:(NSString *)root
                                        identity:(NSString *)identity task:(PJDownloadRequest *)task
                                      completion:(void (^)(NSString *failure))completion {
+    PJLoaderInstallCoordinator *job = self.loaderJob;
     self.launchTaskPhase = localize(@"正在准备加载器依赖…", nil);
     self.progressText.text = self.launchTaskPhase;
     [self postTaskActive:YES];
@@ -738,7 +852,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             ![fm destinationOfSymbolicLinkAtPath:local error:nil]);
         NSMutableArray<PJDownloadRequest *> *requests = [NSMutableArray array];
         NSString *failure = nil;
-        if (!plan) failure = localize(@"无法读取加载器的依赖清单。", nil);
+        if (!plan) failure = localize(@"加载器清单不可读或同一组件的校验信息冲突。", nil);
+        else if (profile[@"json"] && ![job matchesManifest:version]) failure = localize(@"安装包与所选游戏或加载器版本不匹配。",nil);
         else if (plan.count && !managedRoot) failure = localize(@"加载器的依赖目录不是实例目录或 PocketJ 共享目录。", nil);
         for (NSDictionary *entry in plan) {
             if (failure) break;
@@ -763,6 +878,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             if (self.loaderInstallTask != task) return;
             if (failure || !requests.count || ![identity isEqual:self.selectedDownloadIdentifier] ||
                 ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) { completion(failure); return; }
+            NSUInteger total = requests.count;
             self.loaderDependencyRequests = [NSMutableSet setWithArray:requests];
             __weak typeof(self) weakSelf = self;
             for (PJDownloadRequest *request in requests) {
@@ -772,6 +888,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                     PJDownloadRequest *finished = weakRequest;
                     if (!finished || owner.loaderInstallTask != task || ![owner.loaderDependencyRequests containsObject:finished]) return;
                     [owner.loaderDependencyRequests removeObject:finished];
+                    NSUInteger done = total - owner.loaderDependencyRequests.count;
+                    owner.dependencyProgress = (double)done / total;
+                    owner.launchTaskPhase = [NSString stringWithFormat:localize(@"正在准备必要组件 %lu/%lu",nil),(unsigned long)done,(unsigned long)total];
+                    [owner postTaskActive:YES];
                     if (!ok) {
                         NSSet *remaining = owner.loaderDependencyRequests;
                         owner.loaderDependencyRequests = nil;
@@ -795,7 +915,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)installPendingLoaderForProfile:(NSMutableDictionary *)profile sender:(UIButton *)sender forceInstaller:(BOOL)forceInstaller {
-    if (self.loaderInstallTask || self.task) return;
+    if (self.loaderInstallTask || self.loaderJob || self.jitEnabling || self.task) return;
     NSString *loader = profile[@"pocketjLoader"] ?: @"vanilla";
     NSString *minecraftVersion = profile[@"pocketjMinecraftVersion"] ?: profile[@"lastVersionId"];
     if ([minecraftVersion isEqualToString:@"latest-release"]) {
@@ -810,10 +930,27 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             localize(@"请在编辑实例中选择 Minecraft 版本和加载器版本。", nil));
         return;
     }
+    if ([PJLoaderInstallCoordinator handles:loader]) {
+        if (self.loaderJob || self.jitEnabling || self.auditBusy) return;
+        NSMutableDictionary *target = profile.mutableCopy;
+        target[@"pocketjMinecraftVersion"] = minecraftVersion;
+        target[@"pocketjActiveVariant"] = PLProfiles.current.selectedProfile[@"pocketjActiveVariant"] ?: @"";
+        PJLoaderInstallCoordinator *job = [[PJLoaderInstallCoordinator alloc] initAt:@(PocketJGetEnv("POCKETJ_GAME_DIR"))
+            identity:self.selectedDownloadIdentifier profile:target repair:forceInstaller];
+        if (!job) { showDialog(localize(@"加载器配置不完整",nil), minecraftVersion); return; }
+        [self verifyOrPrepareLoader:job];
+        return;
+    }
+    [self downloadLoader:loader minecraft:minecraftVersion build:loaderVersion profile:profile sender:sender];
+}
+
+- (void)downloadLoader:(NSString *)loader minecraft:(NSString *)minecraftVersion build:(NSString *)loaderVersion
+               profile:(NSMutableDictionary *)profile sender:(UIButton *)sender {
+    PJLoaderInstallCoordinator *job = self.loaderJob;
     // Migrated instances may already contain the requested loader while the
     // old profile still points at Vanilla. Reuse that installation first.
     NSString *versionsRoot = [NSString stringWithFormat:@"%s/versions", PocketJGetEnv("POCKETJ_GAME_DIR")];
-    if (!forceInstaller) for (NSString *candidate in [NSFileManager.defaultManager contentsOfDirectoryAtPath:versionsRoot error:nil] ?: @[]) {
+    if (!job) for (NSString *candidate in [NSFileManager.defaultManager contentsOfDirectoryAtPath:versionsRoot error:nil] ?: @[]) {
         NSString *lower = candidate.lowercaseString;
         if (![lower containsString:loader.lowercaseString] ||
             ![lower containsString:loaderVersion.lowercaseString]) continue;
@@ -823,9 +960,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         NSDictionary *metadata = parseJSONFromFile(jsonPath);
         NSString *base = metadata[@"inheritsFrom"];
         if (![metadata[@"id"] isEqual:candidate] || ![base isEqual:minecraftVersion] || ![metadata[@"mainClass"] length]) continue;
-        if ([@[@"forge", @"neoforge"] containsObject:loader] &&
-            ![PocketJInstanceVerifier verifyLoaderProductsForVersion:candidate minecraftVersion:minecraftVersion
-                loader:loader loaderVersion:loaderVersion gameDirectory:@(PocketJGetEnv("POCKETJ_GAME_DIR")) missing:NULL]) continue;
         profile[@"lastVersionId"] = candidate;
         profile[@"pocketjLoaderInstallPending"] = @NO;
         [PLProfiles.current save];
@@ -857,11 +991,19 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         @".pocketj-cache/loaders/%@-%@-installer.%@", loader, artifact, json ? @"json" : @"jar"]];
     PJDownloadRequest *request = [[PJDownloadRequest alloc] initWithIdentifier:[@"loader:" stringByAppendingString:target]
         remoteURL:urlString localPath:target sourceIdentifier:[PocketJSourceRegistry.shared identifierForURL:[NSURL URLWithString:urlString]]];
+    if ([job.versionID isEqual:@"1.21.11-forge-61.2.4"]) request.sha1 = @"d110e0020d37995f8d7bf92fb6b90b0aa34ec4c2";
+    if ([job.versionID isEqual:@"1.21.11-forge-61.2.5"]) request.sha1 = @"74513382a8b92ca003530a4300318d355132b0e1";
     request.customVerifier = ^BOOL(NSString *path) {
         if (!json) {
             UZKArchive *archive = [[UZKArchive alloc] initWithPath:path error:nil];
             NSData *data = [archive extractDataFromFile:@"install_profile.json" error:nil];
-            return data.length && [[NSJSONSerialization JSONObjectWithData:data options:0 error:nil] isKindOfClass:NSDictionary.class];
+            NSDictionary *info = PJLoaderJSONDictionary(data);
+            if (!info) return NO;
+            if (!info[@"json"]) return info[@"versionInfo"] != nil;
+            NSString *entry = info[@"json"];
+            if (![entry isKindOfClass:NSString.class]) return NO;
+            if ([entry hasPrefix:@"/"]) entry = [entry substringFromIndex:1];
+            return [job matchesManifest:PJLoaderJSONDictionary([archive extractDataFromFile:entry error:nil])];
         }
         NSDictionary *metadata = parseJSONFromFile(path);
         return [PJLaunchCoordinator validIdentifier:metadata[@"id"]] && [metadata[@"inheritsFrom"] isEqual:minecraftVersion] &&
@@ -883,9 +1025,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 current.activeTaskRequiresDownload = NO;
                 [current setInteractionEnabled:YES forDownloading:YES];
                 [current postTaskActive:NO];
-                if (![identity isEqual:current.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) return;
+                if (![current isCurrentLoaderJob:job]) { current.loaderJob = nil; return; }
                 if (failure) {
-                    showDialog(localize(@"加载器依赖准备失败", nil), failure);
+                    [current loaderFailed:failure job:job];
                     return;
                 }
                 [current presentPendingLoaderInstallerAtPath:target loader:loader minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
@@ -897,8 +1039,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         owner.activeTaskRequiresDownload = NO;
         [owner setInteractionEnabled:YES forDownloading:YES];
         [owner postTaskActive:NO];
-        if (![identity isEqual:owner.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) return;
+        if (![identity isEqual:owner.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) { owner.loaderJob = nil; return; }
         if (!success) {
+            if (job) { [owner loaderFailed:error.localizedDescription ?: localize(@"加载器下载或校验失败。",nil) job:job]; return; }
             showDialog(localize(@"加载器安装失败", nil), error.localizedDescription ?: localize(@"加载器文件校验失败。", nil));
             return;
         }
@@ -917,6 +1060,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [NSNotificationCenter.defaultCenter postNotificationName:@"LauncherProfilesDidChangeNotification" object:nil];
         [owner launchMinecraft:nil];
     };
+    self.dependencyProgress = 0;
     self.loaderInstallTask = request;
     self.launchTaskPhase = localize(@"正在下载模组加载器…", nil);
     [self postTaskActive:YES];
@@ -962,10 +1106,18 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             NSString *source = [PocketJSourceRegistry.shared identifierForURL:url];
             BOOL allowed = source.length && [url.scheme isEqual:@"https"] && !url.user && !url.password &&
                 (item[@"sha1"] || item[@"sha256"]) && ![relative.pathComponents containsObject:@".."];
-            NSString *note = allowed ? localize(@"只替换这个文件，可能影响共用它的实例。校验通过后才会覆盖。", nil) : localize(@"没有可信下载地址或校验值，请手动检查。", nil);
+            NSMutableDictionary *profile = PLProfiles.current.selectedProfile;
+            BOOL regenerate = [item[@"installerProduct"] boolValue] &&
+                [@[@"forge", @"neoforge"] containsObject:profile[@"pocketjLoader"] ?: @""];
+            NSString *note = regenerate ? localize(@"将自动补齐依赖并重新生成此文件。", nil) : allowed ? localize(@"只替换这个文件，可能影响共用它的实例。校验通过后才会覆盖。", nil) : localize(@"没有可信下载地址或校验值，请手动检查。", nil);
             UIAlertController *confirm = [UIAlertController alertControllerWithTitle:localize(@"文件缺失或校验失败", nil)
                 message:[NSString stringWithFormat:@"%@\n\n%@", relative, note] preferredStyle:UIAlertControllerStyleAlert];
-            if (allowed) [confirm addAction:[UIAlertAction actionWithTitle:localize(@"只重新下载此文件", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (regenerate) [confirm addAction:[UIAlertAction actionWithTitle:localize(@"自动修复", nil)
+                style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    if (![identity isEqual:self.selectedDownloadIdentifier] || self.jitEnabling || self.auditBusy) return;
+                    [self installPendingLoaderForProfile:profile sender:nil forceInstaller:YES];
+                }]];
+            if (allowed && !regenerate) [confirm addAction:[UIAlertAction actionWithTitle:localize(@"只重新下载此文件", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 if (self.task || self.loaderInstallTask || self.jitEnabling || self.auditBusy || ![identity isEqual:self.selectedDownloadIdentifier]) return;
                 NSString *path = [root stringByAppendingPathComponent:relative];
                 NSString *parent = path.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath;
@@ -1016,7 +1168,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)launchMinecraft:(UIButton *)sender {
-    if (self.auditBusy) return;
+    if (self.auditBusy || self.loaderJob || self.loaderInstallTask || self.jitEnabling) return;
     if (!self.versionTextField.hasText) {
         [self.versionTextField becomeFirstResponder];
         return;
@@ -1047,6 +1199,30 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
 
+    PJLoaderInstallCoordinator *check = [[PJLoaderInstallCoordinator alloc] initAt:@(PocketJGetEnv("POCKETJ_GAME_DIR"))
+        identity:self.selectedDownloadIdentifier profile:selectedProfile repair:YES];
+    if (!check) { [self launchPreparedProfile:sender]; return; }
+    self.loaderJob = check;
+    self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
+    self.launchTaskPhase = localize(@"正在检查加载器…",nil);
+    [self postTaskActive:YES];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        NSString *issue = check.invalidFile;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.loaderJob != check) return;
+            self.loaderJob = nil;
+            self.activeDownloadIdentifier = nil;
+            [self postTaskActive:NO];
+            if (![self isCurrentLoaderJob:check]) return;
+            if (issue || ![check.versionID isEqual:PLProfiles.current.selectedProfile[@"lastVersionId"]]) {
+                [self verifyOrPrepareLoader:check];
+            } else [self launchPreparedProfile:sender];
+        });
+    });
+}
+
+- (void)launchPreparedProfile:(UIButton *)sender {
+    NSMutableDictionary *selectedProfile = PLProfiles.current.selectedProfile;
     NSString *versionId = selectedProfile[@"lastVersionId"];
     if ([versionId isEqual:@"latest-release"] || [versionId isEqual:@"latest-snapshot"]) {
         versionId = selectedProfile[@"pocketjPinnedVersion"] ?: getPrefObject(
@@ -1095,7 +1271,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSDictionary *profile = PLProfiles.current.selectedProfile;
     NSString *version = profile[@"lastVersionId"];
     if ([version hasPrefix:@"latest-"]) version = profile[@"pocketjPinnedVersion"];
-    if (![PJLaunchCoordinator validIdentifier:version] || self.task || self.loaderInstallTask || self.jitEnabling || profile[@"pocketjPendingModpack"]) {
+    if (![PJLaunchCoordinator validIdentifier:version] || self.task || self.loaderJob || self.loaderInstallTask || self.jitEnabling || profile[@"pocketjPendingModpack"]) {
         showDialog(localize(@"暂时无法检查", nil), localize(@"请先选择已安装的实例，完成或取消当前任务。", nil));
         return;
     }
@@ -1122,7 +1298,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             if (![identity isEqual:self.selectedDownloadIdentifier] || self.task || self.loaderInstallTask || self.jitEnabling) return;
             presenter.tabBarController.selectedIndex = 0;
-            [self installVersion:version maintenance:YES coreOnly:core];
+            if (!core && [PJLoaderInstallCoordinator handles:profile[@"pocketjLoader"]] && [profile[@"pocketjLoaderVersion"] length]) {
+                [self installPendingLoaderForProfile:profile.mutableCopy sender:nil forceInstaller:YES];
+            } else [self installVersion:version maintenance:YES coreOnly:core];
         }]];
     }
     [menu addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
@@ -1177,17 +1355,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             installerProfile[@"pocketjLoaderVersion"] = parts[2];
         }
         NSString *loader = installerProfile[@"pocketjLoader"];
-        NSString *message = [NSString stringWithFormat:localize(@"此文件必须由加载器安装器生成，不能从镜像单独下载。\n%@", nil), coordinate];
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"需要重新运行加载器安装器", nil)
-            message:message preferredStyle:UIAlertControllerStyleAlert];
-        if ([@[@"forge", @"neoforge"] containsObject:loader ?: @""]) {
-            [alert addAction:[UIAlertAction actionWithTitle:localize(@"运行安装器", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                if (![repairIdentity isEqual:owner.selectedDownloadIdentifier] || owner.jitEnabling || owner.auditBusy) return;
-                [owner installPendingLoaderForProfile:installerProfile sender:nil forceInstaller:YES];
-            }]];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:localize(@"关闭", nil) style:UIAlertActionStyleCancel handler:nil]];
-        [owner presentViewController:alert animated:YES completion:nil];
+        if ([PJLoaderInstallCoordinator handles:loader] && !owner.jitEnabling && !owner.auditBusy) {
+            [owner installPendingLoaderForProfile:installerProfile sender:nil forceInstaller:YES];
+        } else showDialog(localize(@"无法识别加载器版本",nil),coordinate);
     };
     downloadTask.downloadPlanReady = ^(BOOL needsDownload) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1210,6 +1380,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 }
                 [weakSelf setInteractionEnabled:YES forDownloading:YES];
                 weakSelf.task = nil;
+                weakSelf.loaderJob = nil;
                 weakSelf.currentTaskPaused = NO;
                 if (!weakSelf.activeTaskRequiresDownload) {
                     [weakSelf clearSelectedDownloadInterrupted];
@@ -1465,7 +1636,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             return;
         }
         if ([next[@"lastVersionId"] hasPrefix:@"latest-"]) next[@"pocketjPinnedVersion"] = metadata[@"id"];
-        if (!finished.coreOnly) next[@"pocketjResourcesVerified"] = @YES;
+        if (!finished.coreOnly) next[@"pocketjResourcesVerified"] = @(!self.loaderJob);
     }
     PLProfiles *profiles = PLProfiles.current;
     profiles.profiles[finished.profileName] = next;
@@ -1497,6 +1668,13 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
     NSString *identity = self.selectedDownloadIdentifier;
+    if (self.loaderJob) {
+        PJLoaderInstallCoordinator *job = self.loaderJob;
+        if (![self isCurrentLoaderJob:job]) { self.loaderJob = nil; return; }
+        [self downloadLoader:job.job[@"pocketjLoader"] minecraft:job.job[@"pocketjMinecraftVersion"]
+            build:job.job[@"pocketjLoaderVersion"] profile:next sender:nil];
+        return;
+    }
     if (!finished.coreOnly) [self setDownloadState:YES identifier:identity key:LauncherVerifiedCompletesKey];
     NSString *baseID = metadata[@"pocketjClientID"];
     if ([PJLaunchCoordinator validIdentifier:baseID] && ![PocketJSharedResources hasInstalledCoreVersion:baseID]) {
@@ -1506,6 +1684,15 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         });
     }
     if (finished.maintenance) {
+        if (!finished.coreOnly && [PJLoaderInstallCoordinator handles:next[@"pocketjLoader"]]) {
+            UIAlertController *ready = [UIAlertController alertControllerWithTitle:localize(@"安装验证完成",nil) message:metadata[@"id"] preferredStyle:UIAlertControllerStyleAlert];
+            [ready addAction:[UIAlertAction actionWithTitle:localize(@"开始游戏",nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                if ([identity isEqual:self.selectedDownloadIdentifier]) [self launchMinecraft:nil];
+            }]];
+            [ready addAction:[UIAlertAction actionWithTitle:localize(@"完成",nil) style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:ready animated:YES completion:nil];
+            return;
+        }
         showDialog(localize(@"操作完成", nil), finished.coreOnly ? localize(@"已重新下载客户端文件。", nil) : localize(@"实例修复完成。", nil));
         return;
     }

@@ -353,7 +353,7 @@ NSNotificationName const LauncherOpenModManagerNotification =
             match = entry;
             break;
         }
-        if (match) {
+        if (match && ![@[@"forge",@"neoforge"] containsObject:descriptor.loader]) {
             profile[@"lastVersionId"] = match;
             profile[@"pocketjLoaderInstallPending"] = @NO;
         } else {
@@ -612,128 +612,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
     [self reloadInstanceNames];
     [PLProfiles updateCurrent];
-    [self reconcilePendingLoaderInstallation];
     [self.tableView reloadData];
     [[self launcherNavigationController] reloadProfileList];
-}
-
-- (void)reconcilePendingLoaderInstallation {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *instance = [defaults stringForKey:@"PocketJPendingLoaderInstance"];
-    NSString *profileName = [defaults stringForKey:@"PocketJPendingLoaderProfile"];
-    NSString *loader = [defaults stringForKey:@"PocketJPendingLoaderKind"];
-    NSString *minecraftVersion =
-        [defaults stringForKey:@"PocketJPendingLoaderMinecraftVersion"];
-    NSString *loaderVersion =
-        [defaults stringForKey:@"PocketJPendingLoaderVersion"];
-    if (!instance.length || !profileName.length || !loader.length) return;
-
-    NSString *versionsPath = [[self.instancesRoot
-        stringByAppendingPathComponent:instance]
-        stringByAppendingPathComponent:@"versions"];
-    NSArray<NSString *> *before = [defaults arrayForKey:
-        @"PocketJPendingLoaderBeforeVersions"] ?: @[];
-    NSSet *beforeSet = [NSSet setWithArray:before];
-    NSArray<NSString *> *versions = [NSFileManager.defaultManager
-        contentsOfDirectoryAtPath:versionsPath error:nil] ?: @[];
-    NSString *installedVersion = nil;
-    NSDate *latestDate = NSDate.distantPast;
-    for (NSString *candidate in versions) {
-        NSString *lower = candidate.lowercaseString;
-        if (![lower containsString:loader]) continue;
-        NSString *jsonPath = [[versionsPath stringByAppendingPathComponent:candidate]
-            stringByAppendingPathComponent:[candidate stringByAppendingPathExtension:@"json"]];
-        NSDictionary *metadata = parseJSONFromFile(jsonPath);
-        NSString *base = metadata[@"inheritsFrom"];
-        BOOL versionMatches = !minecraftVersion.length ||
-            [base isEqualToString:minecraftVersion] ||
-            [candidate containsString:minecraftVersion];
-        if (!versionMatches) continue;
-        NSDictionary *attributes = [NSFileManager.defaultManager
-            attributesOfItemAtPath:jsonPath error:nil];
-        NSDate *date = attributes[NSFileModificationDate] ?: NSDate.distantPast;
-        if (![beforeSet containsObject:candidate] ||
-            [date compare:latestDate] == NSOrderedDescending) {
-            installedVersion = candidate;
-            latestDate = date;
-        }
-    }
-    if (!installedVersion.length) return;
-
-    // The version folder appearing is not proof that the installation
-    // finished. A Forge install whose processors never ran leaves the game
-    // crashing later inside MinecraftLocator.scanMods, so the produced files
-    // are checked before the install counts as complete.
-    NSString *instanceRoot = [self.instancesRoot stringByAppendingPathComponent:instance];
-    NSArray<NSString *> *missing = nil;
-    BOOL complete = [PocketJInstanceVerifier verifyLoaderProductsForVersion:installedVersion
-                                                             minecraftVersion:minecraftVersion ?: @""
-                                                                      loader:loader
-                                                               loaderVersion:loaderVersion ?: @""
-                                                                gameDirectory:instanceRoot
-                                                                     missing:&missing];
-    if (!complete) {
-        NSLog(@"[Loader Installer] Installation of %@ is incomplete, %lu files are missing.",
-            installedVersion, (unsigned long)missing.count);
-        for (NSString *path in missing) {
-            NSLog(@"[Loader Installer] Missing: %@", path);
-        }
-        [self activateInstanceNamed:instance];
-        [PLProfiles updateCurrent];
-        NSMutableDictionary *failedProfile = PLProfiles.current.profiles[profileName];
-        if ([failedProfile isKindOfClass:NSMutableDictionary.class]) {
-            failedProfile[@"pocketjLoaderInstallPending"] = @YES;
-            [PLProfiles.current save];
-        }
-        for (NSString *key in @[@"PocketJPendingLoaderInstance",
-                                @"PocketJPendingLoaderProfile",
-                                @"PocketJPendingLoaderKind",
-                                @"PocketJPendingLoaderMinecraftVersion",
-                                @"PocketJPendingLoaderVersion",
-                                @"PocketJPendingLoaderBeforeVersions"]) {
-            [defaults removeObjectForKey:key];
-        }
-        NSUInteger shown = MIN((NSUInteger)8, missing.count);
-        NSString *detail = shown
-            ? [[missing subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@"\n"]
-            : @"";
-        showDialog(localize(@"加载器安装未完成", nil),
-            [NSString stringWithFormat:localize(@"安装缺少以下文件，请重新安装：\n%@", nil), detail]);
-        return;
-    }
-
-    [self activateInstanceNamed:instance];
-    [PLProfiles updateCurrent];
-    NSMutableDictionary *profile = PLProfiles.current.profiles[profileName];
-    if ([profile isKindOfClass:NSMutableDictionary.class]) {
-        profile[@"lastVersionId"] = installedVersion;
-        profile[@"pocketjLoader"] = loader;
-        profile[@"pocketjMinecraftVersion"] = minecraftVersion ?: @"";
-        profile[@"pocketjLoaderVersion"] = loaderVersion ?: @"";
-        profile[@"pocketjLoaderInstallPending"] = @NO;
-        profile[@"pocketjResourcesVerified"] = @NO;
-        PLProfiles.current.profileDict[@"selectedProfile"] = profileName;
-        [PLProfiles.current save];
-    }
-    for (NSString *key in @[@"PocketJPendingLoaderInstance",
-                            @"PocketJPendingLoaderProfile",
-                            @"PocketJPendingLoaderKind",
-                            @"PocketJPendingLoaderMinecraftVersion",
-                            @"PocketJPendingLoaderVersion",
-                            @"PocketJPendingLoaderBeforeVersions"]) {
-        [defaults removeObjectForKey:key];
-    }
-    // The components of the instance changed, so its Prism metadata has to
-    // follow.
-    [PocketJInstanceLayout writeMetadataInInstance:[self.instancesRoot stringByAppendingPathComponent:instance]
-                                              name:instance
-                                  minecraftVersion:minecraftVersion ?: @""
-                                           loader:loader
-                                    loaderVersion:loaderVersion ?: @""
-                                            error:nil];
-    showDialog(localize(@"加载器安装完成", nil),
-        [NSString stringWithFormat:localize(@"已为实例写入 %@。", nil),
-            installedVersion]);
 }
 
 - (NSString *)instancesRoot {
