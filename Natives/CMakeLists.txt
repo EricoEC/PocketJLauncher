@@ -141,6 +141,7 @@ add_executable(PocketJLauncher
 
   installer/FabricInstallViewController.m
   installer/ForgeInstallViewController.m
+  installer/PJLoaderInstallCoordinator.m
   installer/ModpackInstallViewController.m
   installer/FabricUtils.m
   installer/modpack/ModpackUtils.m
