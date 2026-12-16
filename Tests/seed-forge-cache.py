@@ -6,7 +6,10 @@ source, installer = map(Path, sys.argv[1:])
 qa = Path.home() / 'Library/Caches/PocketJ-QA'
 for folder in ('artifacts','fixtures/clean','fixtures/incomplete','fixtures/corrupted','reports','runs'):
     (qa / folder).mkdir(parents=True, exist_ok=True)
-cache = qa / 'artifacts/forge-61.2.5'
+known = {'74513382a8b92ca003530a4300318d355132b0e1':'61.2.5',
+         'd110e0020d37995f8d7bf92fb6b90b0aa34ec4c2':'61.2.4'}
+installer_sha = hashlib.sha1(installer.read_bytes()).hexdigest()
+cache = qa / ('artifacts/forge-' + known[installer_sha])
 if cache.exists():
     sys.exit('Cache already exists: ' + str(cache))
 
@@ -22,7 +25,7 @@ with tempfile.TemporaryDirectory(dir=qa) as tmp:
         shutil.copyfile(path, dst)
         checked(dst, sha)
         dst.chmod(0o444)
-    put(installer, 'installer.jar', '74513382a8b92ca003530a4300318d355132b0e1')
+    put(installer, 'installer.jar', installer_sha)
     with zipfile.ZipFile(stage / 'installer.jar') as z:
         profiles = [json.loads(z.read(k)) for k in ('install_profile.json','version.json')]
         for profile in profiles:

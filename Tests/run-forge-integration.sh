@@ -2,7 +2,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 qa="$HOME/Library/Caches/PocketJ-QA"
-cache="$qa/artifacts/forge-61.2.5"
+build=${1:-61.2.5}
+case "$build" in
+  61.2.5) sha=74513382a8b92ca003530a4300318d355132b0e1 ;;
+  61.2.4) sha=d110e0020d37995f8d7bf92fb6b90b0aa34ec4c2 ;;
+  *) echo "No trusted fixture for $build"; exit 2 ;;
+esac
+cache="$qa/artifacts/forge-$build"
 [[ -f "$cache/installer.jar" ]] || { echo 'Run python3 Tests/seed-forge-cache.py GAME_ROOT INSTALLER_JAR first'; exit 1; }
 run=$(mktemp -d "$qa/runs/forge.XXXXXX")
 trap 'rm -rf "$run"' EXIT
@@ -10,7 +16,7 @@ clang -fobjc-arc -Wno-incompatible-pointer-types -framework Foundation -INatives
 root="$run/测试 实例"
 cp -cR "$cache" "$root" || cp -R "$cache" "$root"
 cd "$root"
-echo '74513382a8b92ca003530a4300318d355132b0e1  installer.jar' | shasum -c -
+echo "$sha  installer.jar" | shasum -c -
 unzip -qo installer.jar install_profile.json version.json
 unzip -Z1 installer.jar >entries
 printf 'sentinel' >launcher_profiles.json
@@ -25,7 +31,7 @@ run_patch() {
   test "$(cat launcher_profiles.json)" = sentinel
   echo "f2a31288eeb181a9004f90c8921fe76196e72bf1  $jar" | shasum -c -
 }
-jar=libraries/net/minecraftforge/forge/1.21.11-61.2.5/forge-1.21.11-61.2.5-client.jar
+jar=libraries/net/minecraftforge/forge/1.21.11-$build/forge-1.21.11-$build-client.jar
 [[ ! -e "$jar" ]]
 run_patch
 printf X | dd of="$jar" bs=1 seek=100 conv=notrunc 2>/dev/null

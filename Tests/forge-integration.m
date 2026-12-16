@@ -4,8 +4,18 @@
 int main(int argc, char **argv) { @autoreleasepool {
     assert(argc == 3);
     NSString *root = @(argv[1]);
-    NSDictionary *profile = @{@"pocketjLoader":@"forge", @"pocketjLoaderVersion":@"61.2.5", @"pocketjMinecraftVersion":@"1.21.11"};
+    NSDictionary *version = PJLoaderJSONDictionary([NSData dataWithContentsOfFile:@"version.json"]);
+    NSString *build = [version[@"id"] componentsSeparatedByString:@"-"].lastObject;
+    NSDictionary *profile = @{@"pocketjLoader":@"forge", @"pocketjLoaderVersion":build, @"pocketjMinecraftVersion":@"1.21.11"};
     PJLoaderInstallCoordinator *job = [[PJLoaderInstallCoordinator alloc] initAt:root identity:@"qa" profile:profile repair:NO];
+    assert([job matchesManifest:version]);
+    NSMutableDictionary *wrong = version.mutableCopy;
+    wrong[@"id"] = [job.versionID stringByAppendingString:@"0"];
+    assert(![job matchesManifest:wrong]);
+    wrong[@"id"] = job.versionID;
+    wrong[@"inheritsFrom"] = @"1.21.1";
+    assert(![job matchesManifest:wrong]);
+    assert([version[@"arguments"][@"game"] containsObject:@"forge_client"]);
     NSArray *plan = PJLoaderDependencyPlan(@[PJLoaderJSONDictionary([NSData dataWithContentsOfFile:@"install_profile.json"]),PJLoaderJSONDictionary([NSData dataWithContentsOfFile:@"version.json"])], [NSSet setWithArray:[[NSString stringWithContentsOfFile:@"entries" encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]]);
     assert(plan.count==58);
     for (NSDictionary *entry in plan) {
