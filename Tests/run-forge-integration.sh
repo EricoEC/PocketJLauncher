@@ -36,6 +36,11 @@ run_patch() {
 jar=libraries/net/minecraftforge/forge/1.21.11-$build/forge-1.21.11-$build-client.jar
 [[ ! -e "$jar" ]]
 run_patch
+fixture="$qa/fixtures/clean/$build"
+if [[ ! -d "$fixture" ]]; then
+  mkdir -p "$fixture"
+  cp -cR versions libraries .pocketj-cache "$fixture/"
+fi
 printf X | dd of="$jar" bs=1 seek=100 conv=notrunc 2>/dev/null
 "$run/check" "$root" reject
 run_patch
