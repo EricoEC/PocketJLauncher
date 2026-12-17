@@ -10,7 +10,8 @@ const production = source.slice(source.indexOf('static void pjSDLResolveFunction
     source.indexOf('static int pjSDLScancode('));
 assert(production.includes('void Amethyst_SetSDLWindow(void *window)'));
 const surface = readFileSync(join(root, 'Natives/SurfaceViewController.m'), 'utf8');
-assert(surface.includes('block:^(NSTimer *timer) { PocketJRefreshSDLGrabState(); }'));
+const timer = surface.match(/self\.sdlInputTimer = [^]*?block:\^\(NSTimer \*timer\) \{([^]*?)\n        \}\];/)[1];
+assert(timer.includes('PocketJRefreshSDLGrabState();'));
 assert(surface.includes('[self.sdlInputTimer invalidate];'));
 assert(surface.includes('PocketJRegisterSDLWindow(NULL);'));
 const harness = `
@@ -25,11 +26,18 @@ const harness = `
 #define SurfaceViewController PJTestSurface
 @interface UIViewController : NSObject @end
 @implementation UIViewController @end
+@interface GCMouse : NSObject @end
+@implementation GCMouse
++ (NSArray *)mice { return @[[self new]]; }
+@end
 @interface SurfaceViewController : UIViewController
+@property BOOL boundSDLMouse;
+@property NSUInteger bindings;
 @property NSUInteger updates;
 - (void)updateGrabState;
 @end
 @implementation SurfaceViewController
+- (void)registerMouseCallbacks:(GCMouse *)mouse { self.bindings++; }
 - (void)updateGrabState { self.updates++; }
 @end
 static SurfaceViewController *testRoot;
@@ -76,9 +84,14 @@ static void *fakeSymbol(void *handle, const char *name) {
 ${production}
 int main(void) { @autoreleasepool {
     testRoot = [SurfaceViewController new];
-    PocketJRefreshSDLGrabState();
+    SurfaceViewController *inputOwner = testRoot;
+    void (^tick)(void) = ^{ ${timer} };
+    tick();
+    assert(!testRoot.bindings);
     assert(!pjSDLHandle && !testRoot.updates); // Older GLFW releases do not load SDL.
     Amethyst_SetSDLWindow((void *)42);
+    tick(); tick();
+    assert(testRoot.bindings == 1);
     assert(pjSDLWindowID() == 7 && idQueries == 1);
     for (int i = 0; i < 10000; i++) assert(pjSDLWindowID() == 7);
     assert(!enumerations && idQueries == 1);
@@ -97,6 +110,8 @@ int main(void) { @autoreleasepool {
     PocketJRefreshSDLGrabState();
     assert(!isGrabbing && testRoot.updates == 2);
     PocketJRegisterSDLWindow(NULL);
+    tick();
+    assert(!testRoot.boundSDLMouse && testRoot.bindings == 1);
     assert(!atomic_load(&pjSDLRegisteredWindow) && !atomic_load(&pjSDLRegisteredWindowID));
     puts("PASS: SDL binary registration, cached window ID, menu/game transitions, idempotence, GLFW isolation and teardown.");
 } }

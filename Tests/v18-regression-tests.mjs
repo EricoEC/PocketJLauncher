@@ -135,8 +135,11 @@ assert.ok(/nativeSendCharMods[\s\S]{0,900}CallbackBridge_nativeSendChar\(codepoi
 const surface = read('Natives/SurfaceViewController.m');
 assert.ok(!/mouseMovedHandler[\s\S]{0,400}pointerLockState\.locked\) \{\s*return;/.test(surface),
     'the physical mouse must not be gated on the pointer lock state alone');
-assert.ok(surface.includes('physicalMouseLookAllowed'),
-    'the mouse look decision must be explicit');
+const mouse = surface.slice(surface.indexOf('- (void)registerMouseCallbacks:'), surface.indexOf('if (getPrefBool(@"control.hardware_hide")', surface.indexOf('- (void)registerMouseCallbacks:')));
+assert.match(mouse, /mouseMovedHandler[\s\S]*if \(isGrabbing\)[\s\S]*sendExternalPointer:CGPointMake\(deltaX, -deltaY\) relative:YES/);
+assert.doesNotMatch(mouse, /!PocketJHasSDLWindow/, 'SDL must receive physical movement, buttons and wheel');
+assert.match(mouse, /CallbackBridge_nativeSendMouseButton[\s\S]*CallbackBridge_nativeSendScroll/);
+assert.match(surface, /registered != owner.boundSDLMouse[\s\S]{0,300}registerMouseCallbacks:mouse/);
 assert.ok(surface.includes('gameWillEnterForeground:'),
     'the surface must be restored after the app returns from the background');
 

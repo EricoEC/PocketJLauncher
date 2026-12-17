@@ -48,6 +48,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 @property(nonatomic) PocketJTouchController *touchController;
 @property(nonatomic) NSTimer *touchControllerTimer;
 @property(nonatomic) NSTimer *sdlInputTimer;
+@property(nonatomic) BOOL boundSDLMouse;
 @property(nonatomic) PocketJStartupOverlay *startupOverlay;
 @property(nonatomic) BOOL didStartPreflight;
 @property(nonatomic) uint64_t startupSession;
@@ -105,8 +106,18 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 {
     [super viewDidLoad];
     self.startupSession = PocketJGameStartupBegin();
+    __weak typeof(self) inputOwner = self;
     self.sdlInputTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/30 repeats:YES
-        block:^(NSTimer *timer) { PocketJRefreshSDLGrabState(); }];
+        block:^(NSTimer *timer) {
+            PocketJRefreshSDLGrabState();
+            SurfaceViewController *owner = inputOwner;
+            BOOL registered = PocketJHasSDLWindow();
+            if (owner && registered != owner.boundSDLMouse) {
+                owner.boundSDLMouse = registered;
+                // SDL can replace callbacks installed before its window existed.
+                if (registered) for (GCMouse *mouse in GCMouse.mice) [owner registerMouseCallbacks:mouse];
+            }
+        }];
     [NSRunLoop.mainRunLoop addTimer:self.sdlInputTimer forMode:NSRunLoopCommonModes];
     if (self.touchController) {
         __weak typeof(self) weakSelf=self;
@@ -274,14 +285,20 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         NSLog(@"Input: Mouse connected!");
         GCMouse* mouse = note.object;
         [self updateIndirectButtons:0];
-        if (!PocketJHasSDLWindow()) [self registerMouseCallbacks:mouse];
+        [self registerMouseCallbacks:mouse];
+        // Reclaim the single handler slot after other connection observers run.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (PocketJHasSDLWindow() && [GCMouse.mice containsObject:mouse]) [self registerMouseCallbacks:mouse];
+        });
         [self setExternalPointerActive:YES];
         [self setNeedsUpdateOfPrefersPointerLocked];
     }];
     self.mouseDisconnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSLog(@"Input: Mouse disconnected!");
         GCMouse* mouse = note.object;
-        if (!PocketJHasSDLWindow()) {
+        {
+            mouse.mouseInput.scroll.xAxis.valueChangedHandler = nil;
+            mouse.mouseInput.scroll.yAxis.valueChangedHandler = nil;
             mouse.mouseInput.mouseMovedHandler = nil;
             mouse.mouseInput.leftButton.pressedChangedHandler = nil;
             mouse.mouseInput.middleButton.pressedChangedHandler = nil;
@@ -1092,36 +1109,36 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     NSLog(@"Input: Got mouse %@", mouse);
     __weak typeof(self) weakSelf = self;
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput *input, float deltaX, float deltaY) {
-        // SDL installs its own native mouse callbacks. GLFW uses these;
-        // menu position comes from UIKit hover, not a second cursor.
-        if (!PocketJHasSDLWindow() && isGrabbing) {
+        // One owner per GCMouse. The bridge selects GLFW or SDL; UIKit
+        // hover remains the absolute menu cursor on both backends.
+        if (isGrabbing) {
             [weakSelf sendExternalPointer:CGPointMake(deltaX, -deltaY) relative:YES];
         }
     };
 
     mouse.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, pressed, 0);
+        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, pressed, 0);
     };
     mouse.mouseInput.middleButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, pressed, 0);
+        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, pressed, 0);
     };
     mouse.mouseInput.rightButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, pressed, 0);
+        CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, pressed, 0);
     };
     // GLFW can handle up to 8 mouse buttons, the first 3 buttons are reserved for left,middle,right
     for (int i = 0; i < MIN(mouse.mouseInput.auxiliaryButtons.count, 5); i++) {
         mouse.mouseInput.auxiliaryButtons[i].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-            if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_4 + i, pressed, 0);
+            CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_4 + i, pressed, 0);
         };
     }
 
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
         // Workaround MC-121772 (macOS/iOS feature)
-        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendScroll(value, value);
+        CallbackBridge_nativeSendScroll(value, value);
     };
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
         // Workaround MC-121772 (macOS/iOS feature)
-        if (!PocketJHasSDLWindow()) CallbackBridge_nativeSendScroll(-value, -value);
+        CallbackBridge_nativeSendScroll(-value, -value);
     };
 
     if (getPrefBool(@"control.hardware_hide")) {
