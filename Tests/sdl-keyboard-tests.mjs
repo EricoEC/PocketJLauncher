@@ -87,7 +87,9 @@ typedef NS_ENUM(NSInteger, UIPressPhase) { UIPressPhaseBegan, UIPressPhaseChange
 - (void)releaseMirroredInput:(NSNotification *)notification;
 - (void)updateIndirectButtons:(int)buttons;
 @end
+static BOOL PocketJHasSDLWindow(void) { return !GLFW_invoke_Key; }
 @implementation SurfaceViewController
+${slice(surface, '- (BOOL)routeGLFWPresses:', '- (void)pressesBegan:')}
 ${slice(surface, '- (BOOL)routeGameWindowEvent:', '    if (event.type != UIEventTypeTouches')}
     return NO;
 }
@@ -102,7 +104,11 @@ ${slice(surface, '- (void)releaseMirroredInput:(NSNotification *)notification {'
 - (void)sendEvent:(UIEvent *)event;
 @end
 @implementation UIWindow
-- (void)sendEvent:(UIEvent *)event { self.UIKitCount++; }
+- (void)sendEvent:(UIEvent *)event {
+    NSSet *presses = ((UIPressesEvent *)event).allPresses;
+    if ([(SurfaceViewController *)self.rootViewController routeGLFWPresses:presses down:((UIPress *)presses.anyObject).phase == UIPressPhaseBegan]) return;
+    self.UIKitCount++;
+}
 @end
 ${slice(scene, '@interface PocketJGameRoutingWindow', '\n@interface SceneDelegate')}
 static void press(UIWindow *window, NSUInteger hid, UIPressPhase phase, NSString *chars) {

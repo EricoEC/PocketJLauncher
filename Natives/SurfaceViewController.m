@@ -924,14 +924,53 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     //}
 }
 
-// The window owns hardware key events, not UIKit focus navigation, the SDL
-// UIKit view, and the launcher responder chain simultaneously.
+// GLFW uses the v1.7 responder path. SDL consumes presses at the window
+// instead, before its embedded UIKit view can generate duplicate key events.
+- (BOOL)routeGLFWPresses:(NSSet<UIPress *> *)presses down:(BOOL)down {
+    if (PocketJHasSDLWindow()) return NO;
+    if (down && (self.inputTextField.isFirstResponder || self.presentedViewController ||
+                 !self.menuView.hidden || self.startupOverlay.superview)) return NO;
+    BOOL handled = NO;
+    if (!self.heldHardwareKeys) self.heldHardwareKeys = [NSMutableDictionary new];
+    for (UIPress *press in presses) {
+        UIKey *key = press.key;
+        if (!key || ![KeyboardInput handlesKey:key]) continue;
+        NSNumber *code = @(key.keyCode);
+        if (down) {
+            if (key.modifierFlags & UIKeyModifierCommand) continue;
+            if (!self.heldHardwareKeys[code]) {
+                self.heldHardwareKeys[code] = key;
+                [KeyboardInput sendKeyEvent:key down:YES];
+            }
+        } else {
+            if (!self.heldHardwareKeys[code]) continue;
+            [KeyboardInput sendKeyEvent:key down:NO];
+            [self.heldHardwareKeys removeObjectForKey:code];
+        }
+        handled = YES;
+    }
+    return handled;
+}
+
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self routeGLFWPresses:presses down:YES]) [super pressesBegan:presses withEvent:event];
+}
+
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self routeGLFWPresses:presses down:NO]) [super pressesEnded:presses withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self routeGLFWPresses:presses down:NO]) [super pressesCancelled:presses withEvent:event];
+}
+
 - (BOOL)routeGameWindowEvent:(UIEvent *)event {
     if (self.presentedViewController || !self.menuView.hidden || self.startupOverlay.superview) {
         [self releaseMirroredInput:nil];
         return NO;
     }
     if (event.type == UIEventTypePresses) {
+        if (!PocketJHasSDLWindow()) return NO;
         NSSet<UIPress *> *presses = ((UIPressesEvent *)event).allPresses;
         if (!presses.count) return NO;
         BOOL ownsEvent = !self.inputTextField.isFirstResponder;
