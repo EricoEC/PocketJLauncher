@@ -28,6 +28,10 @@ def macho(path):
     if path.is_symlink() or not path.is_file(): return False
     with path.open('rb') as handle: return handle.read(4) in MACHO
 
+def bundle_version(bundle):
+    info = plist((bundle / 'Info.plist').read_bytes())
+    return info['CFBundleShortVersionString']
+
 def copy_file(src, dst):
     # copy2/cp -p can copy Finder and File Provider metadata, breaking signing.
     shutil.copyfile(src, dst)
@@ -63,13 +67,15 @@ def sign(path, values, temporary):
     temporary.write_bytes(plistlib.dumps(values))
     run(['codesign', '--force', '--sign', '-', '--timestamp=none', '--generate-entitlement-der', '--entitlements', temporary, path])
 
-def audit(app, expected, markers):
+def audit(app, expected, markers, version):
     info = plist((app / 'Info.plist').read_bytes())
     assert info['CFBundleIdentifier'] == 'com.Erico.PocketJLauncher'
-    assert info['CFBundleShortVersionString'] == info['CFBundleVersion'] == '1.7'
+    assert info['CFBundleShortVersionString'] == version
+    assert info['CFBundleVersion'].startswith(version.replace('.', ''))
     helper = app / 'Extensions/PocketJJITHelper.appex'
     helper_info = plist((helper / 'Info.plist').read_bytes())
-    assert helper_info['CFBundleShortVersionString'] == helper_info['CFBundleVersion'] == '1.7'
+    assert helper_info['CFBundleShortVersionString'] == version
+    assert helper_info['CFBundleVersion'].startswith(version.replace('.', ''))
     point = 'com.Erico.PocketJLauncher.PocketJJITHelper'
     assert helper_info['EXAppExtensionAttributes']['EXExtensionPointIdentifier'] == point
     assert (helper / helper_info['CFBundleExecutable']).is_file()
@@ -106,11 +112,12 @@ def main():
     args = parser.parse_args()
     args.app = args.app.resolve(); args.output = args.output.resolve()
     assert args.app.is_dir() and args.app.suffix == '.app'
-    cache = Path.home() / 'Library/Caches/PocketJLauncher/v1.7'
+    version = bundle_version(args.app)
+    cache = Path.home() / f'Library/Caches/PocketJLauncher/v{version}'
     cache.mkdir(parents=True, exist_ok=True)
     markers = signing_markers(args.app)
-    variants = [('', 'ipa', 'entitlements.sideload.xml'), ('-TrollStore', 'tipa', 'entitlements.trollstore.xml')]
-    names = [f'PocketJLauncher-v1.7-iOS{suffix}.{ext}' for suffix, ext, _ in variants]
+    variants = [('-unsigned', 'ipa', 'entitlements.sideload.xml'), ('-TrollStore', 'tipa', 'entitlements.trollstore.xml')]
+    names = [f'PocketJLauncher-v{version}-iOS{suffix}.{ext}' for suffix, ext, _ in variants]
     args.output.mkdir(parents=True, exist_ok=True)
     for name in names:
         if (args.output / name).exists(): raise FileExistsError(f'Refusing to overwrite existing release: {name}')
@@ -135,7 +142,7 @@ def main():
                 executable = plist(info_file.read_bytes()).get('CFBundleExecutable')
                 if executable and (bundle / executable).exists(): sign(bundle, original.get(bundle / executable, {}), temporary)
             sign(app, expected, temporary)
-            audit(app, expected, markers)
+            audit(app, expected, markers, version)
             print(f'{ext.upper()}: {len(binaries)} Mach-O files re-signed; metadata, permissions and privacy checks passed.', flush=True)
             archive = work / name
             run(['zip', '-X', '-y', '-9', '-q', '-r', archive, 'Payload'], cwd=payload.parent)
@@ -143,7 +150,7 @@ def main():
                 assert zipped.testzip() is None
                 assert all(n.startswith('Payload/') for n in zipped.namelist())
                 root_info = plist(zipped.read('Payload/PocketJLauncher.app/Info.plist'))
-                assert root_info['CFBundleShortVersionString'] == '1.7'
+                assert root_info['CFBundleShortVersionString'] == version
             staged.append((archive, args.output / name))
             print(f'{ext.upper()}: ZIP integrity passed.', flush=True)
         for source, target in staged: os.replace(source, target)
