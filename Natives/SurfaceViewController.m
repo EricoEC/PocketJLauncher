@@ -110,6 +110,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 - (void)viewDidLoad
 {
     [super viewDidLoad];
+    [PJGameLogs beginVersion:self.metadata[@"id"] instance:getPrefObject(@"general.game_directory")];
     self.startupSession = PocketJGameStartupBegin();
     __weak typeof(self) inputOwner = self;
     self.sdlInputTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/30 repeats:YES
@@ -691,6 +692,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
                     ![[[PocketJModStore alloc] initWithInstancePath:gameDirectory] setEnabled:NO file:file error:&error]) {
                     [self.startupOverlay stop];
                     PocketJGameStartupFinish(self.startupSession, 0);
+                    [PJGameLogs finishWithCode:0];
                     UIKit_returnToSplitView();
                     showDialog(title, error.localizedDescription ?: localize(@"文件已变化，未停用模组。",nil));
                     return;
@@ -718,13 +720,13 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
                                               style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
         [self.startupOverlay stop];
         PocketJGameStartupFinish(self.startupSession, 0);
+        [PJGameLogs finishWithCode:0];
         UIKit_returnToSplitView();
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)startMinecraftLaunch {
-    [PJGameLogs beginVersion:self.metadata[@"id"] instance:getPrefObject(@"general.game_directory")];
     [PocketJStarPrompt recordSessionStart];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int minVersion = [self.metadata[@"javaVersion"][@"majorVersion"] intValue];

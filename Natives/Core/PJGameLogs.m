@@ -121,6 +121,14 @@ static NSString *path(NSString *key, NSString *ext) {
     NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:record];
     info[@"status"] = code ? @"failed" : @"ok";
     [info writeToFile:record atomically:YES];
+    // Detach completed records so later launcher output or another attempt in
+    // this process cannot modify history. Keep the crash-safe link on failure.
+    NSString *log = path(session,@"txt");
+    NSString *snapshot = path(session,@"snapshot");
+    if ([files() copyItemAtPath:log toPath:snapshot error:nil]) {
+        rename(snapshot.fileSystemRepresentation, log.fileSystemRepresentation);
+        [files() removeItemAtPath:snapshot error:nil];
+    }
     [self classify:session];
     session = nil;
 }

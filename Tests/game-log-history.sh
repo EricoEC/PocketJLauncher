@@ -20,7 +20,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     [h seekToEndOfFile]; [h writeData:[@"exit(0) called" dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile];
     [PJGameLogs prepareInHome:dir];
     assert(!PJGameLogs.lastProblem && PJGameLogs.entries.count == 2);
-    NSDictionary *ok = PJGameLogs.entries.firstObject;
+    NSDictionary *ok = nil;
+    for (NSDictionary *item in PJGameLogs.entries) if ([item[@"status"] isEqual:@"ok"]) ok = item;
+    assert(ok);
     assert([[NSString stringWithContentsOfFile:ok[@"path"] encoding:NSUTF8StringEncoding error:nil] isEqual:@"preamble\nexit(0) called"]);
     assert([[NSString stringWithContentsOfFile:old[@"path"] encoding:NSUTF8StringEncoding error:nil] isEqual:prior]);
     for (NSDictionary *e in PJGameLogs.entries) {

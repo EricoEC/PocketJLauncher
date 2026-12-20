@@ -10,10 +10,11 @@
 @implementation PJLogHistoryController
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    self.title = localize(@"启动与错误日志",nil);
+    self.title = localize(@"游戏日志历史",nil);
     [self refreshRecords];
 }
 - (void)refreshRecords {
+    [PJGameLogs prune];
     self.records = PJGameLogs.entries;
     [self.tableView reloadData];
 }
@@ -22,7 +23,7 @@
     return section == 0 ? 1 : section == 1 ? 2 : self.records.count;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 2 ? localize(@"游戏启动记录",nil) : nil;
+    return section == 2 ? localize(@"游戏启动记录（可左滑删除）",nil) : nil;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) return localize(@"仅自动清理正常结束的记录。异常和中断日志保留到手动删除。分享前请检查个人信息。",nil);

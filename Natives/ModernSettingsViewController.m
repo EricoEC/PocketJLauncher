@@ -223,20 +223,12 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
         localize(@"preference.detail.legacy_compatibility", nil);
 
     NSMutableDictionary *logViewer =
-        [[self fixedItemWithTitle:localize(@"启动与错误日志", nil)
+        [[self fixedItemWithTitle:localize(@"游戏日志历史", nil)
                            value:@""
                             type:ModernSettingTypeAction
                             icon:@"doc.text.magnifyingglass"
                              key:@"viewLog"] mutableCopy];
     logViewer[@"action"] = @"viewLog";
-    NSMutableDictionary *logShare =
-        [[self fixedItemWithTitle:localize(@"导出诊断日志", nil)
-                           value:@""
-                            type:ModernSettingTypeAction
-                            icon:@"square.and.arrow.up"
-                             key:@"shareLog"] mutableCopy];
-    logShare[@"action"] = @"shareLog";
-
     NSMutableDictionary *creator =
         [[self fixedItemWithTitle:@"Erico"
                            value:localize(@"PocketJ Launcher 制作者", nil)
@@ -389,7 +381,7 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
         @{
             @"title": localize(@"诊断", nil),
             @"footer": localize(@"启动失败不会静默处理；可直接查看或导出原版内核日志。", nil),
-            @"items": @[logViewer, logShare],
+            @"items": @[logViewer],
         },
         @{
             @"title": localize(@"关于", nil),
@@ -1237,25 +1229,11 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
         return;
     }
 
-    NSString *path =
-        [NSString stringWithFormat:@"%s/latestlog.txt", PocketJGetEnv("POCKETJ_HOME")];
     if ([action isEqualToString:@"viewLog"]) {
         PJLogHistoryController *history = [[PJLogHistoryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         __weak typeof(self) owner = self;
         history.openLog = ^(NSString *file) { [owner openGameLogAtPath:file]; };
         [self.navigationController pushViewController:history animated:YES];
-    } else if ([action isEqualToString:@"shareLog"]) {
-        if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
-            showDialog(localize(@"Error", nil), localize(@"暂无可导出的日志", nil));
-            return;
-        }
-        UIActivityViewController *share =
-            [[UIActivityViewController alloc]
-                initWithActivityItems:@[[NSURL fileURLWithPath:path]]
-                applicationActivities:nil];
-        share.popoverPresentationController.sourceView = cell;
-        share.popoverPresentationController.sourceRect = cell.bounds;
-        [self presentViewController:share animated:YES completion:nil];
     }
 }
 

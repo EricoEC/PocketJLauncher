@@ -1088,3 +1088,6 @@
 "PocketJ 即将关闭。请重新打开以自动验证安装结果。" = "PocketJ will close. Reopen it to verify the installation automatically.";
 "请保持前台。安装器结束后需要重新打开 PocketJ，届时将自动验证文件。" = "Keep PocketJ open. Reopen it after the installer exits to verify the files automatically.";
 "游戏文件已就绪，可以开始游戏。" = "Game files are ready. You can now play.";
+
+"游戏日志历史" = "Game Log History";
+"游戏启动记录（可左滑删除）" = "Game Sessions (swipe left to delete)";

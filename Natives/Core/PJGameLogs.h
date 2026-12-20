@@ -7,6 +7,7 @@
 + (NSArray<NSDictionary *> *)entries;
 + (NSDictionary *)lastProblem;
 + (BOOL)removeEntry:(NSDictionary *)entry error:(NSError **)error;
++ (void)prune;
 + (NSInteger)days;
 + (BOOL)automatic;
 + (void)configureDays:(NSInteger)days automatic:(BOOL)enabled;
