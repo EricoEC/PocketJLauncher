@@ -689,15 +689,15 @@ JNIEXPORT jboolean JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeIsGrabbing(J
 
 void CallbackBridge_nativeSetInputReady(BOOL inputReady) {
     isInputReady = inputReady;
-    if (inputReady) {
-        if (GLFW_invoke_FramebufferSize) {
-            hackFix18LWJGL(GLFW_invoke_FramebufferSize);
-            GLFW_invoke_FramebufferSize((void*) showingWindow, windowWidth, windowHeight);
-        }
-        if (GLFW_invoke_WindowSize) {
-            GLFW_invoke_FramebufferSize((void*) showingWindow, windowWidth, windowHeight);
-        }
+    if (!inputReady) return;
+    // NeoForge's early window can register only the window-size callback.
+    GLFW_invoke_FramebufferSize_func *framebuffer = GLFW_invoke_FramebufferSize;
+    if (framebuffer) {
+        hackFix18LWJGL(framebuffer);
+        framebuffer((void *)showingWindow, windowWidth, windowHeight);
     }
+    GLFW_invoke_WindowSize_func *resize = GLFW_invoke_WindowSize;
+    if (resize) resize((void *)showingWindow, windowWidth, windowHeight);
 }
 
 BOOL CallbackBridge_nativeSendChar(jchar codepoint /* jint codepoint */) {
@@ -902,7 +902,7 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
 void CallbackBridge_nativeSendScreenSize(int width, int height) {
     windowWidth = width;
     windowHeight = height;
-    if (!GLFW_invoke_FramebufferSize) {
+    if (!GLFW_invoke_FramebufferSize && !GLFW_invoke_WindowSize) {
         uint32_t windowID = pjSDLWindowID();
         if (windowID) {
             PJSDLEvent event = {0};
