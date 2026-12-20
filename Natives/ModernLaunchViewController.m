@@ -974,8 +974,12 @@
             (paused ? localize(@"下载已暂停", nil) : localize(@"正在准备 Minecraft…", nil))));
         self.progressView.hidden = NO;
         [self.progressView setProgress:(jitReady ? 1.0 : MAX(0.02, MIN(fraction, 1.0))) animated:YES];
-        self.playButton.enabled = !loaderInstalling && !jitEnabling;
+        BOOL loaderTransfer = [notification.userInfo[@"loaderTransfer"] boolValue];
+        self.playButton.enabled = (!loaderInstalling || loaderTransfer) && !jitEnabling;
+        self.detailsButton.hidden = loaderTransfer;
+        if (loaderTransfer && paused) self.statusLabel.text = localize(@"下载已暂停", nil);
     } else {
+        self.detailsButton.hidden = NO;
         BOOL wasStopping =
             [self.statusLabel.text hasPrefix:localize(@"正在停止", nil)];
         self.statusLabel.text = wasStopping ? localize(@"已停止", nil) : localize(@"准备就绪", nil);

@@ -94,6 +94,16 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
     if (![self matchesManifest:version]) return NO;
     NSMutableDictionary *receipt = [@{@"manifest":version} mutableCopy];
     NSDictionary *data = installer[@"data"];
+    if ([_job[@"pocketjLoader"] isEqual:@"neoforge"] && [data isKindOfClass:NSDictionary.class] &&
+        [data[@"PATCHED"] isKindOfClass:NSDictionary.class]) {
+        NSString *build = _job[@"pocketjLoaderVersion"];
+        NSString *output = data[@"PATCHED"][@"client"];
+        if ([output isEqual:[NSString stringWithFormat:@"[net.neoforged:minecraft-client-patched:%@]",build]])
+            receipt[@"patchedLayout"] = @"minecraft-client-patched";
+        else if ([output isEqual:[NSString stringWithFormat:@"[net.neoforged:neoforge:%@:client]",build]])
+            receipt[@"patchedLayout"] = @"classifier";
+        else if (output) return NO;
+    }
     if ([data isKindOfClass:NSDictionary.class] && [data[@"PATCHED_SHA"] isKindOfClass:NSDictionary.class]) {
         NSString *quoted = data[@"PATCHED_SHA"][@"client"];
         if ([quoted isKindOfClass:NSString.class]) {
@@ -150,7 +160,24 @@ static BOOL validFile(NSString *path, NSDictionary *artifact) {
         BOOL neo = [_job[@"pocketjLoader"] isEqual:@"neoforge"];
         if (!neo && ![build hasPrefix:[mc stringByAppendingString:@"-"]]) build = [NSString stringWithFormat:@"%@-%@",mc,build];
         NSString *jar = [NSString stringWithFormat:neo ? @"libraries/net/neoforged/neoforge/%1$@/neoforge-%1$@-client.jar" : @"libraries/net/minecraftforge/forge/%1$@/forge-%1$@-client.jar",build];
+        if (neo) {
+            NSString *modern = [NSString stringWithFormat:@"libraries/net/neoforged/minecraft-client-patched/%1$@/minecraft-client-patched-%1$@.jar",build];
+            // Older receipts did not record PATCHED. Accept only the exact build.
+            if ([receipt[@"patchedLayout"] isEqual:@"minecraft-client-patched"] ||
+                (!receipt[@"patchedLayout"] && validFile([_root stringByAppendingPathComponent:modern],receipt ?: @{}))) jar = modern;
+        }
         if (!validFile([_root stringByAppendingPathComponent:jar],receipt ?: @{})) return jar;
+        if (neo && !receipt[@"sha1"]) {
+            // NeoForge publishes no PATCHED_SHA. Reject unfinished ZIPs rather
+            // than treating any nonempty partial output as an installed client.
+            NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:[_root stringByAppendingPathComponent:jar]];
+            unsigned long long length = [file seekToEndOfFile];
+            [file seekToFileOffset:length > 65557 ? length - 65557 : 0];
+            NSData *tail = [file readDataOfLength:65557];
+            [file closeFile];
+            NSData *end = [NSData dataWithBytes:"PK\005\006" length:4];
+            if (tail.length < 22 || [tail rangeOfData:end options:NSDataSearchBackwards range:NSMakeRange(0,tail.length-18)].location == NSNotFound) return jar;
+        }
     }
     if (!receipt && [_versionID isEqual:@"1.21.11-forge-61.2.5"]) {
         NSString *jar = @"libraries/net/minecraftforge/forge/1.21.11-61.2.5/forge-1.21.11-61.2.5-client.jar";

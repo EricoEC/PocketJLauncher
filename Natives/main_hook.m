@@ -54,9 +54,26 @@ void hooked___assert_rtn(const char* func, const char* file, int line, const cha
     hooked_abort();
 }
 
+// Only active while running the headless installer. Never block UIKit or
+// wait indefinitely for it while the JVM is shutting down.
+static dispatch_block_t loaderExitNotice;
+void PocketJSetLoaderExitNotice(dispatch_block_t notice) {
+    @synchronized (SurfaceViewController.class) { loaderExitNotice = [notice copy]; }
+}
+
 void hooked_exit(int code) {
     NSLog(@"exit(%d) called", code);
     if (code == 0) {
+        dispatch_block_t notice;
+        @synchronized (SurfaceViewController.class) {
+            notice = loaderExitNotice;
+            loaderExitNotice = nil;
+        }
+        if (notice && !NSThread.isMainThread) {
+            NSLog(@"[Loader Installer] exit(0); verification pending on next launch");
+            dispatch_async(dispatch_get_main_queue(), notice);
+            sleep(2);
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             [UIApplication.sharedApplication performSelector:@selector(suspend)];
         });

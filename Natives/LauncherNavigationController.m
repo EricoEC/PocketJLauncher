@@ -21,6 +21,7 @@
 #import "installer/FabricUtils.h"
 #import "installer/PJLoaderDependencies.h"
 #import "installer/PJLoaderInstallCoordinator.h"
+#import "installer/PJLoaderProgressViewController.h"
 #import "installer/modpack/ModpackAPI.h"
 #import "installer/modpack/ModrinthAPI.h"
 #import "installer/modpack/CurseForgeAPI.h"
@@ -76,6 +77,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 @property(nonatomic, copy) NSString *activeDownloadIdentifier;
 @property(nonatomic, strong) PJLoaderInstallCoordinator *loaderJob;
 @property(nonatomic) double dependencyProgress;
+@property(nonatomic) BOOL preparedMappings;
 @property(nonatomic, strong) PJDownloadRequest *loaderInstallTask;
 @property(nonatomic, strong) NSMutableSet<PJDownloadRequest *> *loaderDependencyRequests;
 @property(nonatomic, weak) UIDocumentPickerViewController *manualPicker;
@@ -120,6 +122,7 @@ static NSString *const LauncherVerifiedCompletesKey =
                         @"active": @(active),
                         @"paused": @(self.currentTaskPaused),
                         @"downloading": @(self.activeTaskRequiresDownload),
+                        @"loaderTransfer": @(self.loaderInstallTask != nil),
                         @"loaderInstalling": @(self.loaderInstallTask != nil || (self.loaderJob && !self.task)),
                         @"jitEnabling": @(self.jitEnabling),
                         @"jitReady": @(self.jitReadyFeedback),
@@ -305,6 +308,12 @@ static NSString *const LauncherVerifiedCompletesKey =
 }
 
 - (void)pauseCurrentLaunchTask {
+    if (self.loaderInstallTask && !self.currentTaskPaused) {
+        self.currentTaskPaused = YES;
+        [PocketJDownloadManager.shared pause];
+        [self postTaskActive:YES];
+        return;
+    }
     if (!self.task || self.currentTaskPaused) {
         return;
     }
@@ -315,6 +324,12 @@ static NSString *const LauncherVerifiedCompletesKey =
 }
 
 - (void)resumeCurrentLaunchTask {
+    if (self.loaderInstallTask && self.currentTaskPaused) {
+        self.currentTaskPaused = NO;
+        [PocketJDownloadManager.shared resume];
+        [self postTaskActive:YES];
+        return;
+    }
     if (!self.task || !self.currentTaskPaused) {
         return;
     }
@@ -327,6 +342,7 @@ static NSString *const LauncherVerifiedCompletesKey =
 - (void)cancelCurrentLaunchTask {
     MinecraftResourceDownloadTask *task = self.task;
     PJDownloadRequest *loaderTask = self.loaderInstallTask;
+    if (loaderTask && self.currentTaskPaused) [PocketJDownloadManager.shared resume];
     if (!task && !loaderTask && !self.jitEnabling) {
         return;
     }
@@ -769,22 +785,13 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             [self postTaskActive:NO];
             if (![self isCurrentLoaderJob:job]) { self.loaderJob = nil; return; }
             if (!issue) { [self acceptVerifiedLoader:job]; return; }
-            // One recovery attempt after process termination; never loop on a bad patch.
-            BOOL patch = [job.job[@"stage"] hasPrefix:@"patch"];
-            if ([job.job[@"stage"] isEqual:@"patch-retry"]) {
-                [self loaderFailed:[NSString stringWithFormat:localize(@"文件缺失或校验失败：%@",nil),issue] job:job];
+            // A restart is a verification boundary, never permission to rerun Java.
+            if ([job.job[@"stage"] hasPrefix:@"patch"]) {
+                [self loaderFailed:[NSString stringWithFormat:localize(@"%@ 校验失败：%@",nil),job.versionID,issue] job:job];
                 return;
             }
-            if (patch) {
-                NSMutableDictionary *retry = job.job.mutableCopy;
-                retry[@"pocketjActiveVariant"] = job.job[@"variant"];
-                [job clear];
-                job = [[PJLoaderInstallCoordinator alloc] initAt:job.root identity:self.selectedDownloadIdentifier profile:retry repair:YES];
-                self.loaderJob = job;
-            }
             NSError *error = nil;
-            BOOL recovering = patch || [job.job[@"stage"] isEqual:@"retry"];
-            if (![job checkpoint:recovering ? @"retry" : @"prepare" error:&error]) {
+            if (![job checkpoint:@"prepare" error:&error]) {
                 [self loaderFailed:error.localizedDescription job:job]; return;
             }
             // The ordinary resource task verifies and reuses the vanilla client,
@@ -803,27 +810,34 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self invokeAfterJITEnabled:^{
         if (![self isCurrentLoaderJob:job] || self.loaderJob || self.task) return;
         NSError *error = nil;
-        NSString *stage = [job.job[@"stage"] isEqual:@"retry"] ? @"patch-retry" : @"patch";
+        NSString *stage = @"patch";
         NSString *workspace = [job stagingDirectory:&error];
-        if (!workspace || ![job checkpoint:stage error:&error]) {
+        if (!workspace || (self.preparedMappings && ![[NSData data] writeToFile:[workspace stringByAppendingPathComponent:@"mapped"] options:NSDataWritingAtomic error:&error]) ||
+            ![job checkpoint:stage error:&error]) {
             [self loaderFailed:error.localizedDescription job:job]; return;
         }
         self.loaderJob = job;
         self.activeDownloadIdentifier = self.selectedDownloadIdentifier;
         self.launchTaskPhase = [NSString stringWithFormat:localize(@"正在生成 %@ %@ 客户端…",nil),loader.capitalizedString,loaderVersion];
         [self postTaskActive:YES];
-        UIAlertController *progress = [UIAlertController alertControllerWithTitle:self.launchTaskPhase
-            message:localize(@"请保持前台。如应用自动退出，重新打开 PocketJ 即可继续验证。",nil) preferredStyle:UIAlertControllerStyleAlert];
+        NSString *name = [NSString stringWithFormat:@"%@ %@", [loader isEqual:@"neoforge"] ? @"NeoForge" : @"Forge", loaderVersion];
+        PJLoaderProgressViewController *progress = [[PJLoaderProgressViewController alloc] initWithName:name workspace:workspace];
         [self presentViewController:progress animated:YES completion:^{
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                PocketJSetLoaderExitNotice(^{ [progress finishMonitoring]; });
                 int result = PocketJLaunchLoader(path, workspace, PocketJRequiredJavaVersionForMinecraft(minecraftVersion));
+                PocketJSetLoaderExitNotice(nil);
                 NSString *invalid = result ? nil : job.invalidFile;
+                BOOL cancelled = [NSFileManager.defaultManager fileExistsAtPath:[workspace stringByAppendingPathComponent:@"cancel"]];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [progress dismissViewControllerAnimated:YES completion:^{
                         self.loaderJob = nil;
                         self.activeDownloadIdentifier = nil;
                         [self postTaskActive:NO];
-                        if (result != 0) [self loaderFailed:[NSString stringWithFormat:localize(@"生成客户端失败（%d）",nil),result] job:job];
+                        if (cancelled) {
+                            [job clear];
+                            showDialog(localize(@"已取消安装",nil),PocketJLoaderJVMUsed() ? localize(@"已保留下载文件。请重新打开 PocketJ 后继续。",nil) : @"");
+                        } else if (result != 0) [self loaderFailed:[NSString stringWithFormat:localize(@"生成客户端失败（%d）",nil),result] job:job];
                         else {
                             if (invalid) [self loaderFailed:invalid job:job];
                             else [self acceptVerifiedLoader:job];
@@ -839,6 +853,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                                        identity:(NSString *)identity task:(PJDownloadRequest *)task
                                      completion:(void (^)(NSString *failure))completion {
     PJLoaderInstallCoordinator *job = self.loaderJob;
+    self.dependencyProgress = 0;
     self.launchTaskPhase = localize(@"正在准备加载器依赖…", nil);
     self.progressText.text = self.launchTaskPhase;
     [self postTaskActive:YES];
@@ -850,6 +865,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         NSDictionary *version = PJLoaderJSONDictionary([archive extractDataFromFile:versionEntry error:nil]);
         NSArray<NSString *> *files = [archive listFilenames:nil];
         NSArray *plan = profile && files ? PJLoaderDependencyPlan(@[profile, version ?: @{}], [NSSet setWithArray:files]) : nil;
+        NSString *mc = job.job[@"pocketjMinecraftVersion"];
+        NSString *base = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"versions/%1$@/%1$@.json",mc]];
+        NSDictionary *mapping = PJLoaderMapping(profile, PJLoaderJSONDictionary([NSData dataWithContentsOfFile:base]));
+        if (mapping) plan = [plan arrayByAddingObject:mapping];
         NSString *instance = root.stringByResolvingSymlinksInPath;
         NSString *local = [instance stringByAppendingPathComponent:@"libraries"];
         NSString *shared = [PocketJSharedResources sharedLibraryRoot].stringByResolvingSymlinksInPath;
@@ -889,6 +908,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             if (self.loaderInstallTask != task) return;
             if (failure || !requests.count || ![identity isEqual:self.selectedDownloadIdentifier] ||
                 ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) { completion(failure); return; }
+            self.preparedMappings = mapping != nil;
             NSUInteger total = requests.count;
             self.loaderDependencyRequests = [NSMutableSet setWithArray:requests];
             __weak typeof(self) weakSelf = self;
@@ -1042,7 +1062,16 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                     [current loaderFailed:failure job:job];
                     return;
                 }
-                [current presentPendingLoaderInstallerAtPath:target loader:loader minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
+                // Reusing a valid patched client after repairing a Maven file needs no JVM.
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                    NSString *issue = job.invalidFile;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (current.loaderJob != job) return;
+                        if (![current isCurrentLoaderJob:job]) { current.loaderJob = nil; return; }
+                        if (!issue) [current acceptVerifiedLoader:job];
+                        else [current presentPendingLoaderInstallerAtPath:target loader:loader minecraftVersion:minecraftVersion loaderVersion:loaderVersion];
+                    });
+                });
             }];
             return;
         }
@@ -1072,7 +1101,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [NSNotificationCenter.defaultCenter postNotificationName:@"LauncherProfilesDidChangeNotification" object:nil];
         [owner launchMinecraft:nil];
     };
+    self.preparedMappings = NO;
     self.dependencyProgress = 0;
+    request.progress = ^(double fraction) {
+        typeof(self) owner = weakSelf;
+        if (owner.loaderInstallTask != weakRequest || owner.loaderDependencyRequests.count) return;
+        owner.dependencyProgress = fraction;
+        [owner postTaskActive:YES];
+    };
     self.loaderInstallTask = request;
     self.launchTaskPhase = localize(@"正在下载模组加载器…", nil);
     [self postTaskActive:YES];

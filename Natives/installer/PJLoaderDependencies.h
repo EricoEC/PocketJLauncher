@@ -69,3 +69,28 @@ static inline NSArray<NSDictionary *> *PJLoaderDependencyPlan(NSArray<NSDictiona
     for (NSString *path in [byPath.allKeys sortedArrayUsingSelector:@selector(compare:)]) [plan addObject:byPath[path]];
     return plan;
 }
+
+// NeoForge's unsanitized DOWNLOAD_MOJMAPS is byte-identical to the official
+// client_mappings file. Forge --sanitize is a transformation, not a download.
+static inline NSDictionary *PJLoaderMapping(NSDictionary *profile, NSDictionary *vanilla) {
+    NSString *mc = profile[@"minecraft"];
+    if (![mc isKindOfClass:NSString.class] || ![mc isEqual:vanilla[@"id"]] ||
+        ![profile[@"processors"] isKindOfClass:NSArray.class] || ![profile[@"data"] isKindOfClass:NSDictionary.class]) return nil;
+    id maps = profile[@"data"][@"MOJMAPS"];
+    NSString *coord = [maps isKindOfClass:NSDictionary.class] ? maps[@"client"] : nil;
+    if (![coord isKindOfClass:NSString.class] || ![coord hasPrefix:@"[net.minecraft:client:"] || ![coord hasSuffix:@":mappings@txt]"]) return nil;
+    NSString *version = [coord componentsSeparatedByString:@":"][2];
+    if (![version isEqual:mc] && ![version hasPrefix:[mc stringByAppendingString:@"-"]]) return nil;
+    if ([version rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789.-_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"] invertedSet]].location != NSNotFound) return nil;
+    NSDictionary *asset = [vanilla[@"downloads"] isKindOfClass:NSDictionary.class] ? vanilla[@"downloads"][@"client_mappings"] : nil;
+    if (![asset isKindOfClass:NSDictionary.class] || ![asset[@"sha1"] isKindOfClass:NSString.class] || [asset[@"sha1"] length] != 40 ||
+        ![asset[@"url"] isKindOfClass:NSString.class] || ![asset[@"size"] isKindOfClass:NSNumber.class]) return nil;
+    NSURL *url = [NSURL URLWithString:asset[@"url"]];
+    if (![url.scheme isEqual:@"https"] || ![url.host isEqual:@"piston-data.mojang.com"] || url.user || url.password) return nil;
+    for (id step in profile[@"processors"]) {
+        if (![step isKindOfClass:NSDictionary.class] || ![step[@"args"] isEqual:@[@"--task",@"DOWNLOAD_MOJMAPS",@"--version",mc,@"--side",@"{SIDE}",@"--output",@"{MOJMAPS}"]]) continue;
+        return @{@"name":coord, @"url":url, @"sha1":asset[@"sha1"], @"size":asset[@"size"],
+                 @"path":[NSString stringWithFormat:@"net/minecraft/client/%1$@/client-%1$@-mappings.txt",version]};
+    }
+    return nil;
+}

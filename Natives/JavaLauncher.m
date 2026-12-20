@@ -715,16 +715,19 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
     if (launchJar) {
         classpath = [classpath stringByAppendingFormat:@":%@", launchTarget];
     }
-    // Match the tested java -jar invocation. The normal launcher preloads
-    // Cacio and its own classpath (including a different Gson version).
-    if (!isLoaderInstaller) {
+    // Keep the installer first and exclude the game libraries (notably Gson).
+    if (isLoaderInstaller) {
+        margv[++margc] = "-cp";
+        margv[++margc] = [NSString stringWithFormat:@"%@:%@/launcher.jar",launchTarget,librariesPath].UTF8String;
+        margv[++margc] = "com.erico.pocketj.LoaderRunner";
+    } else {
         margv[++margc] = "-cp";
         margv[++margc] = classpath.UTF8String;
         margv[++margc] = "com.erico.pocketj.PocketJLauncher";
     }
 
     if (launchJar) {
-        margv[++margc] = "-jar";
+        if (!isLoaderInstaller) margv[++margc] = "-jar";
     } else {
         margv[++margc] = username.UTF8String;
     }
@@ -735,14 +738,10 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
         margv[++margc] = [launchTarget UTF8String];
     }
     if (isLoaderInstaller) {
-        // Install the loader without its Swing window. The installer writes
-        // versions/ and libraries/ into the target and exits with a status
-        // code, which is what the verification step inspects afterwards.
-        // The target uses a URI-safe alias because the default path contains
-        // a space, which the installer turns into an invalid URI.
         NSString *installTarget = PocketJURISafeGameRoot(gameDir);
-        margv[++margc] = "--installClient";
-        margv[++margc] = [installTarget UTF8String];
+        margv[++margc] = installTarget.UTF8String;
+        if ([NSFileManager.defaultManager fileExistsAtPath:[workspace stringByAppendingPathComponent:@"mapped"]])
+            margv[++margc] = "mapped";
         NSLog(@"[Loader Installer] Running headless install into %@", installTarget);
     }
     //margv[++margc] = "ghidra.GhidraRun";

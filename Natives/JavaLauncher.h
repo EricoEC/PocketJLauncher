@@ -22,3 +22,5 @@ int PocketJRequiredJavaVersionForMinecraft(NSString *versionID);
 
 int PocketJLaunchLoader(NSString *jar, NSString *workspace, int minVersion);
 BOOL PocketJLoaderJVMUsed(void);
+
+void PocketJSetLoaderExitNotice(dispatch_block_t notice);
