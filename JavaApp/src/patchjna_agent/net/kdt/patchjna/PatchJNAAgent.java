@@ -58,7 +58,7 @@ public class PatchJNAAgent implements ClassFileTransformer {
         if (className.equals("com/mojang/blaze3d/platform/MacosUtil")) {
             try {
                 transformeredByteCode = disableMacosWindowMenuJNA(classfileBuffer);
-                System.out.println("[PocketJ iOS] Skipped desktop macOS window-menu integration");
+                System.out.println("[PocketJ iOS] Skipped desktop macOS window integration");
             } catch (Exception e) {
                 System.err.println("[PocketJ iOS] MacosUtil patch failed: " + e);
                 e.printStackTrace();
@@ -482,12 +482,15 @@ public class PatchJNAAgent implements ClassFileTransformer {
             int attributeCount = u2(source, offset + 6);
             int attributesOffset = offset + 8;
             int end = skipAttributes(source, attributesOffset, attributeCount);
-            boolean target = "disableCloseWindowMenuItem".equals(utf8[nameIndex]) &&
-                "()V".equals(utf8[descriptorIndex]);
+            // FancyMenu on Forge 1.20.1 calls the SRG name directly. iOS has
+            // neither an NSApplication dock icon nor a desktop window menu.
+            boolean menu = "disableCloseWindowMenuItem".equals(utf8[nameIndex]) && "()V".equals(utf8[descriptorIndex]);
+            boolean icon = ("m_247671_".equals(utf8[nameIndex]) || "loadIcon".equals(utf8[nameIndex])) &&
+                "(Lnet/minecraft/server/packs/resources/IoSupplier;)V".equals(utf8[descriptorIndex]);
+            boolean target = (menu || icon) && (access & 0x0508) == 0x0008;
             if (!target) {
                 out.write(source, start, end - start);
             } else {
-                if (changed) throw new IOException("Duplicate MacosUtil target method");
                 writeU2(out, access);
                 writeU2(out, nameIndex);
                 writeU2(out, descriptorIndex);
@@ -512,7 +515,7 @@ public class PatchJNAAgent implements ClassFileTransformer {
                 writeU2(out, codeIndex);
                 out.writeInt(13);
                 writeU2(out, 0); // max_stack
-                writeU2(out, 0); // max_locals
+                writeU2(out, icon ? 1 : 0); // max_locals
                 out.writeInt(1);
                 out.writeByte(0xb1); // return
                 writeU2(out, 0); // exception_table_length

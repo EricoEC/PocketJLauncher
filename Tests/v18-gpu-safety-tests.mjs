@@ -65,6 +65,17 @@ int main(int argc, char **argv) {
         for (NSString *jar in @[@"embeddium-0.3.31+mc1.20.1.jar", @"oculus-mc1.20.1-1.8.0.jar.disabled", @"oculus-extra.jar"])
             assert([fm createFileAtPath:[mods stringByAppendingPathComponent:jar] contents:nil attributes:nil]);
         assert(!warns(root, @"auto"));
+        NSString *physics = [mods stringByAppendingPathComponent:@"physics-mod-3.0.14-mc-1.20.1-forge.jar"];
+        BOOL (^physicsWarning)(void) = ^BOOL {
+            NSArray *issues = [PocketJCompatPreflight checkGameDirectory:root minecraftVersion:@"1.20.1"
+                loader:@"forge" loaderVersion:@"47.4.10" renderer:@"auto"];
+            return [[[PocketJCompatPreflight userVisibleIssues:issues] valueForKey:@"identifier"] containsObject:@"physx-desktop-3.0.14"];
+        };
+        assert(!physicsWarning());
+        assert([fm createFileAtPath:physics contents:nil attributes:nil]);
+        assert(physicsWarning());
+        assert([fm moveItemAtPath:physics toPath:[physics stringByAppendingPathExtension:@"disabled"] error:NULL]);
+        assert(!physicsWarning());
         assert([fm createFileAtPath:[mods stringByAppendingPathComponent:@"Oculus-mc1.20.1-1.8.0.JAR"] contents:nil attributes:nil]);
         assert(warns(root, @"auto") && warns(root, @"libmobileglues.dylib") && warns(root, @"libtinygl4angle.dylib"));
         assert(!warns(root, @"libOSMesa.8.dylib") && !warns(root, @"libMoltenVK.dylib"));

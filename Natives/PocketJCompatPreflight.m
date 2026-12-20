@@ -155,6 +155,17 @@
     BOOL hasOptiFine = [self modsContain:mods keyword:@"optifine"];
     BOOL hasRendererMod = hasSodium || hasIris;
 
+    // The desktop PhysX JNI binary in this specific pack cannot run on iOS.
+    // Only inspect this variant, not sibling/parent mod folders.
+    NSString *physics = @"physics-mod-3.0.14-mc-1.20.1-forge.jar";
+    if ([loader.lowercaseString isEqual:@"forge"] && [minecraftVersion isEqual:@"1.20.1"] &&
+        [NSFileManager.defaultManager fileExistsAtPath:[[gameDirectory stringByAppendingPathComponent:@"mods"] stringByAppendingPathComponent:physics]]) {
+        [issues addObject:[[PJCompatIssue alloc] initWithSeverity:PJCompatSeverityCritical
+            identifier:@"physx-desktop-3.0.14" title:@"Physics Mod 3.0.14 无法加载桌面版 PhysX"
+            detail:@"该模组依赖 macOS 原生库，iOS 会拒绝加载。重新下载游戏资源无法解决。"
+            suggestion:@"建议仅停用 Physics Mod，保留其他模组和存档。"]];
+    }
+
     // 1. Sodium and the LWJGL version.
     if (hasSodium) {
         NSString *required = [self requiredLWJGLVersionForMinecraftVersion:minecraftVersion];

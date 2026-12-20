@@ -670,9 +670,10 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         NSArray *files = [fm contentsOfDirectoryAtPath:mods error:nil];
         for (PJCompatIssue *issue in visible) {
             BOOL oculus = [issue.identifier isEqual:@"metal-embeddium-oculus"];
-            if (!oculus && ![issue.identifier isEqual:@"sodium-optifine"]) continue;
-            NSString *target = oculus ? @"Oculus" : @"OptiFine";
-            NSString *pattern = [NSString stringWithFormat:@"^%@(?:[-_](?:mc|forge[-_]?)?[0-9].*)?[.]jar$",target];
+            BOOL physics = [issue.identifier isEqual:@"physx-desktop-3.0.14"];
+            if (!physics && !oculus && ![issue.identifier isEqual:@"sodium-optifine"]) continue;
+            NSString *target = physics ? @"Physics Mod" : oculus ? @"Oculus" : @"OptiFine";
+            NSString *pattern = physics ? @"^physics-mod-3[.]0[.]14-mc-1[.]20[.]1-forge[.]jar$" : [NSString stringWithFormat:@"^%@(?:[-_](?:mc|forge[-_]?)?[0-9].*)?[.]jar$",target];
             NSArray *matches = [files filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF MATCHES[c] %@",pattern]];
             if (matches.count != 1) continue;
             NSString *file = matches.firstObject;
