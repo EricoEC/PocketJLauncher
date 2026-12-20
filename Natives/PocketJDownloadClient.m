@@ -59,7 +59,7 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
         // The add-on downloads share one manager, so the concurrency limit and
         // the source list are the same as for every other download.
         _manager = [PocketJDownloadManager new];
-        _manager.maxConcurrentDownloads = 4;
+        [_manager enableUserConcurrencyPolicy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
             [self pruneStagingAtRoot:[cache stringByAppendingPathComponent:@"PocketJDownloads"]
@@ -153,7 +153,6 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
         }
     };
     job.request = request;
-    self.manager.maxConcurrentDownloads = getPrefBool(@"network.serial_downloads") ? 1 : 4;
     [self.manager enqueueRequest:request];
 }
 

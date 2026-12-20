@@ -6,6 +6,7 @@ import mmap
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -112,6 +113,15 @@ def main():
     args = parser.parse_args()
     args.app = args.app.resolve(); args.output = args.output.resolve()
     assert args.app.is_dir() and args.app.suffix == '.app'
+    header = SOURCE / 'Natives/CurseForgeSecrets.local.h'
+    key = re.search(rb'^\s*#define[ \t]+POCKETJ_CURSEFORGE_API_KEY[ \t]+@"([^"\r\n]+)"',
+                    header.read_bytes() if header.is_file() else b'', re.MULTILINE)
+    if not key or not key[1].strip():
+        parser.error('Missing configured CurseForge credential; refusing to package a release.')
+    key = key[1]
+    app_executable = plist((args.app / 'Info.plist').read_bytes())['CFBundleExecutable']
+    if key not in (args.app / app_executable).read_bytes():
+        parser.error('Built app does not contain the configured CurseForge credential; rebuild before packaging.')
     version = bundle_version(args.app)
     cache = Path.home() / f'Library/Caches/PocketJLauncher/v{version}'
     cache.mkdir(parents=True, exist_ok=True)
@@ -149,6 +159,8 @@ def main():
             with zipfile.ZipFile(archive) as zipped:
                 assert zipped.testzip() is None
                 assert all(n.startswith('Payload/') for n in zipped.namelist())
+                if key not in zipped.read(f'Payload/PocketJLauncher.app/{app_executable}'):
+                    raise RuntimeError('Packaged executable lacks the configured CurseForge credential.')
                 root_info = plist(zipped.read('Payload/PocketJLauncher.app/Info.plist'))
                 assert root_info['CFBundleShortVersionString'] == version
             staged.append((archive, args.output / name))

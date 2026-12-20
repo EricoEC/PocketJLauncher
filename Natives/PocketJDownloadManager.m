@@ -1,6 +1,9 @@
 #include "PocketJEnvironment.h"
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
+#import "PocketJPreferenceAccess.h"
+
+NSNotificationName const PocketJDownloadConcurrencyDidChange = @"PocketJDownloadConcurrencyDidChange";
 
 #import <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -761,6 +764,7 @@ static void PJClassifySourceHost(NSString *host,
 @property(nonatomic) BOOL checkpointPending;
 // Index of the first non-terminal registration. Protected by stateLock.
 @property(nonatomic) NSUInteger queueHead;
+@property(nonatomic) BOOL usesUserConcurrencyPolicy;
 @end
 
 @implementation PocketJDownloadManager
@@ -768,7 +772,10 @@ static void PJClassifySourceHost(NSString *host,
 + (instancetype)shared {
     static PocketJDownloadManager *manager;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ manager = [PocketJDownloadManager new]; });
+    dispatch_once(&once, ^{
+        manager = [PocketJDownloadManager new];
+        [manager enableUserConcurrencyPolicy];
+    });
     return manager;
 }
 
@@ -798,12 +805,28 @@ static void PJClassifySourceHost(NSString *host,
     return self;
 }
 
+- (void)enableUserConcurrencyPolicy {
+    self.usesUserConcurrencyPolicy = YES;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(concurrencyPreferenceChanged:)
+        name:PocketJDownloadConcurrencyDidChange object:nil];
+}
+
+- (void)concurrencyPreferenceChanged:(NSNotification *)notification {
+    [self pumpQueue];
+}
+
+- (NSInteger)effectiveConcurrencyLimit {
+    if (!self.usesUserConcurrencyPolicy) return MAX(1, self.maxConcurrentDownloads);
+    if (getPrefBool(@"network.serial_downloads")) return 1;
+    return PocketJSourceRegistry.shared.isOnCellularNetwork ? 4 : 12;
+}
+
 - (NSURLSession *)createSession {
     NSURLSessionConfiguration *configuration =
         [NSURLSessionConfiguration defaultSessionConfiguration];
     configuration.URLCache = nil;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    configuration.HTTPMaximumConnectionsPerHost = 6;
+    configuration.HTTPMaximumConnectionsPerHost = 12;
     configuration.timeoutIntervalForRequest = 30;
     configuration.timeoutIntervalForResource = 60 * 30;
     return [NSURLSession sessionWithConfiguration:configuration
@@ -1571,7 +1594,7 @@ static void PJClassifySourceHost(NSString *host,
             NSUInteger generation = 0;
 
             [self.stateLock lock];
-            NSInteger limit = MAX(1, self.maxConcurrentDownloads);
+            NSInteger limit = [self effectiveConcurrencyLimit];
             if (self.cancelled || self.paused || (NSInteger)self.activeGroupsByPath.count >= limit) {
                 [self.stateLock unlock];
                 break;
@@ -1665,7 +1688,7 @@ static void PJClassifySourceHost(NSString *host,
                                     error:PJDownloadError(400, @"目标文件路径为空。")];
                 continue;
             }
-            if ((NSInteger)self.activeGroupsByPath.count >= MAX(1, self.maxConcurrentDownloads)) {
+            if ((NSInteger)self.activeGroupsByPath.count >= [self effectiveConcurrencyLimit]) {
                 [self.stateLock unlock];
                 break;
             }

@@ -44,6 +44,8 @@ const stats = {
     ranges: Object.create(null),
     activeLimitCount: 0,
     peakLimitCount: 0,
+    peakSerialCount: 0,
+    activeSerialCount: 0,
 };
 
 function recordHit(path, req) {
@@ -106,7 +108,7 @@ function serveSlowPayload(req, res, payload, totalDelayMs, chunks, onDone) {
         finished = true;
         if (onDone) onDone();
     };
-    req.on('close', finish);
+    res.on('finish', finish);
     res.on('close', finish);
     const sendNext = () => {
         if (finished || res.writableEnded || res.destroyed) {
@@ -114,11 +116,13 @@ function serveSlowPayload(req, res, payload, totalDelayMs, chunks, onDone) {
             return;
         }
         const end = Math.min(payload.length, offset + chunkSize);
-        res.write(payload.subarray(offset, end));
+        const chunk = payload.subarray(offset, end);
         offset = end;
         if (offset >= payload.length) {
-            res.end(() => finish());
+            finish();
+            res.end(chunk);
         } else {
+            res.write(chunk);
             setTimeout(sendNext, stepMs);
         }
     };
@@ -271,6 +275,11 @@ const server = http.createServer((req, res) => {
         serveSlowPayload(req, res, payloadA, 300, 6);
         return;
     }
+    if (urlPath.startsWith('/slow-serial-')) {
+        stats.peakSerialCount = Math.max(++stats.activeSerialCount, stats.peakSerialCount);
+        serveSlowPayload(req, res, payloadB, 220, 4, () => --stats.activeSerialCount);
+        return;
+    }
     if (urlPath.startsWith('/slow-limit-')) {
         stats.activeLimitCount++;
         if (stats.activeLimitCount > stats.peakLimitCount) {
@@ -306,7 +315,8 @@ const harness = `
 /* Stubs for the launcher preference access. */
 id getPrefObject(NSString *key) { return nil; }
 void setPrefObject(NSString *key, id value) { }
-BOOL getPrefBool(NSString *key) { return NO; }
+static BOOL serialDownloads;
+BOOL getPrefBool(NSString *key) { return [key isEqual:@"network.serial_downloads"] && serialDownloads; }
 
 static NSString *root;
 static NSString *baseURL;
@@ -341,7 +351,7 @@ static BOOL waitFor(PocketJDownloadManager *manager, NSUInteger expected, NSTime
 }
 
 static NSDictionary *fetchStats(void) {
-    NSData *data = [NSData dataWithContentsOfURL:endpointURL(@"/stats")];
+    NSData *data = [NSData dataWithContentsOfURL:endpointURL([@"/stats?nonce=" stringByAppendingString:NSUUID.UUID.UUIDString])];
     assert(data.length > 0);
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     assert([json isKindOfClass:NSDictionary.class]);
@@ -812,8 +822,9 @@ int main(void) {
             assert([[NSData dataWithContentsOfFile:contestedPath] isEqualToData:refB]);
         }
 
-        /* 13. Concurrency cap enforcement (maxConcurrentDownloads = 2 for 4 slow files). */
+        /* 13. Explicit concurrency cap on an independent manager. */
         {
+            PocketJDownloadManager *manager = [PocketJDownloadManager new];
             manager.maxConcurrentDownloads = 2;
             NSMutableArray<PJDownloadRequest *> *batch = [NSMutableArray array];
             for (int i = 1; i <= 4; i++) {
@@ -831,6 +842,28 @@ int main(void) {
             assert(manager.finishedCount == 4);
             NSInteger peak = [fetchStats()[@"peakLimitCount"] integerValue];
             assert(peak >= 1 && peak <= 2);
+        }
+
+        /* The preference applies to a manager already created before the switch. */
+        {
+            PocketJDownloadManager *userManager = [PocketJDownloadManager new];
+            [userManager enableUserConcurrencyPolicy];
+            serialDownloads = YES;
+            NSMutableArray *batch = [NSMutableArray array];
+            for (int i = 1; i <= 4; i++) {
+                NSString *name = [NSString stringWithFormat:@"serial-%d", i];
+                PJDownloadRequest *req = [[PJDownloadRequest alloc] initWithIdentifier:name
+                    remoteURL:endpoint([@"/slow-" stringByAppendingString:name])
+                    localPath:[root stringByAppendingPathComponent:name] sourceIdentifier:nil];
+                req.sha512 = sha512B;
+                [batch addObject:req];
+            }
+            [userManager registerRequests:batch];
+            [userManager start];
+            assert(waitFor(userManager, 4, 15));
+            assert(userManager.finishedCount == 4);
+            assert([fetchStats()[@"peakSerialCount"] integerValue] == 1);
+            serialDownloads = NO;
         }
 
         /* 14. cancelRequest: aborts an in-flight download promptly and keeps .part on disk. */

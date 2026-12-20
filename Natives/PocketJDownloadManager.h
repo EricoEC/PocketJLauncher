@@ -106,9 +106,12 @@ FOUNDATION_EXPORT NSNotificationName const PocketJDownloadSourceDidChangeNotific
 /// verifies every file, resumes interrupted transfers and falls back to the
 /// next candidate source when one keeps failing.
 /// See PLAN_v1.8.md P2-01 and P2-02.
+FOUNDATION_EXPORT NSNotificationName const PocketJDownloadConcurrencyDidChange;
+
 @interface PocketJDownloadManager : NSObject
 
 + (instancetype)shared;
+- (void)enableUserConcurrencyPolicy;
 
 /// How many files are fetched at the same time. Defaults to 5.
 @property(nonatomic) NSInteger maxConcurrentDownloads;

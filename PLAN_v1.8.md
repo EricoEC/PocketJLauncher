@@ -968,3 +968,7 @@ GET .../s/key=jei
 HTTP 200 · 1.68s · 29,843 B
 [{"data":{"abbr":"JEI","chinese_name":"JEI物品管理器","sub_name":"Just Enough Items"}}]
 ```
+
+## 正式交付硬门槛：CurseForge
+
+遵循 [核心发布条款](AGENTS.md)。保留维护者配置；三个最终包均须验证内置现有 API Key，且玩家无需自行注册。无 Key 不是有效候选。先用已配置的环境构建，打包脚本必须拒绝空配置或无 Key 二进制，再核对三个归档和 SHA-256。

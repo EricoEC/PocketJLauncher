@@ -1120,7 +1120,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [owner postTaskActive:NO];
         if (![identity isEqual:owner.selectedDownloadIdentifier] || ![root isEqual:@(PocketJGetEnv("POCKETJ_GAME_DIR"))]) { owner.loaderJob = nil; return; }
         if (!success) {
-            if (job) { [owner loaderFailed:error.localizedDescription ?: localize(@"加载器下载或校验失败。",nil) job:job]; return; }
+            if (job) {
+                NSString *reason = error.localizedDescription ?: localize(@"加载器下载或校验失败。",nil);
+                if ([loader isEqual:@"forge"] && [error.domain isEqual:@"PocketJ.Download"] && (error.code == 404 || error.code == 410)) {
+                    reason = [NSString stringWithFormat:localize(@"Forge %@ 的安装器在所选下载源不可用。旧版本可能仍列在索引中，但没有可下载的安装器。请选择同一 Minecraft 版本下的其他 Forge 构建。",nil), artifact];
+                }
+                [owner loaderFailed:reason job:job];
+                return;
+            }
             showDialog(localize(@"加载器安装失败", nil), error.localizedDescription ?: localize(@"加载器文件校验失败。", nil));
             return;
         }
@@ -1696,7 +1703,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 // KVO only paints the progress view. Only the sealed batch can advance installation.
 - (void)bindStageCompletion:(MinecraftResourceDownloadTask *)task {
     __weak typeof(self) weakSelf = self;
-    PocketJDownloadManager.shared.maxConcurrentDownloads = getPrefBool(@"network.serial_downloads") ? 1 : (PocketJSourceRegistry.shared.isOnCellularNetwork ? 4 : 8);
     self.sampleTime = 0;
     self.lastProgressPaint = 0;
     __weak MinecraftResourceDownloadTask *weakTask = task;

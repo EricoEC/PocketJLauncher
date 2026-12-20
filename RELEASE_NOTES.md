@@ -12,8 +12,8 @@
 
 覆盖安装前请备份重要世界和自定义控制布局。签名身份变化可能影响钥匙串访问；JIT 和内存权限由系统与签名共同决定。
 
-> **CurseForge**：公开包不内置开发者的私人 API Key。需要官方密钥的搜索与下载入口可能不可用；可使用 Modrinth，或在私有构建中配置 `Natives/CurseForgeSecrets.local.h`。
-> Public builds omit private CurseForge credentials. Key-dependent features may be unavailable; use Modrinth or configure your own key for a private build.
+> **CurseForge**：正式安装包内置维护者配置的 API Key，玩家不需要自行注册或配置密钥。作者限制分发的文件仍须按提示手动导入。
+> Release packages come configured for CurseForge. Files whose authors restrict third-party distribution still require manual import.
 
 ## 从实例开始
 

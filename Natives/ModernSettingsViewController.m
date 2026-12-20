@@ -15,6 +15,7 @@
 #import "ModernUITheme.h"
 #import "PocketJCommunity.h"
 #import "PocketJSourceRegistry.h"
+#import "PocketJDownloadManager.h"
 #import "PocketJSourceListViewController.h"
 #import "PocketJUpdateChecker.h"
 #import "PocketJUpdatePrompt.h"
@@ -1056,6 +1057,9 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
         return;
     }
     setPrefBool([self preferenceKeyForItem:item], control.isOn);
+    if ([item[@"key"] isEqualToString:@"serial_downloads"]) {
+        [NSNotificationCenter.defaultCenter postNotificationName:PocketJDownloadConcurrencyDidChange object:nil];
+    }
     if ([item[@"key"] isEqualToString:@"debug_logging"]) {
         debugLogEnabled = control.isOn;
     }
