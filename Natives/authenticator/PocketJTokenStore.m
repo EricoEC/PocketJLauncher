@@ -3,12 +3,15 @@
 #import <Security/Security.h>
 
 static NSString *const PocketJTokenService = @"PocketJ.AccountToken";
-/// The service the accounts used before the key was unified.
-static NSString *const PocketJLegacyMicrosoftService = @"AccountToken";
-/// The service the third party accounts used before the key was unified.
-static NSString *const PocketJLegacyYggdrasilService = @"PocketJ.Yggdrasil";
-
-static NSString *PocketJTokenLastFailure;
+// Account status reads and Java startup can run on different threads.
+static NSString *const PJReadFailure = @"PocketJ.TokenReadFailure";
+static void PJRecordReadStatus(OSStatus status) {
+    NSString *reason = status == errSecSuccess ? nil :
+        status == errSecItemNotFound ? @"missing" :
+        status == errSecInteractionNotAllowed ? @"locked" :
+        status == errSecDecode ? @"unreadable" : [NSString stringWithFormat:@"keychain-%d", (int)status];
+    NSThread.currentThread.threadDictionary[PJReadFailure] = reason;
+}
 
 @interface PocketJTokenStore ()
 + (NSMutableDictionary *)queryForService:(NSString *)service account:(NSString *)account;
@@ -40,7 +43,7 @@ static NSString *PocketJTokenLastFailure;
 }
 
 + (NSString *)lastFailureReason {
-    return PocketJTokenLastFailure;
+    return NSThread.currentThread.threadDictionary[PJReadFailure];
 }
 
 + (BOOL)storeTokens:(NSDictionary<NSString *, NSString *> *)tokens
@@ -62,37 +65,31 @@ static NSString *PocketJTokenLastFailure;
         status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
     }
     if (status != errSecSuccess) {
-        NSLog(@"[TokenStore] Could not store the tokens of %@ (OSStatus %d)",
-            storageKey, (int)status);
+        NSLog(@"[TokenStore] Write failed (OSStatus %d)", (int)status);
+        PJRecordReadStatus(status);
         return NO;
     }
     return YES;
 }
 
 + (NSDictionary<NSString *, NSString *> *)tokensForStorageKey:(NSString *)storageKey {
-    if (!storageKey.length) return nil;
+    if (!storageKey.length) { PJRecordReadStatus(errSecParam); return nil; }
     NSMutableDictionary *query = [self queryForService:PocketJTokenService account:storageKey];
     query[(__bridge id)kSecReturnData] = @YES;
     query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
     CFTypeRef result = NULL;
     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    PJRecordReadStatus(status);
     if (status != errSecSuccess) {
-        if (status == errSecInteractionNotAllowed) {
-            PocketJTokenLastFailure = @"locked";
-        } else if (status == errSecItemNotFound) {
-            PocketJTokenLastFailure = @"missing";
-        } else {
-            PocketJTokenLastFailure = [NSString stringWithFormat:@"keychain-%d", (int)status];
-        }
+        if (result) CFRelease(result);
         return nil;
     }
     NSData *data = CFBridgingRelease(result);
-    id parsed = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-    if (![parsed isKindOfClass:NSDictionary.class]) {
-        PocketJTokenLastFailure = @"unreadable";
+    NSDictionary *parsed = [self tokensFromLegacyData:data];
+    if (![parsed[@"accessToken"] length]) {
+        PJRecordReadStatus(errSecDecode);
         return nil;
     }
-    PocketJTokenLastFailure = nil;
     return parsed;
 }
 
@@ -107,22 +104,31 @@ static NSString *PocketJTokenLastFailure;
                 serviceName:(NSString *)serviceName
               toStorageKey:(NSString *)storageKey {
     if (!legacyKey.length || !storageKey.length) return NO;
-    if ([legacyKey isEqualToString:storageKey]) return YES;
+    // Identical account names in DIFFERENT services still need migration.
+    // Never replace current credentials with stale ones on a transient error.
+    if ([self tokensForStorageKey:storageKey]) return YES;
+    if (![[self lastFailureReason] isEqual:@"missing"]) return NO;
     NSMutableDictionary *query = [self queryForService:serviceName account:legacyKey];
     query[(__bridge id)kSecReturnData] = @YES;
     query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
     CFTypeRef result = NULL;
     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
     if (status != errSecSuccess) {
+        PJRecordReadStatus(status);
         if (result) CFRelease(result);
         return NO;
     }
     NSData *data = CFBridgingRelease(result);
     NSDictionary *tokens = [self tokensFromLegacyData:data];
-    if (!tokens.count) return NO;
-    if (![self storeTokens:tokens forStorageKey:storageKey]) return NO;
+    if (![tokens[@"accessToken"] length] ||
+        ([serviceName isEqual:@"AccountToken"] && ![tokens[@"refreshToken"] length])) {
+        PJRecordReadStatus(errSecDecode);
+        return NO;
+    }
+    if (![self storeTokens:tokens forStorageKey:storageKey] ||
+        ![[self tokensForStorageKey:storageKey] isEqual:tokens]) return NO;
     [self removeTokensForService:serviceName account:legacyKey];
-    NSLog(@"[TokenStore] Moved the tokens of %@ to %@.", legacyKey, storageKey);
+    NSLog(@"[TokenStore] Verified legacy migration");
     return YES;
 }
 
@@ -146,7 +152,7 @@ static NSString *PocketJTokenLastFailure;
             return [self stringDictionaryFrom:unarchived];
         }
     } @catch (NSException *exception) {
-        NSLog(@"[TokenStore] Legacy archive could not be read: %@", exception.reason);
+        NSLog(@"[TokenStore] Invalid legacy archive");
         return nil;
     }
     if (error) {

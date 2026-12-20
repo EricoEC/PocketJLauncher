@@ -17,7 +17,9 @@ try {
   version('1.21.11',{libraries:[],mainClass:'net.minecraft.client.main.Main',downloads:{client:{url:'https://invalid.invalid/client.jar'}}});
   const jar = join(root,'versions/1.21.11/1.21.11.jar');
   writeFileSync(jar,'PK\x03\x04fixture');
+  version('forge',{inheritsFrom:'1.21.11',mainClass:'cpw.mods.bootstraplauncher.BootstrapLauncher',arguments:{jvm:['-DignoreList=asm,${version_name}.jar','-Dother=${version_name}']}});
   version('fabric',{inheritsFrom:'1.21.11',mainClass:'KnotClient'});
+  version('knot',{inheritsFrom:'1.21.11',mainClass:'net.fabricmc.loader.impl.launch.knot.KnotClient',libraries:[{name:'net.fabricmc:fabric-loader:0.19.3'}]});
   version('child',{inheritsFrom:'fabric'});
   version('cycle',{inheritsFrom:'cycle'});
   version('bad',{inheritsFrom:'../outside'});
@@ -46,7 +48,7 @@ void setPrefObject(NSString *key,id value) {}
 BOOL getPrefBool(NSString *key) { return NO; }
 NSMutableArray *remoteVersionList;
 NSMutableDictionary *parseJSONFromFile(NSString *path) { abort(); }
-const char *PocketJGetEnv(const char *key) { abort(); }
+const char *PocketJGetEnv(const char *key) { return ""; }
 int main(int argc, char **argv) { @autoreleasepool {
     NSString *root = @(argv[1]);
     NSData *data = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@"audit.json"]];
@@ -57,11 +59,22 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSString *asset = [broken.allKeys[0] hasPrefix:@"assets/"] ? broken.allKeys[0] : broken.allKeys[1];
     assert([broken[asset][@"url"] hasPrefix:@"https://resources.download.minecraft.net/"]);
     assert([broken[asset][@"sha1"] isEqual:asset.lastPathComponent]);
+    NSDictionary *knot = [PJLaunchCoordinator resolveVersion:@"knot" root:root error:NULL];
+    NSString *issue = [PJLaunchCoordinator runtimeIssueForMetadata:knot root:root];
+    assert([issue hasSuffix:@"fabric-loader-0.19.3.jar"]);
+    NSString *path = @"libraries/net/fabricmc/fabric-loader/0.19.3/fabric-loader-0.19.3.jar";
+    assert([PJResourceAudit auditMetadata:knot root:root][path]);
+    assert(![PJLaunchCoordinator runtimeIssueForMetadata:knot root:@(argv[2])]);
+    assert([PJLaunchCoordinator runtimeIssueForMetadata:knot root:@(argv[3])]);
     for (int i=0; i<10; i++) {
         NSDictionary *local = [PJLaunchCoordinator resolveVersion:@"1.21.11" root:root error:NULL];
         assert([local[@"id"] isEqual:@"1.21.11"]);
         assert([local[@"libraries"] count]==1);
     }
+    NSDictionary *forge = [PJLaunchCoordinator resolveVersion:@"forge" root:root error:NULL];
+    NSArray *args = forge[@"arguments"][@"jvm_processed"];
+    assert([args[0] isEqual:@"-DignoreList=asm,forge.jar,1.21.11.jar"]);
+    assert([args[1] isEqual:@"-Dother=forge"]);
     NSDictionary *child = [PJLaunchCoordinator resolveVersion:@"child" root:root error:NULL];
     assert([child[@"mainClass"] isEqual:@"KnotClient"]);
     assert([child[@"id"] isEqual:@"child"]);
@@ -76,7 +89,10 @@ int main(int argc, char **argv) { @autoreleasepool {
   const bin = join(dir,'test');
   execFileSync('clang',['-fobjc-arc','-INatives','-framework','Foundation',source,'Natives/Core/PJLaunchCoordinator.m','Natives/MinecraftResourceUtils.m','Natives/Core/PJResourceAudit.m','Natives/PocketJDownloadManager.m','Natives/PocketJSourceRegistry.m','-Wno-deprecated-declarations','-o',bin],{cwd});
   const before = snapshot();
-  execFileSync(bin,[root]);
+  const good = join(dir,'complete'), loader = join(good,'libraries/net/fabricmc/fabric-loader/0.19.3');
+  mkdirSync(loader,{recursive:true});
+  writeFileSync(join(loader,'fabric-loader-0.19.3.jar'),'nonempty local loader');
+  execFileSync(bin,[root,good,join(dir,'empty')]);
   assert.deepEqual(snapshot(),before);
   const nav = readFileSync(join(cwd,'Natives/LauncherNavigationController.m'),'utf8');
   const local = nav.slice(nav.indexOf('- (void)launchMinecraft:'),nav.indexOf('- (void)installVersion:'));

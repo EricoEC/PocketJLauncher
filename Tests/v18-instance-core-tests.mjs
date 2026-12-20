@@ -336,18 +336,29 @@ int main(void) {
         assert(![mgr switchInstanceAtPath:multiInst toVariantID:@"does-not-exist" missingComponents:NULL error:&error]);
         assert([[mgr activeVariantForInstanceAtPath:multiInst].variantID isEqualToString:savedForge.variantID]);
 
-        // Cross-loader shared saves requires explicit opt-in and writes a backup first.
-        PJRuntimeVariant *sharedSaveAttempt = [savedForge copy];
-        sharedSaveAttempt.sharedSaves = YES;
-        assert([mgr addOrUpdateVariant:sharedSaveAttempt inInstanceAtPath:multiInst allowSharedSavesWithBackup:NO error:&error] == nil);
+        // All configurations share instance resources, while legacy conflicts keep a backup.
+        assert([readFile([fabricDir stringByAppendingPathComponent:@"saves/forge-world/level.dat"]) isEqualToString:@"FORGE_SAVE"]);
+        writeFile([forgeDir stringByAppendingPathComponent:@"shaderpacks/test.zip"], @"SHADER");
+        assert([readFile([fabricDir stringByAppendingPathComponent:@"shaderpacks/test.zip"]) isEqualToString:@"SHADER"]);
+        writeFile([fabricDir stringByAppendingPathComponent:@"resourcepacks/test.zip"], @"PACK");
+        assert([readFile([forgeDir stringByAppendingPathComponent:@"resourcepacks/test.zip"]) isEqualToString:@"PACK"]);
+        NSString *legacySaves = [forgeDir stringByAppendingPathComponent:@"saves"];
+        assert([fm removeItemAtPath:legacySaves error:&error]);
+        writeFile([legacySaves stringByAppendingPathComponent:@"forge-world/level.dat"], @"LEGACY_CONFLICT");
+        writeFile([legacySaves stringByAppendingPathComponent:@"another-world/level.dat"], @"LEGACY_WORLD");
+        assert([mgr prepareSharedResourcesAtInstance:multiInst variantDir:forgeDir error:&error]);
+        assert([readFile([legacySaves stringByAppendingPathComponent:@"forge-world/level.dat"]) isEqualToString:@"FORGE_SAVE"]);
+        assert([readFile([legacySaves stringByAppendingPathComponent:@"another-world/level.dat"]) isEqualToString:@"LEGACY_WORLD"]);
+        NSString *backupRoot = [multiInst stringByAppendingPathComponent:@".pocketj/backups"];
+        BOOL backedUp = NO;
+        for (NSString *backup in [fm contentsOfDirectoryAtPath:backupRoot error:NULL]) {
+            NSString *path = [[backupRoot stringByAppendingPathComponent:backup] stringByAppendingPathComponent:@"forge-world/level.dat"];
+            if ([readFile(path) isEqualToString:@"LEGACY_CONFLICT"]) backedUp = YES;
+        }
+        assert(backedUp);
         error = nil;
-        assert([mgr addOrUpdateVariant:sharedSaveAttempt inInstanceAtPath:multiInst allowSharedSavesWithBackup:YES error:&error] != nil);
-        error = nil;
-        NSArray<NSString *> *backups = [fm contentsOfDirectoryAtPath:[multiInst stringByAppendingPathComponent:@".pocketj/backups"] error:NULL] ?: @[];
-        BOOL hasSavesBackup = NO;
-        for (NSString *b in backups) { if ([b hasPrefix:@"saves-"]) hasSavesBackup = YES; }
-        assert(hasSavesBackup);
-        puts("PASS [5]: Isolated variants (Forge->Fabric->Vanilla->Forge), single-loader & save-backup guardrails.");
+
+        puts("PASS [5]: Isolated mods, shared resources and lossless legacy save migration.");
 
         /* ------------------------------------------------------------------ */
         /* 6. Instance Copying (Quick & Full) + Zero Source Pollution         */

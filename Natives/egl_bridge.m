@@ -117,8 +117,10 @@ void pocketjSetWindowHint(int hint, int value) {
     }
 }
 
+extern BOOL PocketJWaitForFrame(void);
+
 void pocketjSwapBuffers() {
-    br_swap_buffers();
+    if (PocketJWaitForFrame()) br_swap_buffers();
 }
 
 void pocketjMakeCurrent(basic_render_window_t* window) {

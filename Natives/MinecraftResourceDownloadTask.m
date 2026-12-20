@@ -105,7 +105,7 @@
 
     // Register the file before it is fetched, so the progress never reaches
     // 100 percent while a file is still missing.
-    NSProgress *progress = [NSProgress progressWithTotalUnitCount:size > 0 ? size : 1];
+    NSProgress *progress = [NSProgress discreteProgressWithTotalUnitCount:size > 0 ? size : 1];
     progress.kind = NSProgressKindFile;
     NSProgress *verified = [NSProgress discreteProgressWithTotalUnitCount:1];
     @synchronized (self) {
@@ -142,7 +142,7 @@
     };
     __weak typeof(self) weakSelf = self;
     request.progress = ^(double fraction) {
-        progress.completedUnitCount = (long long)(fraction * (double)progress.totalUnitCount);
+        if (!progress.finished) progress.completedUnitCount = MIN(progress.totalUnitCount - 1, (long long)(fraction * (double)progress.totalUnitCount));
     };
     request.completion = ^(BOOL succeeded, NSError *error) {
         typeof(self) strongSelf = weakSelf;

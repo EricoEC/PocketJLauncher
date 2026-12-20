@@ -34,9 +34,14 @@ static BOOL PJValidDigest(NSString *digest, NSUInteger length) {
         if ([lib[@"skip"] boolValue]) continue;
         NSDictionary *item = lib[@"downloads"][@"artifact"];
         NSString *path = item[@"path"];
-        // Loader-supplied Maven coordinates without a declared artifact are
-        // not evidence of a corrupt file. Never propose replacing those jars.
-        if (![path isKindOfClass:NSString.class] || !path.length) continue;
+        if (![path isKindOfClass:NSString.class] || !path.length) {
+            // Fabric/Quilt frequently declare only a Maven coordinate. Report a
+            // missing entry jar, but never overwrite a custom jar without a hash.
+            NSString *relative = [PJLaunchCoordinator loaderJarForLibrary:lib];
+            if (relative && ![NSFileManager.defaultManager isReadableFileAtPath:
+                    [root stringByAppendingPathComponent:relative]]) issues[relative] = @{};
+            continue;
+        }
         if (lib == [metadata[@"libraries"] lastObject] && [path hasPrefix:@"../versions/"]) path = [path substringFromIndex:3];
         else path = [@"libraries" stringByAppendingPathComponent:path];
         if ([path.pathComponents containsObject:@".."] || [path containsString:@"\\"]) { issues[path] = @{}; continue; }

@@ -173,6 +173,26 @@
     // 2. The renderer and the OpenGL version the game needs.
     BOOL mobileGlues = [renderer.lowercaseString containsString:@"angle"] ||
         [renderer.lowercaseString containsString:@"mobileglues"];
+    // Auto selected MobileGlues in #6. Match the two base jars, not add-ons
+    // such as Embeddium Extras, and never infer a specific GPU from a mod.
+    if (mobileGlues || [renderer.lowercaseString isEqualToString:@"auto"]) {
+        BOOL embeddium = NO, oculus = NO;
+        for (NSString *jar in mods) {
+            NSString *stem = jar.stringByDeletingPathExtension.lowercaseString;
+            embeddium |= [stem rangeOfString:@"^embeddium($|[-_](mc|forge[-_]?)?[0-9])"
+                                      options:NSRegularExpressionSearch].location != NSNotFound;
+            oculus |= [stem rangeOfString:@"^oculus($|[-_](mc|forge[-_]?)?[0-9])"
+                                   options:NSRegularExpressionSearch].location != NSNotFound;
+        }
+        if (embeddium && oculus) {
+            [issues addObject:[[PJCompatIssue alloc]
+                initWithSeverity:PJCompatSeverityWarning
+                        identifier:@"metal-embeddium-oculus"
+                             title:@"Embeddium 与 Oculus 同时启用时可能闪退"
+                            detail:@"此组合在 MobileGlues / ANGLE 渲染下有进入世界时发生 Metal 驱动崩溃（AGXMetalG15）的报告。"
+                        suggestion:@"建议先停用 Oculus 并关闭光影再试。若仍闪退，再停用 Embeddium 进行排查。"]];
+        }
+    }
     if (mobileGlues && [minecraftVersion.lowercaseString hasPrefix:@"1."]) {
         NSArray *parts = [minecraftVersion.lowercaseString componentsSeparatedByString:@"."];
         NSInteger minor = parts.count >= 2 ? [parts[1] integerValue] : 0;

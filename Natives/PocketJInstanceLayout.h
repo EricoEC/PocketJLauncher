@@ -27,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
                           error:(NSError **)error;
 /// The Minecraft version and the loader declared in an mmc-pack.json.
 /// The result has the keys `minecraftVersion`, `loader` and `loaderVersion`.
++ (NSDictionary<NSString *, NSString *> *)dependenciesForPrismManifest:(NSDictionary *)manifest;
 + (NSDictionary *)componentsInInstance:(NSString *)instancePath;
 
 @end

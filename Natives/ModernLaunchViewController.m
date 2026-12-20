@@ -405,7 +405,7 @@
     [check setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [statusRow addArrangedSubview:check];
     self.statusIcon = check;
-    self.statusLabel = [self label:localize(@"准备就绪", nil) style:UIFontTextStyleSubheadline];
+    self.statusLabel = [self label:localize(@"已选择实例", nil) style:UIFontTextStyleSubheadline];
     self.statusLabel.textColor = UIColor.secondaryLabelColor;
     [self.statusLabel addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showDownloadDetails)]];
     [statusRow addArrangedSubview:self.statusLabel];
@@ -982,7 +982,7 @@
         self.detailsButton.hidden = NO;
         BOOL wasStopping =
             [self.statusLabel.text hasPrefix:localize(@"正在停止", nil)];
-        self.statusLabel.text = wasStopping ? localize(@"已停止", nil) : localize(@"准备就绪", nil);
+        self.statusLabel.text = wasStopping ? localize(@"已停止", nil) : localize(@"已选择实例", nil);
         self.progressView.hidden = YES;
         self.progressView.progress = 0;
         [self reloadContent];

@@ -687,6 +687,14 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
     if ([launchTarget isKindOfClass:NSDictionary.class]) {
         NSString *client = launchTarget[@"pocketjClientID"];
         if (client.length) margv[++margc] = [@"-Dpocketj.client.id=" stringByAppendingString:client].UTF8String;
+        // Java re-reads the original manifest. Carry the native JNA decision
+        // across that boundary instead of guessing again from a version name.
+        for (NSDictionary *lib in launchTarget[@"libraries"]) {
+            if ([lib[@"name"] isEqual:@"net.java.dev.jna:jna:5.13.0"] && ![lib[@"skip"] boolValue]) {
+                margv[++margc] = "-Dpocketj.jna.bundled=true";
+                break;
+            }
+        }
         for (NSString *arg in launchTarget[@"arguments"][@"jvm_processed"]) {
             margv[++margc] = arg.UTF8String;
         }

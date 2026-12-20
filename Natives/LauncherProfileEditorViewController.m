@@ -374,38 +374,6 @@
     }
 }
 
-- (NSArray<NSString *> *)versionsFromMavenMetadata:(NSData *)data
-                                             loader:(NSString *)loader
-                                   minecraftVersion:(NSString *)minecraftVersion {
-    NSString *xml = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
-    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"<version>([^<]+)</version>" options:0 error:nil];
-    NSMutableArray *result = [NSMutableArray array];
-    for (NSTextCheckingResult *match in [regex matchesInString:xml options:0 range:NSMakeRange(0, xml.length)]) {
-        NSString *value = [xml substringWithRange:[match rangeAtIndex:1]];
-        NSString *lower = value.lowercaseString;
-        if ([lower containsString:@"mdk"] || [lower containsString:@"javadoc"] ||
-            [lower containsString:@"sources"] || [lower containsString:@"installer"]) continue;
-        if ([loader isEqualToString:@"forge"]) {
-            NSString *prefix = [minecraftVersion stringByAppendingString:@"-"];
-            if (![value hasPrefix:prefix]) continue;
-            value = [value substringFromIndex:prefix.length];
-        } else {
-            NSArray *parts = [minecraftVersion componentsSeparatedByString:@"."];
-            if (parts.count < 2) continue;
-            // NeoForge used to omit the leading "1." from Minecraft versions
-            // (1.21.11 -> 21.11.x), but current versions keep the full ID
-            // (26.3 -> 26.3.x). Match the metadata using the correct era.
-            NSArray *neoForgeParts = [parts.firstObject isEqualToString:@"1"]
-                ? [parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]
-                : parts;
-            NSString *prefix = [[neoForgeParts componentsJoinedByString:@"."] stringByAppendingString:@"."];
-            if (![value hasPrefix:prefix]) continue;
-        }
-        if (value.length && ![result containsObject:value]) [result addObject:value];
-    }
-    return result;
-}
-
 - (void)fetchLoaderVersions {
     NSString *loader = self.profile[@"pocketjLoader"] ?: @"vanilla";
     NSString *minecraftVersion = self.profile[@"pocketjMinecraftVersion"] ?: @"";
@@ -424,58 +392,20 @@
     }
     self.loaderVersionsLoading = YES;
     [self reloadLoaderSection];
-    NSString *urlString = nil;
-    BOOL maven = NO;
-    if ([loader isEqualToString:@"fabric"]) urlString = [NSString stringWithFormat:@"https://meta.fabricmc.net/v2/versions/loader/%@", minecraftVersion];
-    else if ([loader isEqualToString:@"quilt"]) urlString = [NSString stringWithFormat:@"https://meta.quiltmc.org/v3/versions/loader/%@", minecraftVersion];
-    else if ([loader isEqualToString:@"forge"]) {
-        urlString = @"https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml"; maven = YES;
-    } else if ([loader isEqualToString:@"neoforge"]) {
-        urlString = @"https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"; maven = YES;
-    }
-    if (!urlString) return;
     __weak typeof(self) weakSelf = self;
-    [[[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:urlString]
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSMutableArray<NSString *> *versions = [NSMutableArray array];
-        NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class]
-            ? (NSHTTPURLResponse *)response : nil;
-        if (data.length && !error && (!http || http.statusCode == 200)) {
-            if (maven) {
-                [versions addObjectsFromArray:[weakSelf versionsFromMavenMetadata:data loader:loader minecraftVersion:minecraftVersion]];
-                // Maven metadata is oldest-first. The picker should offer the
-                // current supported loader before historical builds.
-                versions = [NSMutableArray arrayWithArray:versions.reverseObjectEnumerator.allObjects];
-            } else {
-                NSArray *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                for (NSDictionary *entry in [json isKindOfClass:NSArray.class] ? json : @[]) {
-                    NSString *value = entry[@"version"];
-                    NSDictionary *loaderInfo = [entry[@"loader"] isKindOfClass:NSDictionary.class]
-                        ? entry[@"loader"] : nil;
-                    if (loaderInfo) {
-                        // Fabric/Quilt return loader+game combinations here.
-                        // Exclude preview loader builds from the normal picker.
-                        if (loaderInfo[@"stable"] && ![loaderInfo[@"stable"] boolValue]) continue;
-                        value = loaderInfo[@"version"];
-                    }
-                    if (value.length && ![versions containsObject:value]) [versions addObject:value];
-                }
-            }
-            if (versions.count > 30) {
-                [versions removeObjectsInRange:NSMakeRange(30, versions.count - 30)];
-            }
-        }
+    [FabricUtils fetchLoaderVersionsFor:loader minecraftVersion:minecraftVersion
+                            completion:^(NSArray<NSString *> *versions, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![weakSelf.profile[@"pocketjLoader"] isEqualToString:loader] ||
                 ![weakSelf.profile[@"pocketjMinecraftVersion"] isEqualToString:configuredMinecraftVersion]) return;
             weakSelf.loaderVersionsLoading = NO;
             [weakSelf.loaderVersionList removeAllObjects];
-            [weakSelf.loaderVersionList addObjectsFromArray:versions];
+            [weakSelf.loaderVersionList addObjectsFromArray:versions ?: @[]];
             NSString *current = weakSelf.profile[@"pocketjLoaderVersion"];
-            if (![versions containsObject:current]) weakSelf.profile[@"pocketjLoaderVersion"] = versions.firstObject ?: @"";
+            if (!error && !current.length) weakSelf.profile[@"pocketjLoaderVersion"] = versions.firstObject ?: @"";
             [weakSelf reloadLoaderSection];
         });
-    }] resume];
+    }];
 }
 
 - (void)actionDone {

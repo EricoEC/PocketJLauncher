@@ -168,6 +168,13 @@ assert.ok(jni.includes('tokensForStorageKey:'),
     'the token is read through the shared store');
 
 const microsoft = readFileSync(join(root, 'Natives/authenticator/MicrosoftAuthenticator.m'), 'utf8');
+const refresh = microsoft.slice(microsoft.indexOf('- (void)refreshTokenWithCallback:'), microsoft.indexOf('- (void)validateAccessToken:'));
+assert.doesNotMatch(refresh, /showDialog|\[super saveChanges\]/);
+assert.match(refresh, /PocketJ.Keychain[\s\S]*?NO\);/);
+assert.match(microsoft, /isEqual:@"invalid_grant"/);
+assert.match(microsoft, /status == 401 \? PJTokenValidationRejected/);
+const base = readFileSync(join(root, 'Natives/authenticator/BaseAuthenticator.m'), 'utf8');
+assert.doesNotMatch(base.slice(base.indexOf('+ (id)loadSavedName:'), base.indexOf('- (id)initWithData:')), /initWithData:|current =/);
 assert.ok(microsoft.includes('validateAccessToken:'),
     'the access token is validated before the refresh token is spent');
 assert.ok(microsoft.includes('PocketJAuthCredentialExpiredKey'),
@@ -182,6 +189,8 @@ assert.ok(store.includes('SecItemUpdate'),
     'writing must update the item instead of deleting it first');
 
 const accounts = readFileSync(join(root, 'Natives/AccountListViewController.m'), 'utf8');
+assert.doesNotMatch(accounts, /actionLoginMicrosoft:self.tableView/);
+assert.match(accounts, /PJAccountTokenStateUnavailable/);
 assert.ok(accounts.includes('trailingSwipeActionsConfigurationForRowAtIndexPath'),
     'the account row needs the native trailing swipe');
 assert.ok(accounts.includes('contextMenuConfigurationForRowAtIndexPath'),

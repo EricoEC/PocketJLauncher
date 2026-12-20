@@ -19,6 +19,7 @@
 #import "MinecraftResourceUtils.h"
 #import "PLProfiles.h"
 #import "PocketJCompatPreflight.h"
+#import "PocketJModStore.h"
 #import "PocketJStarPrompt.h"
 #import "SurfaceViewController.h"
 #import "TrackedTextField.h"
@@ -35,6 +36,9 @@
 
 int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
 #define MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT        6
+
+extern void PocketJBeginFrames(uint64_t session, BOOL paused);
+extern void PocketJSetFramesPaused(uint64_t session, BOOL paused);
 
 static int currentHotbarSlot = -1;
 static GameSurfaceView* pocketjWindow;
@@ -273,14 +277,16 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     self.swipeableButtons = [[NSMutableArray alloc] init];
 
     [KeyboardInput initKeycodeTable];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(releaseMirroredInput:)
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(gameWillResignActive:)
         name:UIApplicationWillResignActiveNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(gameDidEnterBackground:)
             name:UIApplicationDidEnterBackgroundNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(gameWillEnterForeground:)
-            name:UIApplicationWillEnterForegroundNotification object:nil];
+            name:UIApplicationDidBecomeActiveNotification object:nil];
+    self.surfaceSuspended = UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
+    PocketJBeginFrames(self.startupSession, self.surfaceSuspended);
     self.mouseConnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSLog(@"Input: Mouse connected!");
         GCMouse* mouse = note.object;
@@ -518,7 +524,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     }
 
     if (self.surfaceView.superview != nil) {
-        self.surfaceView.frame = self.surfaceView.superview.frame;
+        self.surfaceView.frame = self.surfaceView.superview.bounds;
     }
 
     resolutionScale = getPrefFloat(@"video.resolution") / 100.0;
@@ -584,32 +590,33 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     }
 }
 
-/// The system can drop the drawable while the app is in the background.
-/// Remember the moment so the restore can report how long the game was away.
-- (void)gameDidEnterBackground:(NSNotification *)notification {
-    if (![SurfaceViewController isRunning]) return;
+- (void)gameWillResignActive:(NSNotification *)notification {
+    if (self.surfaceSuspended) return;
     self.surfaceSuspended = YES;
+    PocketJSetFramesPaused(self.startupSession, YES);
     self.suspendedAt = [NSDate date];
-    NSLog(@"[Surface] Entered the background while the game was running.");
+    [self releaseMirroredInput:notification];
+    NSLog(@"[Surface] Paused game frames before losing GPU access.");
 }
 
-/// Rebuild the framebuffer when the game comes back. The previous behaviour
-/// left the game rendering into a drawable the system had already released,
-/// which ended in a native crash after a longer stay in the background.
+- (void)gameDidEnterBackground:(NSNotification *)notification {
+    [self gameWillResignActive:notification];
+}
+
+// WillEnterForeground is too early for Metal. DidBecomeActive also covers
+// interruptions that never went through the background (e.g. Control Center).
 - (void)gameWillEnterForeground:(NSNotification *)notification {
-    if (!self.surfaceSuspended) return;
+    if (!self.surfaceSuspended || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     self.surfaceSuspended = NO;
-    if (![SurfaceViewController isRunning]) return;
-    NSTimeInterval away = self.suspendedAt
-        ? [[NSDate date] timeIntervalSinceDate:self.suspendedAt] : 0;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self synchronizeGameLayoutForSize:self.view.bounds.size];
-        CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
-        PocketJRefreshSDLGrabState();
-        [self updateGrabState];
-        NSLog(@"[Surface] Restored the game surface after %.0f seconds in the background.",
-            away);
-    });
+    PocketJSetFramesPaused(self.startupSession, NO);
+    if (pocketjWindow != self.surfaceView || ![SurfaceViewController isRunning]) return;
+    NSTimeInterval away = self.suspendedAt ? -self.suspendedAt.timeIntervalSinceNow : 0;
+    self.suspendedAt = nil;
+    [self synchronizeGameLayoutForSize:self.view.bounds.size];
+    CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
+    PocketJRefreshSDLGrabState();
+    [self updateGrabState];
+    NSLog(@"[Surface] Resumed game frames after %.0f seconds inactive.", away);
 }
 
 - (void)launchMinecraft {
@@ -627,7 +634,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         gameDirectory = [NSString stringWithFormat:@"%s/instances/%@/%@",
             PocketJGetEnv("POCKETJ_HOME"),
             getPrefObject(@"general.game_directory") ?: @"",
-            PLProfiles.current.selectedProfile[@"gameDir"] ?: @"minecraft"];
+            [PLProfiles resolveKeyForCurrentProfile:@"gameDir"] ?: @"."].stringByStandardizingPath;
     }
     NSArray<PJCompatIssue *> *issues =
         [PocketJCompatPreflight checkGameDirectory:gameDirectory
@@ -656,6 +663,40 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         alertControllerWithTitle:localize(@"兼容性提示", nil)
                          message:message
                   preferredStyle:UIAlertControllerStyleAlert];
+    // Only offer a reversible action for a unique, regular file in this game directory.
+    NSString *mods = [gameDirectory stringByAppendingPathComponent:@"mods"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm destinationOfSymbolicLinkAtPath:mods error:nil]) {
+        NSArray *files = [fm contentsOfDirectoryAtPath:mods error:nil];
+        for (PJCompatIssue *issue in visible) {
+            BOOL oculus = [issue.identifier isEqual:@"metal-embeddium-oculus"];
+            if (!oculus && ![issue.identifier isEqual:@"sodium-optifine"]) continue;
+            NSString *target = oculus ? @"Oculus" : @"OptiFine";
+            NSString *pattern = [NSString stringWithFormat:@"^%@(?:[-_](?:mc|forge[-_]?)?[0-9].*)?[.]jar$",target];
+            NSArray *matches = [files filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF MATCHES[c] %@",pattern]];
+            if (matches.count != 1) continue;
+            NSString *file = matches.firstObject;
+            NSString *path = [mods stringByAppendingPathComponent:file];
+            NSDictionary *original = [fm attributesOfItemAtPath:path error:nil];
+            if (![original.fileType isEqual:NSFileTypeRegular] || ![PocketJModStore isSafeFileName:file]) continue;
+            NSString *title = [NSString stringWithFormat:localize(@"尝试修复：停用 %@",nil),target];
+            alert.message = [alert.message stringByAppendingFormat:localize(@"\n%@ 可在模组管理中重新启用。",nil),file];
+            [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                NSError *error = nil;
+                NSDictionary *current = [fm attributesOfItemAtPath:path error:&error];
+                if (![current.fileType isEqual:NSFileTypeRegular] || ![original[NSFileSystemFileNumber] isEqual:current[NSFileSystemFileNumber]] ||
+                    [fm destinationOfSymbolicLinkAtPath:mods error:nil] ||
+                    ![[[PocketJModStore alloc] initWithInstancePath:gameDirectory] setEnabled:NO file:file error:&error]) {
+                    [self.startupOverlay stop];
+                    PocketJGameStartupFinish(self.startupSession, 0);
+                    UIKit_returnToSplitView();
+                    showDialog(title, error.localizedDescription ?: localize(@"文件已变化，未停用模组。",nil));
+                    return;
+                }
+                [self runCompatibilityPreflight];
+            }]];
+        }
+    }
     [alert addAction:[UIAlertAction actionWithTitle:localize(@"仍然启动", nil)
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
@@ -742,6 +783,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (void)dealloc {
+    PocketJSetFramesPaused(self.startupSession, NO);
     [self.startupOverlay stop];
     [self.touchControllerTimer invalidate];
     [self.sdlInputTimer invalidate];
@@ -835,12 +877,24 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
     return touch == nil || touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled;
 }
 
+// SDL mouse events are in window points, not drawable pixels. Use the
+// same transform for direct taps, the touch cursor and hardware hover.
+- (CGPoint)menuPosition:(CGPoint)point {
+    CGSize bounds = self.touchView.bounds.size;
+    int width = 0, height = 0;
+    if (bounds.width > 0 && bounds.height > 0 &&
+        PocketJSDLLogicalSize(&width, &height) && width > 0 && height > 0) {
+        return CGPointMake(point.x * width / bounds.width, point.y * height / bounds.height);
+    }
+    CGFloat scale = self.screenScale * resolutionScale;
+    return CGPointMake(point.x * scale, point.y * scale);
+}
+
 - (void)sendTouchPoint:(CGPoint)location withEvent:(int)event
 {
     PocketJRefreshSDLGrabState();
     CGFloat screenScale = self.screenScale;
     if (!isGrabbing) {
-        screenScale *= resolutionScale;
         if (virtualMouseEnabled) {
             if (event == ACTION_MOVE) {
                 virtualMouseFrame.origin.x += (location.x - lastVirtualMousePoint.x) * self.mouseSpeed;
@@ -854,10 +908,14 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
             virtualMouseFrame.origin.y = clamp(virtualMouseFrame.origin.y, 0, self.surfaceView.frame.size.height);
             lastVirtualMousePoint = location;
             self.mousePointerView.frame = virtualMouseFrame;
-            CallbackBridge_nativeSendCursorPos(event, virtualMouseFrame.origin.x * screenScale, virtualMouseFrame.origin.y * screenScale);
+            CGPoint cursor = [self menuPosition:virtualMouseFrame.origin];
+            CallbackBridge_nativeSendCursorPos(event, cursor.x, cursor.y);
             return;
         }
         lastVirtualMousePoint = location;
+        CGPoint cursor = [self menuPosition:location];
+        CallbackBridge_nativeSendCursorPos(event, cursor.x, cursor.y);
+        return;
     }
     CallbackBridge_nativeSendCursorPos(event, location.x * screenScale, location.y * screenScale);
 }
@@ -1054,6 +1112,11 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (void)sendExternalPointer:(CGPoint)point relative:(BOOL)relative {
+    if (!relative && !isGrabbing) {
+        CGPoint cursor = [self menuPosition:point];
+        CallbackBridge_nativeSendCursorPos(ACTION_MOVE, cursor.x, cursor.y);
+        return;
+    }
     CGFloat scaleX = self.screenScale * (isGrabbing ? 1 : resolutionScale);
     CGFloat scaleY = scaleX;
     CGSize bounds = self.touchView.bounds.size;

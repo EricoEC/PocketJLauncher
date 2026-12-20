@@ -56,6 +56,14 @@ int main(void) {
         assert([read[@"loader"] isEqualToString:@"forge"]);
         assert([read[@"loaderVersion"] isEqualToString:@"47.4.20"]);
 
+        NSDictionary *deps = [PocketJInstanceLayout dependenciesForPrismManifest:@{@"components": @[
+            @{@"uid":@"net.minecraft",@"version":@"1.7.10"},
+            @{@"uid":@"net.minecraftforge",@"version":@"10.13.4.1614"},
+            @{@"uid":@"net.fabricmc.fabric-loader",@"version":@"wrong",@"disabled":@YES},
+            @{@"uid":@"custom.bootstrap",@"version":@"test"}]}];
+        assert([deps[@"minecraft"] isEqual:@"1.7.10"] && [deps[@"forge"] isEqual:@"10.13.4.1614"]);
+        assert(!deps[@"fabric"] && [deps[@"custom.bootstrap"] isEqual:@"test"]);
+
         /* The game folder of an instance is the minecraft folder. */
         NSString *game = [PocketJInstanceLayout gameDirectoryInInstance:instance
                                                                 profile:@{@"gameDir": @"minecraft"}];

@@ -759,6 +759,8 @@ static void PJClassifySourceHost(NSString *host,
 /// Serializes atomic writes to download-state.json without blocking stateLock.
 @property(nonatomic, strong) NSObject *stateFileLock;
 @property(nonatomic) BOOL checkpointPending;
+// Index of the first non-terminal registration. Protected by stateLock.
+@property(nonatomic) NSUInteger queueHead;
 @end
 
 @implementation PocketJDownloadManager
@@ -1278,6 +1280,7 @@ static void PJClassifySourceHost(NSString *host,
     [self cancelAllActiveWorkLocked];
     self.cancelled = NO;
     self.paused = NO;
+    self.queueHead = 0;
     [self.registered removeAllObjects];
     [self.registeredByIdentifier removeAllObjects];
     [self.progressByIdentifier removeAllObjects];
@@ -1355,6 +1358,7 @@ static void PJClassifySourceHost(NSString *host,
     }
 
     PJDownloadRequest *existing = self.registeredByIdentifier[request.identifier];
+    if (existing && [self.handledIdentifiers containsObject:request.identifier]) self.queueHead = 0;
     PJTransferGroup *activeByID = self.activeGroupByIdentifier[request.identifier];
 
     // Case 1: Same identifier is already actively transferring.
@@ -1573,11 +1577,17 @@ static void PJClassifySourceHost(NSString *host,
                 break;
             }
             generation = self.batchGeneration;
-            NSArray<PJDownloadRequest *> *snapshot = [self.registered copy];
+            // Skip the completed prefix without copying and rescanning thousands of files
+            // on every completion. No array iterator survives the lock boundary.
+            while (self.queueHead < self.registered.count &&
+                   [self.handledIdentifiers containsObject:self.registered[self.queueHead].identifier]) {
+                self.queueHead++;
+            }
 
             PJDownloadRequest *cancelledToFinish = nil;
             NSMutableArray<NSDictionary *> *coalescedSourceUpdates = [NSMutableArray array];
-            for (PJDownloadRequest *request in snapshot) {
+            for (NSUInteger i = self.queueHead; i < self.registered.count; i++) {
+                PJDownloadRequest *request = self.registered[i];
                 if ([self.handledIdentifiers containsObject:request.identifier]) continue;
                 if (self.activeGroupByIdentifier[request.identifier]) continue;
 
@@ -2661,7 +2671,7 @@ didCompleteWithError:(NSError *)error {
     NSUInteger generation = self.batchGeneration;
     [self.stateLock unlock];
     if (!schedule) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), self.workQueue, ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC), self.workQueue, ^{
         [self.stateLock lock];
         BOOL pending = self.checkpointPending && generation == self.batchGeneration;
         [self.stateLock unlock];
@@ -2688,8 +2698,11 @@ didCompleteWithError:(NSError *)error {
     NSMutableArray *entries = [NSMutableArray array];
     [self.stateLock lock];
     self.checkpointPending = NO;
-    for (PJDownloadRequest *request in self.registered) {
-        if ([self.finishedIdentifiers containsObject:request.identifier]) continue;
+    NSArray *remaining = [self.registered copy];
+    NSSet *finished = [self.finishedIdentifiers copy];
+    [self.stateLock unlock];
+    for (PJDownloadRequest *request in remaining) {
+        if ([finished containsObject:request.identifier]) continue;
         NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
             @"identifier": request.identifier,
             @"remoteURL": request.remoteURL ?: @"",
@@ -2714,7 +2727,6 @@ didCompleteWithError:(NSError *)error {
         }
         [entries addObject:entry];
     }
-    [self.stateLock unlock];
 
     NSDictionary *state = @{@"requests": entries, @"date": @([[NSDate date] timeIntervalSince1970])};
     NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:NULL];

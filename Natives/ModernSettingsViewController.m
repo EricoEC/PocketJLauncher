@@ -306,6 +306,8 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
             @"items": @[
                 downloadSource,
                 retestSource,
+                @{@"key":@"serial_downloads", @"section":@"network", @"type":ModernSettingTypeSwitch, @"icon":@"arrow.down.circle",
+                  @"title":localize(@"单线程下载",nil), @"detail":localize(@"关闭时自动并发。开启后每个下载队列一次只传输一个文件。",nil)},
             ],
         },
         @{
@@ -315,7 +317,7 @@ static NSCache<NSString *, UIImage *> *PocketJCreditsImageCache;
                   @"action":@"maintainInstance", @"key":@"maintainInstance", @"icon":@"wrench.and.screwdriver"},
                 legacyCompatibility,
                 @{@"key":@"audit_on_launch", @"section":@"general", @"type":ModernSettingTypeSwitch, @"icon":@"checkmark.shield",
-                  @"title":localize(@"启动前检查游戏文件", nil), @"detail":localize(@"读取核心、依赖和资源并校验哈希，耗时较长。不会自动覆盖文件。", nil)},
+                  @"title":localize(@"启动前检查游戏文件", nil), @"detail":localize(@"校验游戏核心、依赖和资源，自动补齐或替换异常文件后启动。不会检查存档和模组。", nil)},
                 [self item:@"cosmetica" section:@"general" type:ModernSettingTypeSwitch icon:@"eyeglasses"],
                 [self item:@"debug_logging" section:@"general" type:ModernSettingTypeSwitch icon:@"doc.badge.gearshape"],
                 appIcon,

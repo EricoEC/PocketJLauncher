@@ -115,6 +115,7 @@ typedef NS_ENUM(NSInteger, PJInstanceCopyMode) {
 
 /// Returns all runtime variants in `instancePath` without mutating legacy instances on disk.
 - (NSArray<PJRuntimeVariant *> *)variantsForInstanceAtPath:(NSString *)instancePath;
+- (BOOL)prepareSharedResourcesAtInstance:(NSString *)instancePath variantDir:(NSString *)variantDir error:(NSError **)error;
 - (nullable PJRuntimeVariant *)activeVariantForInstanceAtPath:(NSString *)instancePath;
 
 /// Adds a new isolated runtime variant or updates an existing one.

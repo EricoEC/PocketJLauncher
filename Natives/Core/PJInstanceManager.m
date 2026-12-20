@@ -532,6 +532,11 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
             return nil;
         }
     }
+    if (![self prepareSharedResourcesAtInstance:stagingPath variantDir:variantDir error:error]) {
+        [manager removeItemAtPath:stagingPath error:NULL];
+        return nil;
+    }
+    initialVariant.sharedSaves = initialVariant.sharedResourcePacks = initialVariant.sharedShaderPacks = YES;
     if (!PJInstWriteJSON([initialVariant dictionaryRepresentation],
                          [variantDir stringByAppendingPathComponent:@"variant.json"], error)) {
         [manager removeItemAtPath:stagingPath error:NULL];
@@ -748,18 +753,17 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
     for (NSString *sharedFolder in @[@"libraries", @"assets"]) {
         NSString *srcLink = [sourceSnapshot.instancePath stringByAppendingPathComponent:sharedFolder];
         NSString *dstLink = [stagingPath stringByAppendingPathComponent:sharedFolder];
-        NSDictionary *attrs = [manager attributesOfItemAtPath:srcLink error:NULL];
-        if ([attrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
-            NSString *dest = [manager destinationOfSymbolicLinkAtPath:srcLink error:NULL];
-            if (dest.length) {
-                [manager createSymbolicLinkAtPath:dstLink withDestinationPath:dest error:NULL];
-            }
-        } else {
-            NSString *sharedTarget = [sharedFolder isEqualToString:@"libraries"]
-                ? self.resourceStore.librariesRoot : self.resourceStore.assetsRoot;
-            if ([manager fileExistsAtPath:sharedTarget]) {
-                [manager createSymbolicLinkAtPath:dstLink withDestinationPath:sharedTarget error:NULL];
-            }
+        NSString *sharedTarget = [self.resourceStore.sharedRoot stringByAppendingPathComponent:sharedFolder];
+        NSString *source = [manager fileExistsAtPath:srcLink] ? srcLink : sharedTarget;
+        if (![manager fileExistsAtPath:source]) continue;
+        BOOL shared = [source.stringByResolvingSymlinksInPath isEqual:sharedTarget.stringByResolvingSymlinksInPath];
+        // Legacy private libraries must not be replaced with an unrelated (possibly empty) store.
+        BOOL ok = shared ? [manager createSymbolicLinkAtPath:dstLink
+            withDestinationPath:[@"../../shared" stringByAppendingPathComponent:sharedFolder] error:error]
+            : [self copyRegularTreeAtPath:srcLink toPath:dstLink error:error];
+        if (!ok) {
+            [manager removeItemAtPath:stagingPath error:NULL];
+            return nil;
         }
     }
 
@@ -986,49 +990,13 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
     return variants.firstObject;
 }
 
-- (BOOL)backupSavesBeforeSharingForInstancePath:(NSString *)instancePath
-                                     variantDir:(NSString *)variantDir
-                                          error:(NSError **)error {
-    NSFileManager *manager = NSFileManager.defaultManager;
-    NSString *timestamp = [NSString stringWithFormat:@"%.0f", [[NSDate date] timeIntervalSince1970]];
-    NSString *backupRoot = [[instancePath stringByAppendingPathComponent:@".pocketj/backups"]
-        stringByAppendingPathComponent:[NSString stringWithFormat:@"saves-%@", timestamp]];
-    BOOL createdAny = NO;
-
-    NSString *sharedSaves = [instancePath stringByAppendingPathComponent:@"saves"];
-    if ([manager fileExistsAtPath:sharedSaves]) {
-        if (![self copyRegularTreeAtPath:sharedSaves
-                                  toPath:[backupRoot stringByAppendingPathComponent:@"instance-saves"]
-                                   error:error]) {
-            return NO;
-        }
-        createdAny = YES;
-    }
-    NSString *variantSaves = [variantDir stringByAppendingPathComponent:@"saves"];
-    NSDictionary *vAttrs = [manager attributesOfItemAtPath:variantSaves error:NULL];
-    if (vAttrs && ![vAttrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
-        if (![self copyRegularTreeAtPath:variantSaves
-                                  toPath:[backupRoot stringByAppendingPathComponent:@"variant-saves"]
-                                   error:error]) {
-            return NO;
-        }
-        createdAny = YES;
-    }
-    if (!createdAny) {
-        // Still leave a backup marker directory so callers and tests can verify backup ran.
-        if (![manager createDirectoryAtPath:backupRoot withIntermediateDirectories:YES attributes:nil error:error]) {
-            return NO;
-        }
-    }
-    return YES;
-}
-
 - (BOOL)applyOptionalSharedFolderNamed:(NSString *)folderName
                                enabled:(BOOL)enabled
                         inInstancePath:(NSString *)instancePath
                             variantDir:(NSString *)variantDir
                                  error:(NSError **)error {
     if (!enabled) return YES;
+    if (!variantDir.length || !instancePath.length) return NO;
     if ([variantDir.stringByStandardizingPath isEqualToString:instancePath.stringByStandardizingPath]) {
         return YES;
     }
@@ -1038,24 +1006,57 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
         return NO;
     }
     NSString *variantFolder = [variantDir stringByAppendingPathComponent:folderName];
+    NSString *prefix = [instancePath.stringByStandardizingPath stringByAppendingString:@"/"];
+    NSString *variantPath = variantDir.stringByStandardizingPath;
+    if (![variantPath hasPrefix:prefix]) {
+        if (error) *error = PJInstError(33, @"运行配置目录不在实例内。");
+        return NO;
+    }
+    NSMutableString *relative = [NSMutableString string];
+    for (__unused NSString *part in [[variantPath substringFromIndex:prefix.length] pathComponents])
+        [relative appendString:@"../"];
+    [relative appendString:folderName];
     NSDictionary *attrs = [manager attributesOfItemAtPath:variantFolder error:NULL];
+    NSString *backup = nil;
     if ([attrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
         NSString *dest = [manager destinationOfSymbolicLinkAtPath:variantFolder error:NULL];
-        if ([dest isEqualToString:sharedFolder]) return YES;
-        [manager removeItemAtPath:variantFolder error:NULL];
-    } else if (attrs) {
-        // Merge any non-conflicting files into sharedFolder before replacing with symlink.
-        NSArray<NSString *> *items = [manager contentsOfDirectoryAtPath:variantFolder error:NULL] ?: @[];
-        for (NSString *item in items) {
-            NSString *src = [variantFolder stringByAppendingPathComponent:item];
-            NSString *dst = [sharedFolder stringByAppendingPathComponent:item];
-            if (![manager fileExistsAtPath:dst]) {
-                [self copyRegularTreeAtPath:src toPath:dst error:NULL];
-            }
+        if ([dest isEqual:relative]) return YES;
+        NSString *legacySuffix = [NSString stringWithFormat:@"/instances/%@/%@", instancePath.lastPathComponent, folderName];
+        if (![dest isEqual:sharedFolder] && !([dest hasPrefix:@"/var/mobile/Containers/Data/Application/"] && [dest hasSuffix:legacySuffix])) {
+            if (error) *error = PJInstError(33, @"发现自定义资源链接，未覆盖原链接。");
+            return NO;
         }
-        [manager removeItemAtPath:variantFolder error:NULL];
+        if (![manager removeItemAtPath:variantFolder error:error]) return NO;
+        if ([manager createSymbolicLinkAtPath:variantFolder withDestinationPath:relative error:error]) return YES;
+        [manager createSymbolicLinkAtPath:variantFolder withDestinationPath:dest error:NULL];
+        return NO;
+    } else if (attrs) {
+        NSArray<NSString *> *items = [manager contentsOfDirectoryAtPath:variantFolder error:error];
+        if (!items) return NO;
+        if (items.count) {
+            // Keep the entire original directory, including same-name worlds
+            // and packs, so migration never overwrites or discards user data.
+            NSString *backupRoot = [instancePath stringByAppendingPathComponent:@".pocketj/backups"];
+            if (![manager createDirectoryAtPath:backupRoot withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+            backup = [backupRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@", folderName, NSUUID.UUID.UUIDString]];
+            for (NSString *item in items) {
+                NSString *src = [variantFolder stringByAppendingPathComponent:item];
+                NSString *dst = [sharedFolder stringByAppendingPathComponent:item];
+                if (![manager attributesOfItemAtPath:dst error:NULL] && ![self copyRegularTreeAtPath:src toPath:dst error:error]) return NO;
+            }
+            if (![manager moveItemAtPath:variantFolder toPath:backup error:error]) return NO;
+        } else if (![manager removeItemAtPath:variantFolder error:error]) return NO;
     }
-    return [manager createSymbolicLinkAtPath:variantFolder withDestinationPath:sharedFolder error:error];
+    if ([manager createSymbolicLinkAtPath:variantFolder withDestinationPath:relative error:error]) return YES;
+    if (backup) [manager moveItemAtPath:backup toPath:variantFolder error:NULL];
+    return NO;
+}
+
+- (BOOL)prepareSharedResourcesAtInstance:(NSString *)instancePath variantDir:(NSString *)variantDir error:(NSError **)error {
+    for (NSString *folder in @[@"resourcepacks", @"shaderpacks", @"saves"]) {
+        if (![self applyOptionalSharedFolderNamed:folder enabled:YES inInstancePath:instancePath variantDir:variantDir error:error]) return NO;
+    }
+    return YES;
 }
 
 - (nullable PJRuntimeVariant *)addOrUpdateVariant:(PJRuntimeVariant *)variant
@@ -1088,13 +1089,6 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
         }
     }
     if (![PJComponentResolver validateSinglePrimaryLoaderInComponents:componentsToCheck error:error]) {
-        return nil;
-    }
-
-    if (variant.sharedSaves && !allowSharedSavesWithBackup) {
-        if (error) {
-            *error = PJInstError(32, @"跨加载器共享存档存在世界损坏风险，请先确认风险并允许自动备份存档。");
-        }
         return nil;
     }
 
@@ -1133,20 +1127,8 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
         }
     }
 
-    if (copy.sharedSaves) {
-        if (![self backupSavesBeforeSharingForInstancePath:instancePath variantDir:variantDir error:error]) {
-            return nil;
-        }
-        if (![self applyOptionalSharedFolderNamed:@"saves" enabled:YES inInstancePath:instancePath variantDir:variantDir error:error]) {
-            return nil;
-        }
-    }
-    if (![self applyOptionalSharedFolderNamed:@"resourcepacks" enabled:copy.sharedResourcePacks inInstancePath:instancePath variantDir:variantDir error:error]) {
-        return nil;
-    }
-    if (![self applyOptionalSharedFolderNamed:@"shaderpacks" enabled:copy.sharedShaderPacks inInstancePath:instancePath variantDir:variantDir error:error]) {
-        return nil;
-    }
+    if (![self prepareSharedResourcesAtInstance:instancePath variantDir:variantDir error:error]) return nil;
+    copy.sharedSaves = copy.sharedResourcePacks = copy.sharedShaderPacks = YES;
 
     if (![copy.relativeGameDir isEqualToString:@"."]) {
         if (!PJInstWriteJSON([copy dictionaryRepresentation],
@@ -1289,6 +1271,11 @@ static unsigned long long PJInstRegularBytesUnderPath(NSString *path, BOOL skipS
         }
     }
 
+    if (![self prepareSharedResourcesAtInstance:instancePath variantDir:variantDir error:error]) {
+        rollback();
+        return NO;
+    }
+    target.sharedSaves = target.sharedResourcePacks = target.sharedShaderPacks = YES;
     target.versionID = resolvedVersionID ?: @"";
     target.updatedAt = [[NSDate date] timeIntervalSince1970];
     if (![target.relativeGameDir isEqualToString:@"."]) {

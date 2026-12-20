@@ -11,6 +11,7 @@
 #include <libgen.h>
 #include <pthread.h>
 #include "external/fishhook/fishhook.h"
+#include "external/gl4es/PocketJGL4ESLookup.h"
 
 mach_port_t excPort;
 void *hooked_dlopen_26_ppl(const char *path, int mode);
@@ -207,6 +208,12 @@ void init_hookFunctions() {
         {"open", hooked_open, (void *)&orig_open}
     };
     rebind_symbols(rebindings, sizeof(rebindings)/sizeof(struct rebinding));
+    // Capture the system entry point before the SDL dlsym interception.
+    pocketjGL4ESNativeDlsym = dlsym(RTLD_NEXT, "dlsym");
     // Keep SDL text input and UIKit responder changes on the main thread.
     [PocketJMainThreadGuard install];
+    // Run after fishhook's add-image callback, but before dylib constructors.
+    if (pocketjGL4ESNativeDlsym) {
+        _dyld_register_func_for_add_image(PocketJRestoreGL4ESLookup);
+    }
 }

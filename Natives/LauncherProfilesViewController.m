@@ -23,7 +23,7 @@
 #import "Core/PJComponentResolver.h"
 #import "Core/PJInstanceManager.h"
 #import "PJInstanceCopyViewController.h"
-#import "PJInstanceVariantsViewController.h"
+#import "PJInstanceDetailViewController.h"
 #import "PocketJArchiveService.h"
 #import "PocketJDownloadManager.h"
 #import "PocketJInstanceLayout.h"
@@ -951,16 +951,20 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self presentNavigatedViewController:vc];
 }
 
-- (void)presentVariantsForInstanceNamed:(NSString *)name {
+- (void)openInstanceNamed:(NSString *)name {
     NSString *path = [self.instancesRoot stringByAppendingPathComponent:name];
-    PJInstanceVariantsViewController *vc = [[PJInstanceVariantsViewController alloc]
-        initWithInstanceName:name instancePath:path];
+    PJInstanceDetailViewController *detail = [[PJInstanceDetailViewController alloc] initWithInstancePath:path];
     __weak typeof(self) weakSelf = self;
-    vc.didChangeActiveVariant = ^{
-        [weakSelf reloadInstanceNames];
-        [weakSelf.tableView reloadData];
+    __weak PJInstanceDetailViewController *weakDetail = detail;
+    detail.editInstance = ^{
+        [weakSelf actionEditProfile:PLProfiles.current.selectedProfile];
     };
-    [self.navigationController pushViewController:vc animated:YES];
+    detail.maintenance = ^{
+        [[weakSelf launcherNavigationController] presentMaintenanceFrom:weakDetail];
+    };
+    detail.duplicateInstance = ^{ [weakSelf presentCopySheetForInstanceNamed:weakDetail.title]; };
+    detail.exportInstance = ^{ [weakSelf exportInstanceNamed:weakDetail.title]; };
+    [self.navigationController pushViewController:detail animated:YES];
 }
 
 - (void)actionEditProfile:(NSDictionary *)profile {
@@ -1027,6 +1031,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             return NO;
         }
         [weakSelf activateInstanceNamed:newName];
+        UIViewController *top = weakSelf.navigationController.topViewController;
+        if ([top isKindOfClass:PJInstanceDetailViewController.class]) {
+            [(PJInstanceDetailViewController *)top renamedToPath:newPath];
+        }
         [weakSelf reloadInstanceNames];
         [weakSelf.tableView reloadData];
         return YES;
@@ -1037,7 +1045,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 - (void)presentNavigatedViewController:(UIViewController *)vc {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     //nav.navigationBar.prefersLargeTitles = YES;
-    [self presentViewController:nav animated:YES completion:nil];
+    [self.navigationController.topViewController presentViewController:nav animated:YES completion:nil];
 }
 
 #pragma mark Table view
@@ -1137,48 +1145,18 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
     NSString *name = self.instanceNames[indexPath.row];
+    if ([self launcherNavigationController].hasActiveLaunchTask) {
+        showDialog(localize(@"实例正在使用", nil), localize(@"请先完成或停止当前任务。", nil));
+        return;
+    }
     [self activateInstanceNamed:name];
-    NSDictionary *profile = PLProfiles.current.selectedProfile;
-    UIAlertController *actions = [UIAlertController
-        alertControllerWithTitle:name message:nil
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"管理模组", nil)
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self presentModManagerForInstanceNamed:name];
-        }]];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"切换加载器 / 管理组件", nil)
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self presentVariantsForInstanceNamed:name];
-        }]];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"复制实例", nil)
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self presentCopySheetForInstanceNamed:name];
-        }]];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"资源与世界存档", nil)
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            NSString *path = [self.instancesRoot stringByAppendingPathComponent:name];
-            PJRuntimeVariant *activeVariant = [[PJInstanceManager defaultManager] activeVariantForInstanceAtPath:path];
-            NSString *gameDir = activeVariant ? [activeVariant resolvedGameDirectoryInInstancePath:path] : path;
-            PocketJResourceLibraryViewController *resources =
-                [[PocketJResourceLibraryViewController alloc] initWithInstanceName:name instancePath:gameDir];
-            [self.navigationController pushViewController:resources animated:YES];
-        }]];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"编辑实例", nil)
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self actionEditProfile:profile ?: @{@"name": name}];
-        }]];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"导出整合包",nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self exportInstanceNamed:name]; }]];
-    [actions addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil)
-        style:UIAlertActionStyleCancel handler:nil]];
-    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
-    actions.popoverPresentationController.sourceView = cell;
-    actions.popoverPresentationController.sourceRect = cell.bounds;
-    [self presentViewController:actions animated:YES completion:nil];
+    [self openInstanceNamed:name];
 }
 
 #pragma mark Context Menu configuration
 
 - (void)exportInstanceNamed:(NSString *)name {
+    UIViewController *presenter = self.navigationController.topViewController;
     if ([SurfaceViewController isRunning]) { showDialog(localize(@"无法导出",nil),localize(@"请先退出游戏，避免导出正在写入的存档。",nil)); return; }
     UIAlertController *menu=[UIAlertController alertControllerWithTitle:localize(@"导出整合包",nil) message:localize(@"仅导出游戏文件与必要清单，不包含账户、配对文件或签名数据。",nil) preferredStyle:UIAlertControllerStyleActionSheet];
     NSArray *formats=@[@"mrpack",@"curseforge",@"multimc",@"zip",@"links"];
@@ -1191,16 +1169,16 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!url || error) { showDialog(localize(@"导出失败",nil),error.localizedDescription); return; }
                     UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-                    share.popoverPresentationController.sourceView=self.view; share.popoverPresentationController.sourceRect=CGRectMake(self.view.bounds.size.width/2,80,1,1);
+                    share.popoverPresentationController.sourceView=presenter.view; share.popoverPresentationController.sourceRect=CGRectMake(presenter.view.bounds.size.width/2,80,1,1);
                     share.completionWithItemsHandler=^(UIActivityType type,BOOL completed,NSArray *items,NSError *error) { [NSFileManager.defaultManager removeItemAtPath:url.path.stringByDeletingLastPathComponent error:nil]; };
-                    [self presentViewController:share animated:YES completion:nil];
+                    [presenter presentViewController:share animated:YES completion:nil];
                 });
             });
         }]];
     }
     [menu addAction:[UIAlertAction actionWithTitle:localize(@"取消",nil) style:UIAlertActionStyleCancel handler:nil]];
-    menu.popoverPresentationController.sourceView=self.view; menu.popoverPresentationController.sourceRect=CGRectMake(self.view.bounds.size.width/2,80,1,1);
-    [self presentViewController:menu animated:YES completion:nil];
+    menu.popoverPresentationController.sourceView=presenter.view; menu.popoverPresentationController.sourceRect=CGRectMake(presenter.view.bounds.size.width/2,80,1,1);
+    [presenter presentViewController:menu animated:YES completion:nil];
 }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath
@@ -1212,25 +1190,43 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         return;
     }
 
-    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
-    NSString *instanceName = self.instanceNames[indexPath.row];
+    [self confirmDeletionOfInstanceNamed:self.instanceNames[indexPath.row]];
+}
+
+- (void)confirmDeletionOfInstanceNamed:(NSString *)instanceName {
+    if (!instanceName.length || ![self.instanceNames containsObject:instanceName]) return;
     NSString *deletePath = [self.instancesRoot stringByAppendingPathComponent:instanceName];
+    NSDictionary *target = [NSFileManager.defaultManager attributesOfItemAtPath:deletePath error:nil];
+    if (!target[NSFileSystemFileNumber] || ![target.fileType isEqual:NSFileTypeDirectory]) {
+        showDialog(localize(@"无法删除实例", nil), instanceName);
+        return;
+    }
     PJInstanceManager *instanceManager = [PJInstanceManager defaultManager];
-    PJInstanceDeletionScope *scope = [instanceManager deletionScopeForInstanceAtPath:deletePath];
-    NSString *message = scope.humanReadableSummary.length
-        ? scope.humanReadableSummary
-        : [NSString stringWithFormat:
-            localize(@"将永久删除实例“%@”及其中的存档、模组、资源包和游戏配置。共享核心不会被删除。此操作无法撤销。", nil),
-            instanceName];
+    NSString *message = [NSString stringWithFormat:
+        localize(@"将永久删除实例“%@”及其中的存档、模组、资源包和游戏配置。共享核心不会被删除。此操作无法撤销。", nil),
+        instanceName];
     UIAlertController *confirmAlert = [UIAlertController
         alertControllerWithTitle:localize(@"确认删除实例？", nil)
         message:message
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    confirmAlert.popoverPresentationController.sourceView = cell;
-    confirmAlert.popoverPresentationController.sourceRect = cell.bounds;
+        preferredStyle:UIAlertControllerStyleAlert];
     UIAlertAction *ok = [UIAlertAction actionWithTitle:localize(@"删除实例", nil)
         style:UIAlertActionStyleDestructive
         handler:^(UIAlertAction *action) {
+        if ([SurfaceViewController isRunning] || [self launcherNavigationController].hasActiveLaunchTask) {
+            showDialog(localize(@"实例正在使用", nil), localize(@"请先完成或停止当前任务。", nil));
+            return;
+        }
+        [self reloadInstanceNames];
+        // A new directory can reuse the same name while the alert is open.
+        NSDictionary *current = [NSFileManager.defaultManager attributesOfItemAtPath:deletePath error:nil];
+        if (![current.fileType isEqual:NSFileTypeDirectory] ||
+            ![target[NSFileSystemFileNumber] isEqual:current[NSFileSystemFileNumber]] ||
+            ![self.instanceNames containsObject:instanceName] ||
+            ![deletePath isEqual:[self.instancesRoot stringByAppendingPathComponent:instanceName]]) {
+            [self.tableView reloadData];
+            showDialog(localize(@"无法删除实例", nil), instanceName);
+            return;
+        }
         BOOL deletingCurrent = [instanceName isEqualToString:
             getPrefObject(@"general.game_directory")];
         NSString *fallback = nil;
@@ -1241,21 +1237,24 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                     break;
                 }
             }
-            if (fallback) [self activateInstanceNamed:fallback];
         }
         NSError *error = nil;
         if (![instanceManager deleteInstanceAtPath:deletePath error:&error]) {
             showDialog(localize(@"无法删除实例", nil), error.localizedDescription);
             return;
         }
-        if (deletingCurrent && fallback.length == 0) {
+        if (fallback) {
+            [self activateInstanceNamed:fallback];
+        } else if (deletingCurrent) {
             // No placeholder instance: an empty list is a valid state.
             setPrefObject(@"general.game_directory", @"");
             NSString *gamePath = @(PocketJGetEnv("POCKETJ_GAME_DIR"));
-            [NSFileManager.defaultManager removeItemAtPath:gamePath error:nil];
+            if ([NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:gamePath error:nil]) {
+                [NSFileManager.defaultManager removeItemAtPath:gamePath error:nil];
+            }
         }
         [self reloadInstanceNames];
-        [tableView reloadData];
+        [self.tableView reloadData];
         [NSNotificationCenter.defaultCenter
             postNotificationName:@"LauncherProfilesDidChangeNotification"
                           object:nil];
@@ -1265,6 +1264,15 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [confirmAlert addAction:cancel];
     [confirmAlert addAction:ok];
     [self presentViewController:confirmAlert animated:YES completion:nil];
+    // Counting files in a large modpack must not stall the swipe or confirmation.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        PJInstanceDeletionScope *scope = [instanceManager deletionScopeForInstanceAtPath:deletePath];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.presentedViewController == confirmAlert && scope.humanReadableSummary.length) {
+                confirmAlert.message = scope.humanReadableSummary;
+            }
+        });
+    });
 }
 
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -1288,22 +1296,25 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
         return nil;
     }
     __weak typeof(self) weakSelf = self;
+    NSString *instanceName = self.instanceNames[indexPath.row];
     UIContextualAction *deleteAction = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleDestructive
         title:localize(@"删除", nil)
         handler:^(UIContextualAction *action, UIView *sourceView,
                   void (^completionHandler)(BOOL)) {
-            [weakSelf tableView:tableView
-                commitEditingStyle:UITableViewCellEditingStyleDelete
-                 forRowAtIndexPath:indexPath];
-            completionHandler(YES);
+            // UIKit must not optimistically remove the row before confirmation.
+            completionHandler(NO);
+            [tableView setEditing:NO animated:YES];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf confirmDeletionOfInstanceNamed:instanceName];
+            });
         }];
     deleteAction.image = [UIImage pj_symbolNamed:@"trash"];
     UISwipeActionsConfiguration *configuration =
         [UISwipeActionsConfiguration
             configurationWithActions:@[deleteAction]];
     // Short swipe keeps the red Delete button; swiping all the way invokes
-    // the same action immediately and presents the confirmation sheet.
+    // the same action and still requires confirmation.
     configuration.performsFirstActionWithFullSwipe = YES;
     return configuration;
 }

@@ -10,6 +10,7 @@
 #import "PocketJArchiveService.h"
 #import "PocketJModStore.h"
 #import "SurfaceViewController.h"
+#import <ImageIO/ImageIO.h>
 #if __has_include("CurseForgeSecrets.local.h")
 #import "CurseForgeSecrets.local.h"
 #else
@@ -114,6 +115,26 @@ static NSArray<NSDictionary *> *PocketJResourceKinds(void) {
         if ([self.kind[@"type"] isEqual:@"world"]) { cell.accessoryView=nil; cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator; cell.detailTextLabel.text=localize(@"点击导出世界存档",nil); }
     }
     [ModernUITheme styleCell:cell destructive:NO];
+    if (indexPath.section == 1 && [self.kind[@"type"] isEqual:@"world"]) {
+        NSString *path = [[self.folder stringByAppendingPathComponent:self.files[indexPath.row]] stringByAppendingPathComponent:@"icon.png"];
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+        UIImage *image = nil;
+        if ([attrs.fileType isEqual:NSFileTypeRegular] && attrs.fileSize <= 1024 * 1024) {
+            CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+            if (source) {
+                CGImageRef preview = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)@{
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @64
+                });
+                if (preview) {
+                    image = [UIImage imageWithCGImage:preview scale:2 orientation:UIImageOrientationUp];
+                    CGImageRelease(preview);
+                }
+                CFRelease(source);
+            }
+        }
+        cell.imageView.image = image ?: [UIImage pj_symbolNamed:@"globe.europe.africa.fill"];
+    }
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

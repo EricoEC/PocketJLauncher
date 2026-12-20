@@ -15,6 +15,42 @@ static void PocketJObserveStartupDrawable(id<CAMetalDrawable> drawable) {
     }];
 }
 
+// Gate only game frame boundaries. In particular, SDL/Vulkan bypasses the
+// GLFW swap bridge. Never hold this lock across Metal calls or wait on UIKit.
+#include <pthread.h>
+static pthread_mutex_t frameLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t frameReady = PTHREAD_COND_INITIALIZER;
+static uint64_t frameSession;
+static BOOL framesPaused;
+
+void PocketJBeginFrames(uint64_t session, BOOL paused) {
+    pthread_mutex_lock(&frameLock);
+    frameSession = session;
+    framesPaused = paused;
+    pthread_cond_broadcast(&frameReady);
+    pthread_mutex_unlock(&frameLock);
+}
+
+void PocketJSetFramesPaused(uint64_t session, BOOL paused) {
+    pthread_mutex_lock(&frameLock);
+    if (frameSession == session) {
+        framesPaused = paused;
+        if (!paused) pthread_cond_broadcast(&frameReady);
+    }
+    pthread_mutex_unlock(&frameLock);
+}
+
+BOOL PocketJWaitForFrame(void) {
+    pthread_mutex_lock(&frameLock);
+    uint64_t session = frameSession;
+    while (framesPaused && session == frameSession && !pthread_main_np()) {
+        pthread_cond_wait(&frameReady, &frameLock);
+    }
+    BOOL allowed = !framesPaused && session == frameSession;
+    pthread_mutex_unlock(&frameLock);
+    return allowed;
+}
+
 // SDL3 creates its own SDL_uikitmetalview/CAMetalLayer, not GameSurfaceView.
 // Observe that layer's real presentations too; allocating a window/swapchain
 // alone is not proof of a frame. Never replace the drawable or renderer.
@@ -23,8 +59,10 @@ static void PocketJObserveStartupDrawable(id<CAMetalDrawable> drawable) {
 @end
 @implementation CAMetalLayer (PocketJSDLStartup)
 - (id<CAMetalDrawable>)pocketj_startupNextDrawable {
+    BOOL sdl = [NSStringFromClass([self.delegate class]) hasPrefix:@"SDL_"];
+    if (sdl && !PocketJWaitForFrame()) return nil;
     id<CAMetalDrawable> drawable = [self pocketj_startupNextDrawable];
-    if ([NSStringFromClass([self.delegate class]) hasPrefix:@"SDL_"]) {
+    if (sdl) {
         PocketJObserveStartupDrawable(drawable);
     }
     return drawable;
@@ -45,6 +83,7 @@ static void PocketJInstallSDLStartupObservation(void) {
 @end
 @implementation PocketJStartupMetalLayer
 - (id<CAMetalDrawable>)nextDrawable {
+    if (!PocketJWaitForFrame()) return nil;
     id<CAMetalDrawable> drawable = [super nextDrawable];
     PocketJObserveStartupDrawable(drawable);
     return drawable;

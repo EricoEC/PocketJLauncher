@@ -172,6 +172,8 @@ rsync -a --delete "${JIT_HELPER}/" \
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${PRODUCT_BUNDLE_IDENTIFIER}" \
   "${PRODUCT_APP}/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :BGTaskSchedulerPermittedIdentifiers:0 ${PRODUCT_BUNDLE_IDENTIFIER}.download.*" \
+  "${PRODUCT_APP}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable ${EXECUTABLE_NAME}" \
   "${PRODUCT_APP}/Info.plist"
 

@@ -1082,3 +1082,9 @@
 "请使用开发证书和允许调试的描述文件重新签名。" = "Re-sign with a development certificate and a profile that allows debugging.";
 "本地缓存：%@" = "Local cache: %@";
 "使用说明" = "Instructions";
+
+"校验游戏核心、依赖和资源，自动补齐或替换异常文件后启动。不会检查存档和模组。" = "Check the game client, libraries and assets, then repair missing or damaged files before playing. Saves and mods are not checked.";
+"安装器已结束" = "Installer finished";
+"PocketJ 即将关闭。请重新打开以自动验证安装结果。" = "PocketJ will close. Reopen it to verify the installation automatically.";
+"请保持前台。安装器结束后需要重新打开 PocketJ，届时将自动验证文件。" = "Keep PocketJ open. Reopen it after the installer exits to verify the files automatically.";
+"游戏文件已就绪，可以开始游戏。" = "Game files are ready. You can now play.";

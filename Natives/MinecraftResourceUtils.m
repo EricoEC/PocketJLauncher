@@ -199,6 +199,16 @@ static NSString *PocketJLibraryIdentity(NSString *name) {
             for (NSString *key in varArgMap.allKeys) {
                 argStr = [argStr stringByReplacingOccurrencesOfString:key withString:varArgMap[key]];
             }
+            // BootstrapLauncher sees the physical parent JAR on java.class.path.
+            // Forge's ${version_name} is the child ID, not that JAR's basename.
+            NSString *clientID = json[@"pocketjClientID"];
+            if ([argStr hasPrefix:@"-DignoreList="] && [clientID isKindOfClass:NSString.class] &&
+                clientID.length && ![clientID containsString:@","] && ![clientID isEqual:json[@"id"]]) {
+                NSString *jar = [clientID stringByAppendingPathExtension:@"jar"];
+                NSString *list = [argStr substringFromIndex:@"-DignoreList=".length];
+                if (![[list componentsSeparatedByString:@","] containsObject:jar])
+                    argStr = [argStr stringByAppendingFormat:@"%@%@", list.length ? @"," : @"", jar];
+            }
             if (![loaderGameDirectory isEqualToString:gameDirectory]) {
                 argStr = [argStr stringByReplacingOccurrencesOfString:gameDirectory
                                                             withString:loaderGameDirectory];

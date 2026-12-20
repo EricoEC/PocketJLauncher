@@ -273,7 +273,7 @@ public final class Tools {
             if (libItem.name.startsWith("net.java.dev.jna:jna:")) {
                 // Special handling for LabyMod 1.8.9 and Forge 1.12.2(?)
                 // we have libjnidispatch 5.13.0 in Frameworks directory
-                if (Integer.parseInt(version[0]) >= 5 && Integer.parseInt(version[1]) >= 13) continue;
+                if (!Boolean.getBoolean("pocketj.jna.bundled") && Integer.parseInt(version[0]) >= 5 && Integer.parseInt(version[1]) >= 13) continue;
                 //System.out.println("Library " + libItem.name + " has been changed to version 5.13.0");
                 
 createLibraryInfo(libItem);

@@ -84,37 +84,29 @@
     if (!data.length) return @{};
     id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![parsed isKindOfClass:NSDictionary.class]) return @{};
-    NSArray *components = [parsed[@"components"] isKindOfClass:NSArray.class]
-        ? parsed[@"components"] : @[];
-    NSString *minecraftVersion = @"";
+    NSDictionary *deps = [self dependenciesForPrismManifest:parsed];
     NSString *loader = @"vanilla";
-    NSString *loaderVersion = @"";
-    NSDictionary *uids = @{
-        @"net.fabricmc.fabric-loader": @"fabric",
-        @"org.quiltmc.quilt-loader": @"quilt",
-        @"net.minecraftforge": @"forge",
-        @"net.neoforged": @"neoforge",
-    };
-    for (NSDictionary *component in components) {
-        if (![component isKindOfClass:NSDictionary.class]) continue;
-        NSString *uid = [component[@"uid"] isKindOfClass:NSString.class] ? component[@"uid"] : @"";
-        NSString *version = [component[@"version"] isKindOfClass:NSString.class] ? component[@"version"] : @"";
-        if (!uid.length || !version.length) continue;
-        if ([uid isEqualToString:@"net.minecraft"] || [uid isEqualToString:@"minecraft"]) {
-            minecraftVersion = version;
-            continue;
-        }
-        NSString *kind = uids[uid];
-        if (kind) {
-            loader = kind;
-            loaderVersion = version;
-        }
+    for (NSString *kind in @[@"neoforge", @"forge", @"fabric", @"quilt"]) {
+        if (deps[kind]) { loader = kind; break; }
     }
-    return @{
-        @"minecraftVersion": minecraftVersion,
-        @"loader": loader,
-        @"loaderVersion": loaderVersion,
-    };
+    return @{@"minecraftVersion": deps[@"minecraft"] ?: @"", @"loader": loader,
+             @"loaderVersion": deps[loader] ?: @""};
+}
+
++ (NSDictionary *)dependenciesForPrismManifest:(NSDictionary *)manifest {
+    NSArray *components = [manifest[@"components"] isKindOfClass:NSArray.class] ? manifest[@"components"] : @[];
+    NSDictionary *aliases = @{@"net.minecraft": @"minecraft", @"net.minecraftforge": @"forge",
+        @"net.fabricmc.fabric-loader": @"fabric", @"org.quiltmc.quilt-loader": @"quilt",
+        @"net.neoforged": @"neoforge", @"net.neoforged.neoforge": @"neoforge"};
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (NSDictionary *item in components) {
+        if (![item isKindOfClass:NSDictionary.class] || [item[@"disabled"] isEqual:@YES]) continue;
+        NSString *uid = item[@"uid"], *version = item[@"version"];
+        if (![uid isKindOfClass:NSString.class] || !uid.length ||
+            ![version isKindOfClass:NSString.class] || !version.length) continue;
+        result[aliases[uid] ?: uid] = version;
+    }
+    return result.copy;
 }
 
 @end

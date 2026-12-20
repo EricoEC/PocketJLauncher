@@ -1,12 +1,94 @@
-#import <dlfcn.h>
+#import <QuartzCore/QuartzCore.h>
+#import <math.h>
 #import "DownloadProgressViewController.h"
 #import "ModernUITheme.h"
 #import "PocketJDownloadManager.h"
-#import "WFWorkflowProgressView.h"
 #import "utils.h"
 
+// Byte-weighted progress can reach 1 before small files or verification finish.
+static long PJBatchPercentage(long completed, long total, double fraction, int batchFinished) {
+    if (total <= 0) return 0;
+    if (completed == total && batchFinished) return 100;
+    if (!isfinite(fraction) || fraction <= 0) return 0;
+    return fraction >= 1 ? 99 : (long)floor(fraction * 100);
+}
+
+// Use public UIKit/Core Animation APIs so the ring works without WorkflowUIServices.
+@interface PJDownloadRing : UIView
+@property(nonatomic) CAShapeLayer *fillRing;
+@property(nonatomic) CAShapeLayer *checkmark;
+@end
+
+@implementation PJDownloadRing
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.userInteractionEnabled = NO;
+    UIBezierPath *circle = [UIBezierPath bezierPathWithArcCenter:CGPointMake(15, 15)
+        radius:12 startAngle:-M_PI_2 endAngle:3 * M_PI_2 clockwise:YES];
+    CAShapeLayer *track = [CAShapeLayer layer];
+    _fillRing = [CAShapeLayer layer];
+    for (CAShapeLayer *ring in @[track, _fillRing]) {
+        ring.path = circle.CGPath;
+        ring.fillColor = nil;
+        ring.lineWidth = 2.5;
+        ring.strokeColor = ModernUITheme.accentColor.CGColor;
+        [self.layer addSublayer:ring];
+    }
+    track.opacity = 0.16;
+    _fillRing.strokeEnd = 0;
+    _fillRing.lineCap = kCALineCapRound;
+    UIBezierPath *tick = [UIBezierPath bezierPath];
+    [tick moveToPoint:CGPointMake(9,15)];
+    [tick addLineToPoint:CGPointMake(13,19)];
+    [tick addLineToPoint:CGPointMake(21,11)];
+    _checkmark = [CAShapeLayer layer];
+    _checkmark.path = tick.CGPath;
+    _checkmark.lineJoin = kCALineJoinRound;
+    _checkmark.lineCap = kCALineCapRound;
+    _checkmark.fillColor = nil;
+    _checkmark.strokeColor = _fillRing.strokeColor;
+    _checkmark.lineWidth = 2.5;
+    _checkmark.strokeEnd = 0;
+    [self.layer addSublayer:_checkmark];
+    return self;
+}
+
+- (void)showProgress:(NSProgress *)progress animated:(BOOL)animated {
+    BOOL finished = progress.finished;
+    CGFloat value = finished ? 1 : fmin(0.99, fmax(0, progress.fractionCompleted));
+    BOOL animate = animated && !UIAccessibilityIsReduceMotionEnabled();
+    if (!animate || !finished) [self.checkmark removeAllAnimations];
+    if (!animate) [self.fillRing removeAnimationForKey:@"strokeEnd"];
+    if (self.fillRing.strokeEnd == value) return;
+    CAShapeLayer *visible = self.fillRing.presentationLayer ?: self.fillRing;
+    CGFloat start = visible.strokeEnd;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.fillRing.strokeEnd = value;
+    self.checkmark.strokeEnd = finished ? 1 : 0;
+    [CATransaction commit];
+    if (animate) {
+        CABasicAnimation *change = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+        change.fromValue = @(start);
+        change.toValue = @(value);
+        change.duration = 0.25;
+        change.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+        [self.fillRing addAnimation:change forKey:@"strokeEnd"];
+        if (finished) {
+            CABasicAnimation *draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+            draw.fromValue = @0; draw.toValue = @1;
+            draw.beginTime = [self.checkmark convertTime:CACurrentMediaTime() fromLayer:nil] + change.duration;
+            draw.fillMode = kCAFillModeBackwards;
+            draw.duration = 0.19;
+            draw.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [self.checkmark addAnimation:draw forKey:@"drawCheck"];
+        }
+    }
+}
+@end
+
 @interface DownloadProgressViewController ()
-@property NSInteger fileListCount;
+@property(nonatomic) CFTimeInterval deferReorderUntil;
 @property(nonatomic) NSString *progressSummary;
 @property(nonatomic) NSArray<NSString *> *displayFiles;
 @property(nonatomic) NSArray<NSProgress *> *displayProgresses;
@@ -85,7 +167,7 @@
 }
 
 - (instancetype)initWithTask:(MinecraftResourceDownloadTask *)task {
-    self = [super init];
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
     self.task = task;
     return self;
 }
@@ -125,10 +207,6 @@
     self.navigationController.navigationBar.standardAppearance = appearance;
     self.navigationController.navigationBar.scrollEdgeAppearance = appearance;
     self.navigationController.navigationBar.compactAppearance = appearance;
-
-    // Restore the launcher's original determinate circular progress: the ring
-    // fills with the real fraction and becomes a centered checkmark at 100%.
-    dlopen("/System/Library/PrivateFrameworks/WorkflowUIServices.framework/WorkflowUIServices", RTLD_GLOBAL);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -147,9 +225,10 @@
     [super viewDidAppear:animated];
     [self refreshProgressUI];
     [self.refreshTimer invalidate];
-    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:0.2
+    self.refreshTimer = [NSTimer timerWithTimeInterval:0.25
         target:self selector:@selector(refreshProgressUI)
         userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:self.refreshTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -232,11 +311,18 @@
     }
 
     NSInteger remaining = (NSInteger)files.count - completedFiles;
-    NSInteger percentage = (NSInteger)round(self.task.textProgress.fractionCompleted * 100.0);
+    NSProgress *batch = self.task.progress;
+    NSInteger percentage = PJBatchPercentage(completedFiles, files.count,
+        batch.fractionCompleted, batch.finished);
     NSMutableString *summary = [NSMutableString stringWithFormat:
         localize(@"已完成 %ld / %ld · %ld%%", nil),
         (long)completedFiles, (long)files.count,
-        (long)MAX(0, MIN(percentage, 100))];
+        (long)percentage];
+    int64_t speed = self.task.textProgress.throughput.longLongValue;
+    if (remaining > 0 && !batch.paused && !batch.cancelled && speed > 0) {
+        [summary appendFormat:@" · %@/s", [NSByteCountFormatter stringFromByteCount:speed
+            countStyle:NSByteCountFormatterCountStyleFile]];
+    }
     if (batchSourceBadge.length) {
         [summary appendFormat:@" · %@", batchSourceBadge];
     }
@@ -313,17 +399,46 @@
     }
     NSArray *files, *progresses;
     [self.task snapshotFileList:&files progressList:&progresses];
-    BOOL countChanged = self.fileListCount != (NSInteger)files.count;
+    // Let visible rings complete before moving their rows. Partition the original
+    // registration order, not the last display order or the order of callbacks.
+    CFTimeInterval now = CACurrentMediaTime();
+    if (self.displayFiles.count && !UIAccessibilityIsReduceMotionEnabled() && !self.deferReorderUntil) {
+        for (NSIndexPath *index in self.tableView.indexPathsForVisibleRows) {
+            if ((NSUInteger)index.row >= self.displayProgresses.count) continue;
+            PJDownloadRing *ring = (id)[self.tableView cellForRowAtIndexPath:index].accessoryView;
+            if (self.displayProgresses[index.row].finished && ring.fillRing.strokeEnd < 1) {
+                self.deferReorderUntil = now + 0.44;
+                break;
+            }
+        }
+    }
+    if (now < self.deferReorderUntil) {
+        files = self.displayFiles;
+        progresses = self.displayProgresses;
+    } else {
+        self.deferReorderUntil = 0;
+        NSMutableArray *names = [NSMutableArray arrayWithCapacity:files.count];
+        NSMutableArray *rows = [NSMutableArray arrayWithCapacity:files.count];
+        NSMutableIndexSet *completed = [NSMutableIndexSet indexSet];
+        for (NSUInteger i = 0; i < progresses.count; i++) {
+            if ([progresses[i] isFinished]) { [completed addIndex:i]; continue; }
+            [names addObject:files[i]];
+            [rows addObject:progresses[i]];
+        }
+        [names addObjectsFromArray:[files objectsAtIndexes:completed]];
+        [rows addObjectsFromArray:[progresses objectsAtIndexes:completed]];
+        files = names; progresses = rows;
+    }
+    BOOL filesChanged = ![self.displayFiles isEqualToArray:files];
     self.displayFiles = files;
     self.displayProgresses = progresses;
     self.displaySourceInfos = [self snapshotSourceInfosForFiles:files];
-    self.fileListCount = files.count;
 
     self.progressSummary = [self buildProgressSummaryWithFiles:files
                                                     progresses:progresses
                                                    sourceInfos:self.displaySourceInfos];
 
-    if (countChanged) {
+    if (filesChanged) {
         [self.tableView reloadData];
     } else {
         for (NSIndexPath *indexPath in self.tableView.indexPathsForVisibleRows) {
@@ -332,12 +447,7 @@
             NSProgress *progress = progresses[(NSUInteger)indexPath.row];
             PJDownloadSourceInfo *info = [self cachedSourceInfoAtRow:indexPath.row];
             [self applyDetailToCell:cell progress:progress sourceInfo:info];
-            WFWorkflowProgressView *progressView = (id)cell.accessoryView;
-            progressView.fractionCompleted = progress.fractionCompleted;
-            [progressView transitionCompletedLayerToVisible:progress.finished
-                                                   animated:NO haptic:NO];
-            [progressView transitionRunningLayerToVisible:!progress.finished
-                                                 animated:NO];
+            [(PJDownloadRing *)cell.accessoryView showProgress:progress animated:YES];
         }
     }
     if (self.presentedSourceAlert && self.inspectedFileName.length) {
@@ -368,12 +478,7 @@ titleForHeaderInSection:(NSInteger)section {
 
     if (cell == nil) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell"];
-        WFWorkflowProgressView *progressView =
-            [[NSClassFromString(@"WFWorkflowProgressView") alloc]
-                initWithFrame:CGRectMake(0, 0, 30, 30)];
-        progressView.resolvedTintColor = ModernUITheme.accentColor;
-        progressView.stopSize = 0;
-        cell.accessoryView = progressView;
+        cell.accessoryView = [[PJDownloadRing alloc] initWithFrame:CGRectMake(0, 0, 30, 30)];
     }
 
     if (indexPath.row >= (NSInteger)self.displayProgresses.count) return cell;
@@ -382,14 +487,7 @@ titleForHeaderInSection:(NSInteger)section {
     PJDownloadSourceInfo *sourceInfo = [self cachedSourceInfoAtRow:indexPath.row]
         ?: [self sourceInfoForFileName:fileName];
 
-    WFWorkflowProgressView *progressView = (id)cell.accessoryView;
-    [progressView reset];
-    progressView.fractionCompleted = progress.fractionCompleted;
-    [progressView transitionCompletedLayerToVisible:progress.finished
-                                           animated:NO haptic:NO];
-    [progressView transitionRunningLayerToVisible:!progress.finished
-                                         animated:NO];
-
+    [(PJDownloadRing *)cell.accessoryView showProgress:progress animated:NO];
     cell.textLabel.text = fileName;
     cell.textLabel.numberOfLines = 0;
     cell.detailTextLabel.numberOfLines = 0;

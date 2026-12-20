@@ -179,6 +179,7 @@ add_executable(PocketJLauncher
   MinecraftOptionUtils.m
   MinecraftResourceDownloadTask.m
   MinecraftResourceUtils.m
+  Core/PJDownloadActivity.m
   Core/PJLaunchCoordinator.m
   Core/PJResourceAudit.m
   Core/PJInstanceManager.m
@@ -187,6 +188,7 @@ add_executable(PocketJLauncher
   Core/PJResourceStore.m
   PJInstanceCopyViewController.m
   PJInstanceVariantsViewController.m
+  PJInstanceDetailViewController.m
   ModManagerViewController.m
   PocketJModStore.m
   PocketJDownloadClient.m
@@ -255,11 +257,14 @@ target_link_libraries(PocketJLauncher
   "-F'${CMAKE_CURRENT_LIST_DIR}/build'"
   "-F'${CMAKE_CURRENT_LIST_DIR}/resources/Frameworks'"
   "-framework AltKit"
+  "-framework BackgroundTasks"
   "-framework AuthenticationServices"
   "-framework AVFoundation"
   "-framework CAltKit"
   "-framework CoreFoundation"
   "-framework CoreGraphics"
+  "-framework ImageIO"
+
   "-framework CoreImage"
   "-framework CoreMotion"
   "-framework GameController"

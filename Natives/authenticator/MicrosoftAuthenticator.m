@@ -29,7 +29,8 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
 
     AFHTTPSessionManager *manager = AFHTTPSessionManager.manager;
     [manager GET:@"https://login.live.com/oauth20_token.srf" parameters:data headers:nil progress:nil success:^(NSURLSessionDataTask *task, NSDictionary *response) {
-        self.authData[@"msaRefreshToken"] = response[@"refresh_token"];
+        NSString *next = response[@"refresh_token"];
+        self.authData[@"msaRefreshToken"] = [next isKindOfClass:NSString.class] && next.length ? next : (refresh ? authcode : nil);
         [self acquireXBLToken:response[@"access_token"] callback:callback];
     } failure:^(NSURLSessionDataTask *task, NSError *error) {
         if (error.code == NSURLErrorDataNotAllowed) {
@@ -45,7 +46,7 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
         NSData *body = error.userInfo[AFNetworkingOperationFailingURLResponseDataErrorKey];
         if (body.length) {
             id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-            if ([parsed isKindOfClass:NSDictionary.class] && [parsed[@"error"] length]) {
+            if ([parsed isKindOfClass:NSDictionary.class] && [parsed[@"error"] isEqual:@"invalid_grant"]) {
                 credentialExpired = YES;
             }
         }
@@ -217,7 +218,7 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
     // The Minecraft access token is a JWT and carries its own expiry. The
     // previous fixed 24 hours were wrong: the token lives about an hour, so
     // the launcher believed it was still valid long after it had expired.
-    long long expiry = [PocketJTokenStore expiryForAccessToken:mcAccessToken fallback:3600];
+    long long expiry = [PocketJTokenStore expiryForAccessToken:mcAccessToken fallback:(long long)NSDate.date.timeIntervalSince1970 + 3600];
     self.authData[@"expiresAt"] = @(expiry);
 
     callback(localize(@"login.msa.progress.checkMCProfile", nil), YES);
@@ -249,10 +250,12 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
         // replace it with a launcher-generated or third-party rendered head.
         self.authData[@"oldusername"] = self.authData[@"username"];
         self.authData[@"username"] = response[@"name"];
-        callback(nil, [self saveChanges]);
+        BOOL saved = [self saveChanges];
+        callback(saved ? nil : [NSError errorWithDomain:@"PocketJ.Keychain" code:3 userInfo:@{
+            NSLocalizedDescriptionKey:localize(@"localization.error.keychain_save", nil)}], saved);
     } failure:^(NSURLSessionDataTask *task, NSError *error) {
         NSData *errorData = error.userInfo[AFNetworkingOperationFailingURLResponseDataErrorKey];
-        NSDictionary *errorDict = [NSJSONSerialization JSONObjectWithData: errorData options:kNilOptions error:nil];
+        NSDictionary *errorDict = errorData.length ? [NSJSONSerialization JSONObjectWithData:errorData options:0 error:nil] : nil;
         if ([errorDict[@"error"] isEqualToString:@"NOT_FOUND"]) {
             // If there is no profile, use the Xbox gamertag as username with Demo mode
             self.authData[@"profileId"] = @"00000000-0000-0000-0000-000000000000";
@@ -277,22 +280,17 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
 
 - (void)refreshTokenWithCallback:(Callback)callback {
     NSDictionary *tokens = self.tokenData;
-    if (!tokens.count) {
-        // Either the account never stored a token, or the keychain cannot be
-        // read because the device has not been unlocked since the restart.
-        // A locked keychain is not a failure of the account, so it must not
-        // raise an error dialog.
-        NSString *reason = [PocketJTokenStore lastFailureReason];
-        BOOL locked = [reason isEqualToString:@"locked"];
-        if (locked) {
-            NSLog(@"[MicrosoftAuthenticator] The keychain is locked, the refresh is postponed.");
-            callback(nil, YES);
-            return;
-        }
-        self.authData[@"pjNeedsRelogin"] = @YES;
-        [super saveChanges];
-        showDialog(localize(@"Error", nil), localize(@"localization.error.keychain_load", nil));
-        callback(nil, YES);
+    if (![tokens[@"accessToken"] length] || ![tokens[@"refreshToken"] length]) {
+        NSString *reason = [PocketJTokenStore lastFailureReason] ?: @"incomplete";
+        BOOL locked = [reason isEqual:@"locked"];
+        BOOL missing = [@[@"missing", @"incomplete", @"unreadable"] containsObject:reason];
+        NSString *message = missing ? localize(@"登录凭据缺失，请在账户页长按此账户重新登录。", nil)
+            : localize(@"钥匙串暂时不可用，请解锁设备后重试。", nil);
+        NSMutableDictionary *info = [@{NSLocalizedDescriptionKey:message} mutableCopy];
+        if (locked) info[PocketJAuthKeychainLockedKey] = @YES;
+        // A read failure is not an OAuth rejection. Keep the account file untouched.
+        NSLog(@"[Account] Microsoft refresh deferred (%@)", reason);
+        callback([NSError errorWithDomain:@"PocketJ.Keychain" code:missing ? 1 : 2 userInfo:info], NO);
         return;
     }
     self.authData[@"pjNeedsRelogin"] = @NO;
@@ -312,8 +310,6 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
         // token, so spending it while the old token is alive can invalidate
         // the account. Check the token before it is thrown away.
         [self validateAccessToken:accessToken completion:^(PJTokenValidation outcome) {
-            self.authData[@"accessToken"] = accessToken;
-            self.authData[@"msaRefreshToken"] = refreshToken;
             if (outcome == PJTokenValidationRejected) {
                 [self acquireAccessToken:refreshToken refresh:YES callback:callback];
                 return;
@@ -332,7 +328,6 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
                 [self checkMCProfile:accessToken callback:callback];
                 return;
             }
-            [self saveChanges];
             callback(nil, YES);
         }];
         return;
@@ -362,8 +357,8 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
                 ? [(NSHTTPURLResponse *)response statusCode] : 0;
             PJTokenValidation outcome = PJTokenValidationUnreachable;
             if (!error) {
-                outcome = status == 200 ? PJTokenValidationValid
-                                        : PJTokenValidationRejected;
+                outcome = status == 200 ? PJTokenValidationValid :
+                    status == 401 ? PJTokenValidationRejected : PJTokenValidationUnreachable;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(outcome);
@@ -381,7 +376,7 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
     if (accessToken.length || refreshToken.length) {
         BOOL savedToKeychain = [self setAccessToken:accessToken refreshToken:refreshToken];
         if (!savedToKeychain) {
-            showDialog(localize(@"Error", nil), localize(@"localization.error.keychain_save", nil));
+            [self.authData removeObjectsForKeys:@[@"accessToken", @"msaRefreshToken"]];
             return NO;
         }
     }
@@ -396,7 +391,7 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
     // saved before the key was unified still use the raw Xbox user id.
     NSDictionary *tokens = [PocketJTokenStore tokensForStorageKey:profile];
     if (tokens.count) return tokens;
-    if ([profile hasPrefix:@"microsoft__"]) {
+    if ([[PocketJTokenStore lastFailureReason] isEqual:@"missing"] && [profile hasPrefix:@"microsoft__"]) {
         NSString *legacy = [profile substringFromIndex:@"microsoft__".length];
         if ([PocketJTokenStore migrateTokensFromKey:legacy
                                         serviceName:@"AccountToken"
@@ -412,7 +407,7 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
 }
 
 - (BOOL)setAccessToken:(NSString *)accessToken refreshToken:(NSString *)refreshToken {
-    if (!accessToken || !refreshToken) {
+    if (!accessToken.length || !refreshToken.length) {
         NSDebugLog(@"[MicrosoftAuthenticator] BUG: nil accessToken:%d, refreshToken:%d", !accessToken, !refreshToken);
         return NO;
     }
@@ -424,17 +419,7 @@ typedef NS_ENUM(NSInteger, PJTokenValidation) {
 
 - (NSDictionary *)tokenData {
     NSString *storageKey = [BaseAuthenticator storageKeyForAuthData:self.authData];
-    NSDictionary *tokens = [PocketJTokenStore tokensForStorageKey:storageKey];
-    if (tokens.count) return tokens;
-    // Move the tokens of an account that was saved before the key was
-    // unified.
-    NSString *legacy = self.authData[@"xuid"];
-    if (legacy.length && [PocketJTokenStore migrateTokensFromKey:legacy
-                                                       serviceName:@"AccountToken"
-                                                     toStorageKey:storageKey]) {
-        return [PocketJTokenStore tokensForStorageKey:storageKey];
-    }
-    return nil;
+    return [MicrosoftAuthenticator tokenDataOfProfile:storageKey];
 }
 
 @end

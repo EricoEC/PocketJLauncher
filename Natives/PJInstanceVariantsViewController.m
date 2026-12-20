@@ -1,5 +1,6 @@
 #import "PJInstanceVariantsViewController.h"
 #import "Core/PJComponentResolver.h"
+#import "installer/FabricUtils.h"
 #import "Core/PJInstanceManager.h"
 #import "ModManagerViewController.h"
 #import "ModernUITheme.h"
@@ -8,6 +9,97 @@
 #import "ios_uikit_bridge.h"
 #import "utils.h"
 
+@interface PJVariantLoaderPicker : UITableViewController
+@property(nonatomic, copy) NSString *loader;
+@property(nonatomic, copy) NSString *minecraftVersion;
+@property(nonatomic, copy) NSString *currentVersion;
+@property(nonatomic, copy) NSArray<NSString *> *versions;
+@property(nonatomic, copy) void (^didSelectVersion)(NSString *version);
+@property(nonatomic, strong) NSError *loadError;
+@property(nonatomic) BOOL loading;
+@end
+
+@implementation PJVariantLoaderPicker
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = [NSString stringWithFormat:localize(@"选择 %@ 版本", nil),
+        [PJComponentResolver displayNameForLoader:self.loader]];
+    [ModernUITheme styleController:self];
+    [ModernUITheme styleTableView:self.tableView];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
+    [self loadVersions];
+}
+
+- (void)cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)loadVersions {
+    self.loading = YES;
+    self.loadError = nil;
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    [FabricUtils fetchLoaderVersionsFor:self.loader minecraftVersion:self.minecraftVersion
+                            completion:^(NSArray<NSString *> *versions, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PJVariantLoaderPicker *picker = weakSelf;
+            picker.loading = NO;
+            picker.loadError = error;
+            picker.versions = versions;
+            [picker.tableView reloadData];
+        });
+    }];
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return [NSString stringWithFormat:@"Minecraft %@", self.minecraftVersion];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return MAX(1, self.versions.count);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    if (self.versions.count) {
+        NSString *version = self.versions[indexPath.row];
+        cell.textLabel.text = version;
+        if ([version isEqualToString:self.currentVersion]) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+    } else if (self.loading) {
+        cell.textLabel.text = localize(@"正在获取加载器版本…", nil);
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        [spinner startAnimating];
+        cell.accessoryView = spinner;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (self.loadError) {
+        cell.textLabel.text = localize(@"获取版本失败，点此重试", nil);
+        cell.detailTextLabel.text = self.loadError.localizedDescription;
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        cell.textLabel.text = localize(@"没有适用于此 Minecraft 版本的加载器", nil);
+        cell.textLabel.numberOfLines = 0;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    [ModernUITheme styleCell:cell destructive:NO];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (self.loading) return;
+    if (self.loadError) { [self loadVersions]; return; }
+    if (!self.versions.count) return;
+    NSString *version = self.versions[indexPath.row];
+    void (^selection)(NSString *) = self.didSelectVersion;
+    self.tableView.allowsSelection = NO;
+    [self dismissViewControllerAnimated:YES completion:^{ if (selection) selection(version); }];
+}
+
+@end
+
 @interface PJInstanceVariantsViewController ()
 @property(nonatomic, copy) NSString *instanceName;
 @property(nonatomic, copy) NSString *instancePath;
@@ -15,6 +107,8 @@
 @property(nonatomic, strong) PJInstanceSnapshot *snapshot;
 @property(nonatomic, copy) NSArray<PJRuntimeVariant *> *variants;
 @property(nonatomic, copy) NSString *activeVariantID;
+@property(nonatomic, copy) NSString *focusedID;
+@property(nonatomic, copy) NSArray<UIAction *> *actions;
 @end
 
 @implementation PJInstanceVariantsViewController
@@ -32,7 +126,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = localize(@"加载器与运行配置", nil);
+    self.title = localize(@"加载器", nil);
     [ModernUITheme styleController:self];
     [ModernUITheme styleTableView:self.tableView];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
@@ -50,6 +144,8 @@
     self.snapshot = [self.instanceManager captureSnapshotForInstanceAtPath:self.instancePath];
     self.variants = [self.instanceManager variantsForInstanceAtPath:self.instancePath];
     self.activeVariantID = [self.instanceManager activeVariantForInstanceAtPath:self.instancePath].variantID ?: @"";
+    if (![self focusedVariant]) self.focusedID = self.activeVariantID;
+    [self rebuildActions];
     [self.tableView reloadData];
 }
 
@@ -58,6 +154,7 @@
     [NSNotificationCenter.defaultCenter
         postNotificationName:@"LauncherProfilesDidChangeNotification"
                       object:nil];
+    self.focusedID = nil;
     [self reloadVariants];
     if (self.didChangeActiveVariant) self.didChangeActiveVariant();
 }
@@ -87,7 +184,7 @@
             if ([loader isEqualToString:@"vanilla"]) {
                 [self createVariantWithLoader:@"vanilla" loaderVersion:@""];
             } else {
-                [self promptLoaderVersionForLoader:loader existingVariant:nil];
+                [self pickLoaderVersionForLoader:loader existingVariant:nil];
             }
         }]];
     }
@@ -95,44 +192,31 @@
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)promptLoaderVersionForLoader:(NSString *)loader existingVariant:(nullable PJRuntimeVariant *)existingVariant {
-    NSString *display = [PJComponentResolver displayNameForLoader:loader];
-    NSString *title = existingVariant
-        ? [NSString stringWithFormat:localize(@"更改 %@ 版本", nil), display]
-        : [NSString stringWithFormat:localize(@"输入 %@ 版本", nil), display];
-    UIAlertController *prompt = [UIAlertController
-        alertControllerWithTitle:title
-        message:localize(@"输入精确加载器版本号（例如 Fabric 0.16.10 或 Forge 47.4.20）。", nil)
-        preferredStyle:UIAlertControllerStyleAlert];
-    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.placeholder = localize(@"加载器版本号", nil);
-        field.text = existingVariant.loaderVersion ?: @"";
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-    [prompt addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
-    [prompt addAction:[UIAlertAction actionWithTitle:localize(@"确认", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *version = [prompt.textFields.firstObject.text
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!version.length) {
-            showDialog(localize(@"版本号无效", nil), localize(@"请输入有效的加载器版本号。", nil));
-            return;
-        }
-        if (existingVariant) {
+- (void)pickLoaderVersionForLoader:(NSString *)loader existingVariant:(nullable PJRuntimeVariant *)existingVariant {
+    PJVariantLoaderPicker *picker = [[PJVariantLoaderPicker alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    picker.loader = loader;
+    picker.minecraftVersion = existingVariant.minecraftVersion ?: self.snapshot.minecraftVersion;
+    picker.currentVersion = existingVariant.loaderVersion;
+    __weak typeof(self) weakSelf = self;
+    picker.didSelectVersion = ^(NSString *version) {
+        typeof(self) owner = weakSelf;
+        if (!owner) return;
+        if (!existingVariant) {
+            [owner createVariantWithLoader:loader loaderVersion:version];
+        } else if (![version isEqualToString:existingVariant.loaderVersion]) {
             NSError *error = nil;
-            if (![self.instanceManager updateVariantID:existingVariant.variantID
-                                       toLoaderVersion:version
-                                      inInstanceAtPath:self.instancePath
-                                                 error:&error]) {
+            if (![owner.instanceManager updateVariantID:existingVariant.variantID
+                                        toLoaderVersion:version
+                                       inInstanceAtPath:owner.instancePath
+                                                  error:&error]) {
                 showDialog(localize(@"更新失败", nil), error.localizedDescription);
                 return;
             }
-            [self notifyVariantChanged];
-        } else {
-            [self createVariantWithLoader:loader loaderVersion:version];
+            [owner notifyVariantChanged];
         }
-    }]];
-    [self presentViewController:prompt animated:YES completion:nil];
+    };
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:picker];
+    [self presentViewController:navigation animated:YES completion:nil];
 }
 
 - (void)createVariantWithLoader:(NSString *)loader loaderVersion:(NSString *)loaderVersion {
@@ -174,204 +258,118 @@
     [self notifyVariantChanged];
 }
 
-- (void)toggleSharedSavesForVariant:(PJRuntimeVariant *)variant {
-    if (variant.sharedSaves) {
-        showDialog(localize(@"已启用共享存档", nil),
-                   localize(@"此变体当前已与实例共享存档目录；自动备份保留在 .pocketj/backups 中。", nil));
-        return;
+- (PJRuntimeVariant *)focusedVariant {
+    for (PJRuntimeVariant *item in self.variants) if ([item.variantID isEqual:self.focusedID]) return item;
+    return nil;
+}
+
+- (void)rebuildActions {
+    PJRuntimeVariant *variant = self.focusedVariant;
+    if (!variant) { self.actions = @[]; return; }
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray *items = [NSMutableArray array];
+    if (![variant.variantID isEqual:self.activeVariantID]) {
+        [items addObject:[UIAction actionWithTitle:localize(@"切换为此配置", nil) image:[UIImage pj_symbolNamed:@"checkmark.circle"]
+            identifier:nil handler:^(UIAction *action) {
+                NSError *error = nil;
+                NSArray *missing = nil;
+                if (![weakSelf.instanceManager switchInstanceAtPath:weakSelf.instancePath toVariantID:variant.variantID
+                    missingComponents:&missing error:&error]) {
+                    showDialog(localize(@"切换失败", nil), error.localizedDescription);
+                    return;
+                }
+                [weakSelf notifyVariantChanged];
+                if (missing.count) showDialog(localize(@"已切换运行配置", nil), localize(@"请在启动页安装缺失的组件。", nil));
+            }]];
     }
-    UIAlertController *warning = [UIAlertController
-        alertControllerWithTitle:localize(@"跨加载器共享存档风险提示", nil)
-        message:localize(@"不同加载器直接共用同一存档可能导致方块/模组数据损坏。开启前 PocketJ 会自动备份现有存档到 .pocketj/backups，确认继续？", nil)
-        preferredStyle:UIAlertControllerStyleAlert];
-    [warning addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
-    [warning addAction:[UIAlertAction actionWithTitle:localize(@"备份并共享", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        PJRuntimeVariant *updated = [variant copy];
-        updated.sharedSaves = YES;
+    [items addObject:[UIAction actionWithTitle:localize(@"管理此配置的模组", nil) image:[UIImage pj_symbolNamed:@"puzzlepiece.extension"]
+        identifier:nil handler:^(UIAction *action) {
+            NSString *dir = [variant resolvedGameDirectoryInInstancePath:weakSelf.instancePath];
+            ModManagerViewController *mods = [[ModManagerViewController alloc] initWithInstanceName:weakSelf.instanceName instancePath:dir];
+            [weakSelf.navigationController pushViewController:mods animated:YES];
+        }]];
+    if (![variant.loader isEqual:@"vanilla"]) {
+        [items addObject:[UIAction actionWithTitle:localize(@"更改加载器版本", nil) image:[UIImage pj_symbolNamed:@"arrow.up.arrow.down"]
+            identifier:nil handler:^(UIAction *action) { [weakSelf pickLoaderVersionForLoader:variant.loader existingVariant:variant]; }]];
+    }
+    if (self.variants.count > 1) {
+        UIAction *remove = [UIAction actionWithTitle:localize(@"移除配置", nil) image:[UIImage pj_symbolNamed:@"trash"]
+            identifier:nil handler:^(UIAction *action) { [weakSelf confirmRemoval:variant]; }];
+        remove.attributes = UIMenuElementAttributesDestructive;
+        [items addObject:remove];
+    }
+    self.actions = items;
+}
+
+- (void)confirmRemoval:(PJRuntimeVariant *)variant {
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:variant.displayName
+        message:localize(@"只移除运行配置，保留存档、模组和共享核心。", nil) preferredStyle:UIAlertControllerStyleAlert];
+    [confirm addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:localize(@"移除配置", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         NSError *error = nil;
-        if (![self.instanceManager addOrUpdateVariant:updated
-                                     inInstanceAtPath:self.instancePath
-                           allowSharedSavesWithBackup:YES
-                                                error:&error]) {
-            showDialog(localize(@"操作失败", nil), error.localizedDescription);
+        if (![self.instanceManager removeVariantID:variant.variantID fromInstanceAtPath:self.instancePath deleteVariantData:NO error:&error]) {
+            showDialog(localize(@"删除失败", nil), error.localizedDescription);
             return;
         }
         [self notifyVariantChanged];
     }]];
-    [self presentViewController:warning animated:YES completion:nil];
+    [self presentViewController:confirm animated:YES completion:nil];
 }
 
-#pragma mark - Table Data Source
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
-}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return localize(@"实例信息", nil);
-    if (section == 1) return localize(@"运行配置", nil);
-    return localize(@"快捷操作", nil);
+    if (section == 0) return localize(@"运行配置", nil);
+    return section == 1 ? self.focusedVariant.displayName : nil;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 1) {
-        return localize(@"每个运行配置拥有独立的模组、配置和存档目录，共享同一个 Minecraft 核心与运行库，切换不会互相污染。", nil);
-    }
-    return nil;
+    if (section != 0) return nil;
+    return localize(@"勾选的是当前配置。点选其他配置可查看操作，不会立即切换。", nil);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 2;
-    if (section == 1) return self.variants.count;
-    return 2;
+    return section == 0 ? self.variants.count : section == 1 ? self.actions.count : 1;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    BOOL destructive = NO;
     if (indexPath.section == 0) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        if (indexPath.row == 0) {
-            cell.textLabel.text = localize(@"实例名称", nil);
-            cell.detailTextLabel.text = self.instanceName;
-        } else {
-            cell.textLabel.text = @"Minecraft";
-            cell.detailTextLabel.text = self.snapshot.minecraftVersion.length ? self.snapshot.minecraftVersion : localize(@"未配置", nil);
-        }
-        [ModernUITheme styleCell:cell destructive:NO];
-        return cell;
-    }
-
-    if (indexPath.section == 1) {
         PJRuntimeVariant *variant = self.variants[indexPath.row];
-        BOOL active = [variant.variantID isEqualToString:self.activeVariantID];
-        NSArray<NSString *> *mods = [self.instanceManager installedModFilesForVariantID:variant.variantID
-                                                                       inInstanceAtPath:self.instancePath];
-        NSArray<NSString *> *missing = [PJComponentResolver missingComponentsForVariant:variant
-                                                                         inInstancePath:self.instancePath
-                                                                             sharedRoot:self.instanceManager.resourceStore.sharedRoot];
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        BOOL active = [variant.variantID isEqual:self.activeVariantID];
+        NSUInteger mods = [self.instanceManager installedModFilesForVariantID:variant.variantID inInstanceAtPath:self.instancePath].count;
+        NSArray *missing = [PJComponentResolver missingComponentsForVariant:variant inInstancePath:self.instancePath sharedRoot:nil];
+        NSString *status = missing.count ? localize(@"缺少组件", nil) : localize(@"已配置", nil);
+        if (active) status = self.activeStatus ?: status;
         cell.imageView.image = [UIImage pj_symbolNamed:active ? @"checkmark.circle.fill" : @"circle"];
-        cell.imageView.tintColor = active ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
         cell.textLabel.text = variant.displayName;
-        NSString *status = missing.count == 0 ? localize(@"已就绪", nil) : localize(@"需安装加载器", nil);
-        cell.detailTextLabel.text = [NSString stringWithFormat:localize(@"%lu 个模组 · %@ · %@", nil),
-            (unsigned long)mods.count,
-            variant.sharedSaves ? localize(@"共享存档", nil) : localize(@"独立存档", nil),
-            status];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        [ModernUITheme styleCell:cell destructive:NO];
-        return cell;
-    }
-
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    if (indexPath.row == 0) {
-        cell.textLabel.text = localize(@"添加加载器运行配置", nil);
-        cell.imageView.image = [UIImage pj_symbolNamed:@"plus.circle"];
+        cell.detailTextLabel.text = [NSString stringWithFormat:localize(@"%lu 个模组 · %@ · %@", nil), (unsigned long)mods,
+            localize(@"共享存档", nil), status];
+        cell.detailTextLabel.numberOfLines = 0;
+        if ([variant.variantID isEqual:self.focusedID]) cell.accessoryView = [[UIImageView alloc] initWithImage:[UIImage pj_symbolNamed:@"chevron.down"]];
+    } else if (indexPath.section == 1) {
+        UIAction *action = self.actions[indexPath.row];
+        cell.textLabel.text = action.title;
+        cell.imageView.image = action.image;
+        destructive = (action.attributes & UIMenuElementAttributesDestructive) != 0;
     } else {
         cell.textLabel.text = localize(@"恢复原版配置", nil);
         cell.imageView.image = [UIImage pj_symbolNamed:@"arrow.uturn.backward.circle"];
     }
-    [ModernUITheme styleCell:cell destructive:NO];
+    [ModernUITheme styleCell:cell destructive:destructive];
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2) {
-        if (indexPath.row == 0) [self actionAddVariant];
-        else [self actionRestoreVanilla];
-        return;
-    }
-    if (indexPath.section != 1 || indexPath.row >= (NSInteger)self.variants.count) return;
-
-    PJRuntimeVariant *variant = self.variants[indexPath.row];
-    BOOL active = [variant.variantID isEqualToString:self.activeVariantID];
-    NSArray<NSString *> *mods = [self.instanceManager installedModFilesForVariantID:variant.variantID
-                                                                   inInstanceAtPath:self.instancePath];
-
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:variant.displayName
-        message:[NSString stringWithFormat:localize(@"目录：%@（%lu 个模组）", nil), variant.relativeGameDir, (unsigned long)mods.count]
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
-    sheet.popoverPresentationController.sourceView = cell;
-    sheet.popoverPresentationController.sourceRect = cell.bounds;
-
-    if (!active) {
-        [sheet addAction:[UIAlertAction actionWithTitle:localize(@"切换为此运行配置", nil)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            NSArray<NSString *> *missing = nil;
-            NSError *error = nil;
-            if (![self.instanceManager switchInstanceAtPath:self.instancePath
-                                                toVariantID:variant.variantID
-                                          missingComponents:&missing
-                                                      error:&error]) {
-                showDialog(localize(@"切换失败", nil), error.localizedDescription);
-                return;
-            }
-            [self notifyVariantChanged];
-            if (missing.count > 0) {
-                showDialog(localize(@"已切换运行配置", nil),
-                           localize(@"目标加载器组件尚未下载，返回首页即可仅下载缺失组件，无需重下游戏核心。", nil));
-            }
-        }]];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:localize(@"查看模组 (%lu)", nil), (unsigned long)mods.count]
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        NSString *variantDir = [variant resolvedGameDirectoryInInstancePath:self.instancePath];
-        NSString *title = [NSString stringWithFormat:@"%@ · %@", self.instanceName, variant.displayName];
-        ModManagerViewController *modVC = [[ModManagerViewController alloc] initWithInstanceName:title
-                                                                                    instancePath:variantDir];
-        [self.navigationController pushViewController:modVC animated:YES];
-    }]];
-
-    if (![variant.loader isEqualToString:@"vanilla"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:localize(@"升级 / 降级加载器版本", nil)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            [self promptLoaderVersionForLoader:variant.loader existingVariant:variant];
-        }]];
-    }
-
-    if (![variant.relativeGameDir isEqualToString:@"."]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:variant.sharedSaves
-                                                      ? localize(@"存档共享状态（已开启）", nil)
-                                                      : localize(@"与实例共享存档（自动备份）", nil)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            [self toggleSharedSavesForVariant:variant];
-        }]];
-    }
-
-    if (self.variants.count > 1) {
-        [sheet addAction:[UIAlertAction actionWithTitle:localize(@"删除此运行配置", nil)
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(UIAlertAction *action) {
-            UIAlertController *confirm = [UIAlertController
-                alertControllerWithTitle:localize(@"删除运行配置？", nil)
-                message:localize(@"将移除该运行配置记录（不会删除共享核心；原版及其他配置不受影响）。", nil)
-                preferredStyle:UIAlertControllerStyleAlert];
-            [confirm addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
-            [confirm addAction:[UIAlertAction actionWithTitle:localize(@"仅移除配置（保留存档）", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-                NSError *error = nil;
-                if (![self.instanceManager removeVariantID:variant.variantID
-                                        fromInstanceAtPath:self.instancePath
-                                         deleteVariantData:NO
-                                                     error:&error]) {
-                    showDialog(localize(@"删除失败", nil), error.localizedDescription);
-                    return;
-                }
-                [self notifyVariantChanged];
-            }]];
-            [self presentViewController:confirm animated:YES completion:nil];
-        }]];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:localize(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
+    if (indexPath.section == 0) {
+        self.focusedID = self.variants[indexPath.row].variantID;
+        [self rebuildActions];
+        [tableView reloadData];
+    } else if (indexPath.section == 1) {
+        [[UIButton buttonWithType:UIButtonTypeSystem] sendAction:self.actions[indexPath.row]];
+    } else [self actionRestoreVanilla];
 }
 
 @end

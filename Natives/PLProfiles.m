@@ -1,6 +1,7 @@
 #include "PocketJEnvironment.h"
 #import "LauncherPreferences.h"
 #import "PLProfiles.h"
+#import "PocketJSharedResources.h"
 #import "utils.h"
 
 static PLProfiles* current;
@@ -82,6 +83,9 @@ static PLProfiles* current;
     self = [super init];
     const char *gameDirEnv = PocketJGetEnv("POCKETJ_GAME_DIR");
     self.instanceRootPath = gameDirEnv ? @(gameDirEnv) : @"";
+    if (self.instanceRootPath.length) {
+        [PocketJSharedResources reconnectSharedLinksForInstance:self.instanceRootPath inHome:nil];
+    }
     self.profilePath = [self.instanceRootPath stringByAppendingPathComponent:@"launcher_profiles.json"];
     self.profileDict = parseJSONFromFile(self.profilePath);
     if (![self.profileDict isKindOfClass:NSDictionary.class] ||

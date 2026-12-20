@@ -1,3 +1,4 @@
+#import "PocketJInstanceLayout.h"
 #import "PocketJModpackImporter.h"
 #import "UnzipKit.h"
 #include <sys/stat.h>
@@ -313,17 +314,7 @@ static const unsigned long long PJModpackMaximumSize = 4ULL * 1024ULL * 1024ULL 
 }
 
 + (void)applyPrismManifest:(NSDictionary *)manifest to:(PJModpackDescriptor *)descriptor {
-    NSArray *components = [manifest[@"components"] isKindOfClass:NSArray.class]
-        ? manifest[@"components"] : @[];
-    NSMutableDictionary<NSString *, NSString *> *dependencies = [NSMutableDictionary dictionary];
-    for (NSDictionary *component in components) {
-        if (![component isKindOfClass:NSDictionary.class]) continue;
-        NSString *uid = [component[@"uid"] isKindOfClass:NSString.class] ? component[@"uid"] : @"";
-        NSString *version = [component[@"version"] isKindOfClass:NSString.class]
-            ? component[@"version"] : @"";
-        if (!uid.length || !version.length) continue;
-        dependencies[uid] = version;
-    }
+    NSDictionary *dependencies = [PocketJInstanceLayout dependenciesForPrismManifest:manifest];
     descriptor.dependencies = dependencies;
     descriptor.minecraftVersion = dependencies[@"minecraft"] ?: @"";
     for (NSString *kind in @[@"neoforge", @"forge", @"fabric", @"quilt"]) {

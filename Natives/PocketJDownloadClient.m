@@ -1,4 +1,5 @@
 #import "PocketJDownloadClient.h"
+#import "PocketJPreferenceAccess.h"
 #import "PocketJDownloadManager.h"
 #import "PocketJSourceRegistry.h"
 #include <CommonCrypto/CommonDigest.h>
@@ -152,6 +153,7 @@ static NSError *PJDownloadError(NSInteger code, NSString *text) {
         }
     };
     job.request = request;
+    self.manager.maxConcurrentDownloads = getPrefBool(@"network.serial_downloads") ? 1 : 4;
     [self.manager enqueueRequest:request];
 }
 

@@ -90,7 +90,8 @@
         // The download source selection is a launcher wide setting: the
         // measurement must not change with the instance.
         defaults[@"network"] = @{
-            @"source": @"automatic"
+            @"source": @"automatic",
+            @"serial_downloads": @NO
         }.mutableCopy;
         // The star prompt state never leaves the device.
         defaults[@"star"] = @{

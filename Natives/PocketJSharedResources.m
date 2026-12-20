@@ -483,6 +483,54 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
     return YES;
 }
 
+// The game root can itself be the Application Support/minecraft alias.
+// Relative links must be calculated from the physical instance, not that alias.
+static NSString *PJSharedDestination(NSString *instance, NSString *target) {
+    NSString *parent = instance.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
+    NSString *home = target.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    if ([parent isEqual:[home.stringByResolvingSymlinksInPath stringByAppendingPathComponent:@"instances"]]) {
+        return [@"../../shared" stringByAppendingPathComponent:target.lastPathComponent];
+    }
+    return target;
+}
+
++ (void)reconnectSharedLinksForInstance:(NSString *)instancePath inHome:(NSString *)homePath {
+    NSString *home = [self effectiveHome:homePath].stringByResolvingSymlinksInPath;
+    NSString *instance = instancePath.stringByResolvingSymlinksInPath;
+    if (!home.length || ![instance.stringByDeletingLastPathComponent isEqual:
+            [home stringByAppendingPathComponent:@"instances"]]) return;
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSString *shared = [self sharedRootForHome:home];
+    if (![[manager attributesOfItemAtPath:shared error:NULL].fileType isEqual:NSFileTypeDirectory]) return;
+    for (NSString *name in @[@"libraries", @"assets"]) {
+        NSString *link = [instance stringByAppendingPathComponent:name];
+        NSString *old = [manager destinationOfSymbolicLinkAtPath:link error:NULL];
+        if (!old.isAbsolutePath) continue;
+        NSString *target = [shared stringByAppendingPathComponent:name];
+        if (![[manager attributesOfItemAtPath:target error:NULL].fileType isEqual:NSFileTypeDirectory]) continue;
+        // Accept the exact current target or a dangling iOS sandbox UUID path.
+        // In particular, a user's directory ending in /shared/libraries is not ours.
+        if (![old isEqual:target]) {
+            NSString *container = old.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+            if (![[NSUUID alloc] initWithUUIDString:container.lastPathComponent] ||
+                ![@[@"/private/var/mobile/Containers/Data/Application", @"/var/mobile/Containers/Data/Application"]
+                    containsObject:container.stringByDeletingLastPathComponent] ||
+                ![old isEqual:[container stringByAppendingPathComponent:[@"Documents/shared" stringByAppendingPathComponent:name]]] ||
+                [manager fileExistsAtPath:link]) continue;
+        }
+        NSString *relative = PJSharedDestination(instance, target);
+        NSString *temp = [instance stringByAppendingPathComponent:[@".pj-link-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        if (![manager createSymbolicLinkAtPath:temp withDestinationPath:relative error:NULL]) continue;
+        if (![temp.stringByResolvingSymlinksInPath isEqual:target] ||
+            ![[manager destinationOfSymbolicLinkAtPath:link error:NULL] isEqual:old] ||
+            rename(temp.fileSystemRepresentation, link.fileSystemRepresentation) != 0) {
+            [manager removeItemAtPath:temp error:NULL];
+            continue;
+        }
+        NSLog(@"[Shared Resources] Reconnected %@ using a portable link", name);
+    }
+}
+
 + (BOOL)ensureSharedLinkNamed:(NSString *)folderName
                inInstancePath:(NSString *)instancePath
                      toTarget:(NSString *)sharedTarget
@@ -504,7 +552,7 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
         // Do not overwrite an existing local directory without explicit migration.
         return YES;
     }
-    return [manager createSymbolicLinkAtPath:linkPath withDestinationPath:sharedTarget error:error];
+    return [manager createSymbolicLinkAtPath:linkPath withDestinationPath:PJSharedDestination(instancePath, sharedTarget) error:error];
 }
 
 + (BOOL)deployCoreVersion:(NSString *)versionID
@@ -714,7 +762,8 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
     if (!library.length || !instancePath.length) return NO;
     NSString *link = [instancePath stringByAppendingPathComponent:@"libraries"];
     NSString *destination = [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:link error:NULL];
-    return destination.length > 0;
+    return destination.length && [NSFileManager.defaultManager fileExistsAtPath:link] &&
+        [link.stringByResolvingSymlinksInPath isEqual:library.stringByResolvingSymlinksInPath];
 }
 
 /// Copy every regular file of `source` into `target` (never destructively moving
@@ -774,7 +823,7 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
     NSDictionary *linkAttrs = [manager attributesOfItemAtPath:link error:NULL];
     if ([linkAttrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
         NSString *dest = [manager destinationOfSymbolicLinkAtPath:link error:NULL];
-        if ([dest isEqualToString:root]) return YES;
+        if ([dest isEqual:root] || [dest isEqual:PJSharedDestination(instancePath, root)]) return YES;
     }
 
     NSMutableDictionary *backups = journal[@"backups"];
@@ -793,7 +842,7 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
         [self writeJournal:journal toInstance:instancePath];
     }
 
-    if (![manager createSymbolicLinkAtPath:link withDestinationPath:root error:error]) {
+    if (![manager createSymbolicLinkAtPath:link withDestinationPath:PJSharedDestination(instancePath, root) error:error]) {
         // Put the original folder back, the instance must stay usable.
         if ([manager attributesOfItemAtPath:temporary error:NULL]) {
             [manager moveItemAtPath:temporary toPath:link error:NULL];
@@ -933,10 +982,10 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
         NSDictionary *sourceAttrs = [manager attributesOfItemAtPath:source error:NULL];
         if ([sourceAttrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
             NSString *dest = [manager destinationOfSymbolicLinkAtPath:source error:NULL];
-            if ([dest isEqualToString:target]) {
+            if ([dest isEqual:target] || [dest isEqual:PJSharedDestination(instancePath, target)]) {
                 [log addObject:[NSString stringWithFormat:@"%@: already shared", name]];
-                continue;
             }
+            continue;
         }
 
         BOOL isDirectory = NO;
@@ -1031,7 +1080,9 @@ static NSString *const PocketJSharedJournalName = @".pocketj-migration-journal.j
 
 + (BOOL)instanceNeedsSharedMigration:(NSString *)instancePath {
     if (!instancePath.length) return NO;
-    if ([self instanceUsesSharedResources:instancePath]) return NO;
+    // Never migrate the contents of a user-supplied symlink.
+    if ([NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:
+            [instancePath stringByAppendingPathComponent:@"libraries"] error:NULL]) return NO;
     NSDictionary *journal = [self migrationJournalForInstance:instancePath];
     if (journal) {
         NSString *state = [journal[@"state"] isKindOfClass:NSString.class] ? journal[@"state"] : @"";

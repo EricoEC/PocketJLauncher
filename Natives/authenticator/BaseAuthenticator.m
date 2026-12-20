@@ -17,7 +17,7 @@ static BaseAuthenticator *current = nil;
 
 + (id)current {
     if (current == nil) {
-        [self loadSavedName:getPrefObject(@"internal.selected_account")];
+        current = [self loadSavedName:getPrefObject(@"internal.selected_account")];
     }
     return current;
 }
@@ -26,7 +26,8 @@ static BaseAuthenticator *current = nil;
     current = auth;
 }
 + (NSDictionary *)tokenDataOfProfile:(NSString *)profile {
-    // Every account keeps its tokens under its stable storage key.
+    if ([profile hasPrefix:@"microsoft__"]) return [MicrosoftAuthenticator tokenDataOfProfile:profile];
+    if ([profile hasPrefix:@"yggdrasil__"]) return [YggdrasilAuthenticator tokenDataOfProfile:profile];
     return [PocketJTokenStore tokensForStorageKey:profile];
 }
 
@@ -74,10 +75,12 @@ static BaseAuthenticator *current = nil;
         }
     }
 
-    if (isYggdrasil) return [[YggdrasilAuthenticator alloc] initWithData:authData];
-    return isMicrosoft
-        ? [[MicrosoftAuthenticator alloc] initWithData:authData]
-        : [[LocalAuthenticator alloc] initWithData:authData];
+    // Loading a row for a background refresh must not select that account.
+    Class type = isYggdrasil ? YggdrasilAuthenticator.class :
+        isMicrosoft ? MicrosoftAuthenticator.class : LocalAuthenticator.class;
+    BaseAuthenticator *auth = [[type alloc] init];
+    auth.authData = authData;
+    return auth;
 }
 
 - (id)initWithData:(NSMutableDictionary *)data {
@@ -114,7 +117,7 @@ static BaseAuthenticator *current = nil;
         PocketJGetEnv("POCKETJ_HOME"), storageKey];
     NSString *oldUsername = self.authData[@"oldusername"];
     NSMutableDictionary *persistedAuthData = self.authData.mutableCopy;
-    [persistedAuthData removeObjectForKey:@"oldusername"];
+    [persistedAuthData removeObjectsForKeys:@[@"oldusername", @"accessToken", @"msaRefreshToken", @"refreshToken", @"clientToken"]];
 
     error = saveJSONToFile(persistedAuthData, newPath);
 

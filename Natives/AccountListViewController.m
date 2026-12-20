@@ -21,6 +21,7 @@ typedef NS_ENUM(NSInteger, PJAccountTokenState) {
     PJAccountTokenStateExpiringSoon,
     PJAccountTokenStateExpired,
     PJAccountTokenStateNeedsRelogin,
+    PJAccountTokenStateUnavailable,
 };
 
 static NSString *const PJAccountTokenStateKey = @"_tokenState";
@@ -35,7 +36,6 @@ static NSString *const PJAccountTokenDetailKey = @"_tokenDetail";
 /// The step the refresh of an account is on, for example
 /// "正在获取 XSTS". The row shows it while the refresh runs.
 @property(nonatomic) NSMutableDictionary<NSString *, NSString *> *refreshSteps;
-@property(nonatomic) UIRefreshControl *refreshControl;
 /// The profile the account had before a re-sign-in, so a different profile is
 /// never accepted silently.
 @property(nonatomic, copy) NSString *reloginProfileID;
@@ -572,10 +572,10 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     }
     NSDictionary *tokens = [BaseAuthenticator
         tokenDataOfProfile:[self accountKey:account]];
-    if (![tokens[@"accessToken"] length]) {
-        return [[PocketJTokenStore lastFailureReason] isEqualToString:@"locked"]
-            ? PJAccountTokenStateValid
-            : PJAccountTokenStateNeedsRelogin;
+    if (![tokens[@"accessToken"] length] || ([kind isEqual:@"microsoft"] && ![tokens[@"refreshToken"] length])) {
+        NSString *reason = [PocketJTokenStore lastFailureReason];
+        if (reason && ![reason isEqual:@"missing"] && ![reason isEqual:@"unreadable"]) return PJAccountTokenStateUnavailable;
+        return PJAccountTokenStateNeedsRelogin;
     }
     long long expiresAt = [account[@"expiresAt"] longLongValue];
     if (expiresAt <= 0) {
@@ -591,6 +591,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
 
 - (NSString *)detailForTokenState:(PJAccountTokenState)state {
     switch (state) {
+        case PJAccountTokenStateUnavailable: return localize(@"钥匙串暂不可用", nil);
         case PJAccountTokenStateValid: return localize(@"令牌有效", nil);
         case PJAccountTokenStateExpiringSoon: return localize(@"即将过期", nil);
         case PJAccountTokenStateExpired: return localize(@"已过期", nil);
@@ -603,6 +604,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
 
 - (UIColor *)colorForTokenState:(PJAccountTokenState)state {
     switch (state) {
+        case PJAccountTokenStateUnavailable: return UIColor.systemOrangeColor;
         case PJAccountTokenStateValid: return UIColor.systemGreenColor;
         case PJAccountTokenStateExpiringSoon: return UIColor.systemOrangeColor;
         case PJAccountTokenStateExpired: return UIColor.systemOrangeColor;
@@ -924,6 +926,10 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     __block NSUInteger remaining = targets.count;
     for (NSDictionary *account in targets) {
         NSString *key = [self accountKey:account];
+        if ([self.refreshingKeys containsObject:key]) {
+            if (--remaining == 0) [sender endRefreshing];
+            continue;
+        }
         BaseAuthenticator *auth = [BaseAuthenticator loadSavedName:key];
         if (!auth) {
             if (--remaining == 0) [sender endRefreshing];
@@ -980,7 +986,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
 /// Write an account back to its file.
 - (void)saveAccountDictionary:(NSDictionary *)account key:(NSString *)key {
     NSMutableDictionary *persisted = [account mutableCopy];
-    [persisted removeObjectForKey:@"_sourceFile"];
+    [persisted removeObjectsForKeys:@[@"_sourceFile", @"accessToken", @"refreshToken", @"msaRefreshToken", @"clientToken"]];
     [persisted removeObjectForKey:PJAccountTokenStateKey];
     [persisted removeObjectForKey:PJAccountTokenDetailKey];
     NSString *path = [NSString stringWithFormat:@"%s/accounts/%@.json",
@@ -1179,10 +1185,13 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
         return;
     }
     NSLog(@"[Account] Re-signing in %@", expectedKey);
-    // The browser flow fills BaseAuthenticator.current; the profile check runs
-    // after the session returns, in callbackMicrosoftAuth.
+    // A re-login must finish with the original profile.
     self.reloginProfileID = expectedProfile;
-    [self actionLoginMicrosoft:self.tableView];
+    NSUInteger row = [self.accountList indexOfObjectPassingTest:^BOOL(NSDictionary *item, NSUInteger idx, BOOL *stop) {
+        return [[self accountKey:item] isEqual:expectedKey];
+    }];
+    if (row == NSNotFound) { self.reloginProfileID = nil; return; }
+    [self actionLoginMicrosoft:[self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:0]]];
 }
 
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -1317,6 +1326,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
         completionHandler:^(NSURL * _Nullable callbackURL, NSError * _Nullable error)
     {
         if (callbackURL == nil) {
+            self.reloginProfileID = nil;
             if (error.code != ASWebAuthenticationSessionErrorCodeCanceledLogin) {
                 showDialog(localize(@"Error", nil), error.localizedDescription);
             }
@@ -1341,6 +1351,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
             };
             [[[MicrosoftAuthenticator alloc] initWithInput:queryItems[@"code"]] loginWithCallback:callback];
         } else {
+            self.reloginProfileID = nil;
             if ([queryItems[@"error"] hasPrefix:@"access_denied"]) {
                 // Ignore access denial responses
                 return;
@@ -1353,6 +1364,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     self.authVC.presentationContextProvider = self;
 
     if ([self.authVC start] == NO) {
+        self.reloginProfileID = nil;
         showDialog(localize(@"Error", nil), localize(@"localization.error.open_safari", nil));
     }
 }
@@ -1366,12 +1378,17 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
 }
 
 - (void)removeActivityIndicatorFrom:(UITableViewCell *)cell {
+    if (![cell.accessoryView isKindOfClass:UIActivityIndicatorView.class]) return;
     UIActivityIndicatorView *indicator = (id)cell.accessoryView;
     [indicator stopAnimating];
     cell.accessoryView = nil;
 }
 
 - (void)callbackMicrosoftAuth:(id)status success:(BOOL)success forCell:(UITableViewCell *)cell {
+    if (!success && ![status isKindOfClass:NSError.class]) {
+        NSString *message = [status isKindOfClass:NSString.class] ? status : localize(@"无法完成登录，请重试。", nil);
+        status = [NSError errorWithDomain:@"PocketJ.Auth" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+    }
     if (status != nil) {
         if (success) {
             cell.detailTextLabel.text = status;
@@ -1381,10 +1398,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
             self.tableView.userInteractionEnabled = YES;
             [self removeActivityIndicatorFrom:cell];
             cell.detailTextLabel.text = [status localizedDescription];
-            NSData *errorData = ((NSError *)status).userInfo[AFNetworkingOperationFailingURLResponseDataErrorKey];
-            NSString *errorStr = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding];
-            NSLog(@"[MSA] Error: %@", errorStr);
-            showDialog(localize(@"Error", nil), errorStr ?: [status localizedDescription]);
+            showDialog(localize(@"Error", nil), [status localizedDescription]);
         }
     } else if (success) {
         // A re-sign-in must return the same Minecraft profile. Accepting a
@@ -1435,6 +1449,7 @@ static void PLDrawSkinTile(CGContextRef context, UIImage *tile,
     // Refresh the accounts whose token is about to expire. The refresh runs in
     // the background and only updates the rows.
     [self refreshTokenStates];
+    [self.tableView reloadData];
     for (NSDictionary *account in [self refreshableAccounts]) {
         [self refreshAccount:[self accountKey:account]];
     }

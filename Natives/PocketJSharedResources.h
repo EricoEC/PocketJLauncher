@@ -34,6 +34,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)sharedManifestsRoot;
 + (nullable NSString *)sharedManifestsRootForHome:(nullable NSString *)homePath;
 
+/// Convert only launcher-owned links in a direct child of instances/. Never
+/// moves files, creates a missing shared store, or follows a custom link.
++ (void)reconnectSharedLinksForInstance:(NSString *)instancePath inHome:(nullable NSString *)homePath;
+
 #pragma mark - Safe File & Content-Addressed Primitives
 
 /// Computes the lowercase hex SHA-256 digest of a regular file via streaming IO.

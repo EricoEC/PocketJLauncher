@@ -5,6 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Manages isolated runtime variants and loader switching inside a single instance (v1.8 S8).
 @interface PJInstanceVariantsViewController : UITableViewController
 
+@property(nonatomic, copy, nullable) NSString *activeStatus;
 @property(nonatomic, copy, nullable) void (^didChangeActiveVariant)(void);
 
 - (instancetype)initWithInstanceName:(NSString *)instanceName
