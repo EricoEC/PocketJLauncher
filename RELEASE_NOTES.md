@@ -27,7 +27,7 @@
 - 支持 Modrinth、CurseForge 清单和 Prism / MultiMC 组件识别。按清单选择游戏和加载器版本，在依赖就绪后应用覆盖文件。
 - 受限文件单独列出，可从项目页面获取后批量导入。请核对版本，不要用名称相似的 JAR 代替。
 - Forge / NeoForge 在本机生成客户端，显示处理阶段和耗时。暂停、取消会等待安全节点；如需重新打开应用，PocketJ 会继续校验安装结果。
-- NeoForge 21.11.x 使用 Minecraft 原版加载画面，不显示狐狸动画。Forge 启动时按实际客户端文件名排除重复模块。
+- NeoForge 21.11.x 使用 Minecraft 原版加载画面，不显示狐狸动画。Forge 启动时按实际客户端文件名排除重复模块。iOS 跳过 FancyMenu 的 macOS 专用 Dock 图标；检测到 Physics Mod 3.0.14 的桌面 PhysX 不兼容时，可选择停用该模组，之后可重新启用。
 
 ## 下载与启动
 
@@ -36,9 +36,11 @@
 - 游戏资源默认按网络并发；弱网可在「设置 → 网络」切换单线程。iOS 26 及以上向系统申请后台持续处理，系统可能限制时长。JIT 和游戏启动等待回到前台。
 - 普通启动默认跳过全面校验。想主动排查时使用「检查与修复实例」。对可识别的渲染模组组合，可在提示中选择停用指定文件，之后在模组管理中重新启用。
 
+- 首页可打开对应的游戏诊断日志。历史记录仅保存在本机：正常退出的日志默认保留 7 天，可调整期限或关闭自动清理；异常退出和中断的日志保留至手动删除。
+
 ## 兼容性与反馈
 
-第三方整合包、特殊 Forge 分支、光影和桌面原生库受设备内存与图形接口限制。若启动失败，请在再次启动前保存 `latestlog.txt`，并在 [Issues](https://github.com/EricoEC/PocketJLauncher/issues) 提供机型、系统、Minecraft、加载器、渲染器和复现步骤。请先移除账户标识、令牌和私人服务器地址。
+第三方整合包、特殊 Forge 分支、光影和桌面原生库受设备内存与图形接口限制。若启动失败，请从游戏日志历史打开对应记录，并在 [Issues](https://github.com/EricoEC/PocketJLauncher/issues) 提供机型、系统、Minecraft、加载器、渲染器和复现步骤。请先移除账户标识、令牌和私人服务器地址。
 
 ---
 
@@ -48,4 +50,6 @@
 - Import Modrinth and CurseForge packs, inspect Prism components and supply restricted files through the system picker. Forge and NeoForge show local patch progress; pause and cancellation take effect at safe boundaries. Reopen PocketJ if prompted to finish verification.
 - NeoForge 21.11.x uses the vanilla loading screen. Forge excludes the inherited client JAR from duplicate module discovery. Selected compatibility warnings offer reversible mod disabling.
 - Inspect per-file sources and retries. Pending files stay above completed files. Automatic concurrency is the default; serial downloads are available in Network settings. Background execution on iOS 26+ depends on system approval.
+- iOS skips FancyMenu’s macOS-only Dock icon. When incompatible desktop PhysX from Physics Mod 3.0.14 is detected, the launcher can offer to disable that mod reversibly.
+- Open the relevant diagnostic log from the home screen. History stays on the device. Logs from normal exits are kept for seven days by default; change the period or turn off automatic cleanup. Logs from failed or interrupted launches are kept until manually deleted. Review logs for personal information before sharing.
 - Re-sign the unsigned IPA with a compatible installer, or use the TIPA on supported TrollStore devices. Check the public packages against `SHA256SUMS.txt`. JIT availability depends on signing and OS support.
