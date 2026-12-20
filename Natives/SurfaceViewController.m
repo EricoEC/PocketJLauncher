@@ -1,3 +1,4 @@
+#import "Core/PJGameLogs.h"
 #include "PocketJEnvironment.h"
 #import <AVFoundation/AVFoundation.h>
 #import <GameController/GameController.h>
@@ -723,6 +724,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
 }
 
 - (void)startMinecraftLaunch {
+    [PJGameLogs beginVersion:self.metadata[@"id"] instance:getPrefObject(@"general.game_directory")];
     [PocketJStarPrompt recordSessionStart];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int minVersion = [self.metadata[@"javaVersion"][@"majorVersion"] intValue];
@@ -742,6 +744,7 @@ static NSNotificationName const FluidButtonSlidePreferenceDidChangeNotification 
         [PocketJStarPrompt recordSessionWithDuration:
             [[NSDate date] timeIntervalSinceDate:startedAt]];
         PocketJGameStartupFinish(self.startupSession, code);
+        [PJGameLogs finishWithCode:code];
     });
 }
 

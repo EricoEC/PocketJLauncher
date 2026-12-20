@@ -1,5 +1,7 @@
+#import "Core/PJGameLogs.h"
 #include "PocketJEnvironment.h"
 #import "ModernLaunchViewController.h"
+#import "ModernSettingsViewController.h"
 #import "PocketJSymbols.h"
 
 #import "AccountListViewController.h"
@@ -22,6 +24,7 @@
 @property(nonatomic) UILabel *selectedVersionLabel;
 @property(nonatomic) UILabel *selectedAccountLabel;
 @property(nonatomic) UILabel *statusLabel;
+@property(nonatomic) UIButton *previousFailure;
 @property(nonatomic) UIButton *playButton;
 @property(nonatomic) UIButton *runJarButton;
 @property(nonatomic) UIButton *pauseButton;
@@ -95,6 +98,9 @@
     [self refreshUpdateBanner];
     [self applyCommunityVisibility];
     [self reloadContent];
+    NSDictionary *failure = PJGameLogs.lastProblem;
+    self.previousFailure.hidden = !failure;
+    if (failure) [self.previousFailure setTitle:[NSString stringWithFormat:localize(@"上次启动：%@ · 查看日志 ›",nil),failure[@"reason"] ?: localize(@"异常中断",nil)] forState:UIControlStateNormal];
     if (!self.didPlayIntro) {
         self.didPlayIntro = YES;
         [PocketJMotion revealViews:self.contentStack.arrangedSubviews];
@@ -415,6 +421,13 @@
     self.progressView.hidden = YES;
     [status addArrangedSubview:self.progressView];
 
+    self.previousFailure = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.previousFailure.titleLabel.numberOfLines = 0;
+    self.previousFailure.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.previousFailure.titleLabel.adjustsFontForContentSizeCategory = YES;
+    self.previousFailure.hidden = YES;
+    [self.previousFailure addTarget:self action:@selector(openPreviousFailure) forControlEvents:UIControlEventTouchUpInside];
+    [content addArrangedSubview:self.previousFailure];
     [content addArrangedSubview:[self makeCommunityRow]];
 
     UIImage *homeBrandImage = [UIImage imageNamed:@"PocketJHomeBrand"];
@@ -931,6 +944,21 @@
     picker.popoverPresentationController.sourceView = sender;
     picker.popoverPresentationController.sourceRect = sender.bounds;
     [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)openPreviousFailure {
+    NSString *path = PJGameLogs.lastProblem[@"path"];
+    if (!path.length) { self.previousFailure.hidden = YES; return; }
+    for (UIViewController *tab in self.tabBarController.viewControllers) {
+        if (![tab isKindOfClass:UINavigationController.class]) continue;
+        UINavigationController *nav = (id)tab;
+        ModernSettingsViewController *settings = (id)nav.viewControllers.firstObject;
+        if (![settings isKindOfClass:ModernSettingsViewController.class]) continue;
+        [nav popToRootViewControllerAnimated:NO];
+        self.tabBarController.selectedViewController = nav;
+        [settings openGameLogAtPath:path];
+        return;
+    }
 }
 
 - (void)openAccountsTab {

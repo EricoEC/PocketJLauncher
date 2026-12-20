@@ -201,6 +201,8 @@ add_executable(PocketJLauncher
   PocketJCompatPreflight.m
   PocketJArchiveService.m
   PocketJCrashDiagnostics.m
+  Core/PJGameLogs.m
+  PJLogHistoryController.m
   PocketJModSearchIndex.m
   PocketJChineseModSearch.m
   PocketJModpackImporter.m

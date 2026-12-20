@@ -1,3 +1,4 @@
+#import "Core/PJGameLogs.h"
 #include "PocketJEnvironment.h"
 #import <mach-o/dyld.h>
 #import <spawn.h>
@@ -141,6 +142,7 @@ void init_redirectStdio() {
     NSString *home = @(PocketJGetEnv("POCKETJ_HOME"));
     NSString *currName = [home stringByAppendingPathComponent:@"latestlog.txt"];
     NSString *oldName = [home stringByAppendingPathComponent:@"latestlog.old.txt"];
+    [PJGameLogs prepareInHome:home];
     [fm removeItemAtPath:oldName error:nil];
     [fm moveItemAtPath:currName toPath:oldName error:nil];
 

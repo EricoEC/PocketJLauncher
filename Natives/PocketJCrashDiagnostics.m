@@ -20,6 +20,7 @@
         return @{@"kind":@"ebe-mixin", @"title":@"Enhanced Block Entities 注入失败", @"hint":hint};
     }
     NSArray *rules=@[
+        @{@"match":@"Failed to create mod instance. ModID: physicsmod",@"kind":@"physicsmod",@"title":@"Physics Mod 初始化失败",@"hint":@"检查 PhysX 原生库错误，尝试停用 Physics Mod。"},
         @{@"match":@"ClassNotFoundException: net.fabricmc.loader.impl.launch.knot.KnotClient", @"kind":@"fabric-loader", @"title":@"缺少 Fabric Loader 入口", @"hint":@"联网重试此实例以补齐 Fabric Loader 依赖。若文件已存在但损坏，请开启完整性检查后重试。"},
         @{@"match":@"dlsym(RTLD_DEFAULT, main)",@"kind":@"native-entry",@"title":@"可能原因：Java 启动入口不可见",@"hint":@"请使用包含原生入口导出修复的安装包；这不是模组报错。"},
         @{@"match":@"java.lang.OutOfMemoryError",@"kind":@"heap",@"title":@"可能原因：Java 内存不足",@"hint":@"检查实例内存设置、渲染距离与模组占用；不要超过设备可用内存。"},

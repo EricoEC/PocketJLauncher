@@ -1,3 +1,6 @@
+#import "PJLogHistoryController.h"
+#import "PocketJCrashDiagnostics.h"
+#import "Core/PJGameLogs.h"
 #include "PocketJEnvironment.h"
 #import "ModernSettingsViewController.h"
 #import "PocketJSymbols.h"
@@ -1233,81 +1236,10 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
     NSString *path =
         [NSString stringWithFormat:@"%s/latestlog.txt", PocketJGetEnv("POCKETJ_HOME")];
     if ([action isEqualToString:@"viewLog"]) {
-        NSString *text =
-            [NSString stringWithContentsOfFile:path
-                                      encoding:NSUTF8StringEncoding
-                                         error:nil];
-        UIViewController *viewer = [UIViewController new];
-        viewer.title = localize(@"诊断日志", nil);
-        UITextView *textView = [UITextView new];
-        textView.translatesAutoresizingMaskIntoConstraints = NO;
-        textView.editable = NO;
-        textView.font =
-            [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
-        textView.text = text.length ? text : localize(@"暂无日志", nil);
-        textView.adjustsFontForContentSizeCategory = YES;
-        viewer.view.backgroundColor = UIColor.systemBackgroundColor;
-        [viewer.view addSubview:textView];
-
-        UIButton *issueButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        UIButton *mailButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        issueButton.translatesAutoresizingMaskIntoConstraints = NO;
-        mailButton.translatesAutoresizingMaskIntoConstraints = NO;
-        [issueButton setTitle:localize(@"提交 Issue", nil) forState:UIControlStateNormal];
-        [mailButton setTitle:localize(@"发送反馈邮件", nil) forState:UIControlStateNormal];
-        [issueButton setImage:[UIImage pj_symbolNamed:@"exclamationmark.bubble.fill"]
-                     forState:UIControlStateNormal];
-        [mailButton setImage:[UIImage pj_symbolNamed:@"envelope.fill"]
-                    forState:UIControlStateNormal];
-        issueButton.tintColor = ModernUITheme.accentColor;
-        mailButton.tintColor = ModernUITheme.accentColor;
-        issueButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-        mailButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-        issueButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-        mailButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-        issueButton.imageEdgeInsets = UIEdgeInsetsMake(0, -6, 0, 0);
-        mailButton.imageEdgeInsets = UIEdgeInsetsMake(0, -6, 0, 0);
-        [issueButton addTarget:self action:@selector(openIssueReporter)
-              forControlEvents:UIControlEventTouchUpInside];
-        [mailButton addTarget:self action:@selector(openFeedbackMail)
-             forControlEvents:UIControlEventTouchUpInside];
-        if (@available(iOS 15.0, *)) {
-            issueButton.configuration = [ModernUITheme
-                actionButtonConfigurationWithTitle:localize(@"提交 Issue", nil)
-                image:[UIImage pj_symbolNamed:@"exclamationmark.bubble.fill"]
-                tint:ModernUITheme.accentColor prominent:YES];
-            mailButton.configuration = [ModernUITheme
-                actionButtonConfigurationWithTitle:localize(@"发送反馈邮件", nil)
-                image:[UIImage pj_symbolNamed:@"envelope.fill"]
-                tint:ModernUITheme.accentColor prominent:NO];
-        } else {
-            issueButton.backgroundColor = ModernUITheme.accentColor;
-            [issueButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-            mailButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
-            [ModernUITheme styleContinuousButton:issueButton cornerRadius:14];
-            [ModernUITheme styleContinuousButton:mailButton cornerRadius:14];
-        }
-        UIStackView *buttons = [[UIStackView alloc]
-            initWithArrangedSubviews:@[issueButton, mailButton]];
-        buttons.translatesAutoresizingMaskIntoConstraints = NO;
-        buttons.axis = UILayoutConstraintAxisVertical;
-        buttons.spacing = 10;
-        buttons.distribution = UIStackViewDistributionFillEqually;
-        [viewer.view addSubview:buttons];
-        UILayoutGuide *safe = viewer.view.safeAreaLayoutGuide;
-        [NSLayoutConstraint activateConstraints:@[
-            [textView.topAnchor constraintEqualToAnchor:safe.topAnchor],
-            [textView.leadingAnchor constraintEqualToAnchor:viewer.view.leadingAnchor constant:12],
-            [textView.trailingAnchor constraintEqualToAnchor:viewer.view.trailingAnchor constant:-12],
-            [textView.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-12],
-            [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-            [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-            [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-            [issueButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
-            [mailButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
-        ]];
-        self.displayedLogPath = path;
-        [self.navigationController pushViewController:viewer animated:YES];
+        PJLogHistoryController *history = [[PJLogHistoryController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        __weak typeof(self) owner = self;
+        history.openLog = ^(NSString *file) { [owner openGameLogAtPath:file]; };
+        [self.navigationController pushViewController:history animated:YES];
     } else if ([action isEqualToString:@"shareLog"]) {
         if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
             showDialog(localize(@"Error", nil), localize(@"暂无可导出的日志", nil));
@@ -1321,6 +1253,96 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
         share.popoverPresentationController.sourceRect = cell.bounds;
         [self presentViewController:share animated:YES completion:nil];
     }
+}
+
+- (void)openGameLogAtPath:(NSString *)path {
+    UIViewController *viewer = [UIViewController new];
+    viewer.title = localize(@"诊断日志", nil);
+    UITextView *textView = [UITextView new];
+    textView.translatesAutoresizingMaskIntoConstraints = NO;
+    textView.editable = NO;
+    textView.font =
+        [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    textView.text = localize(@"正在读取日志…",nil);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        // Keep the full file for export, but bound TextKit memory for huge crash dumps.
+        unsigned long long bytes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize;
+        NSUInteger limit = 4 * 1024 * 1024;
+        NSString *text = [PocketJCrashDiagnostics tailAtPath:path limit:limit];
+        if (bytes > limit) text = [localize(@"仅显示最后 4 MB，分享可导出完整日志。\n",nil) stringByAppendingString:text];
+        dispatch_async(dispatch_get_main_queue(), ^{ textView.text = text.length ? text : localize(@"暂无日志",nil); });
+    });
+    textView.adjustsFontForContentSizeCategory = YES;
+    viewer.view.backgroundColor = UIColor.systemBackgroundColor;
+    [viewer.view addSubview:textView];
+
+    UIButton *issueButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *mailButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    issueButton.translatesAutoresizingMaskIntoConstraints = NO;
+    mailButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [issueButton setTitle:localize(@"提交 Issue", nil) forState:UIControlStateNormal];
+    [mailButton setTitle:localize(@"发送反馈邮件", nil) forState:UIControlStateNormal];
+    [issueButton setImage:[UIImage pj_symbolNamed:@"exclamationmark.bubble.fill"]
+                 forState:UIControlStateNormal];
+    [mailButton setImage:[UIImage pj_symbolNamed:@"envelope.fill"]
+                forState:UIControlStateNormal];
+    issueButton.tintColor = ModernUITheme.accentColor;
+    mailButton.tintColor = ModernUITheme.accentColor;
+    issueButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    mailButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    issueButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    mailButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    issueButton.imageEdgeInsets = UIEdgeInsetsMake(0, -6, 0, 0);
+    mailButton.imageEdgeInsets = UIEdgeInsetsMake(0, -6, 0, 0);
+    [issueButton addTarget:self action:@selector(openIssueReporter)
+          forControlEvents:UIControlEventTouchUpInside];
+    [mailButton addTarget:self action:@selector(openFeedbackMail)
+         forControlEvents:UIControlEventTouchUpInside];
+    if (@available(iOS 15.0, *)) {
+        issueButton.configuration = [ModernUITheme
+            actionButtonConfigurationWithTitle:localize(@"提交 Issue", nil)
+            image:[UIImage pj_symbolNamed:@"exclamationmark.bubble.fill"]
+            tint:ModernUITheme.accentColor prominent:YES];
+        mailButton.configuration = [ModernUITheme
+            actionButtonConfigurationWithTitle:localize(@"发送反馈邮件", nil)
+            image:[UIImage pj_symbolNamed:@"envelope.fill"]
+            tint:ModernUITheme.accentColor prominent:NO];
+    } else {
+        issueButton.backgroundColor = ModernUITheme.accentColor;
+        [issueButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        mailButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
+        [ModernUITheme styleContinuousButton:issueButton cornerRadius:14];
+        [ModernUITheme styleContinuousButton:mailButton cornerRadius:14];
+    }
+    UIStackView *buttons = [[UIStackView alloc]
+        initWithArrangedSubviews:@[issueButton, mailButton]];
+    buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    buttons.axis = UILayoutConstraintAxisVertical;
+    buttons.spacing = 10;
+    buttons.distribution = UIStackViewDistributionFillEqually;
+    [viewer.view addSubview:buttons];
+    UILayoutGuide *safe = viewer.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [textView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [textView.leadingAnchor constraintEqualToAnchor:viewer.view.leadingAnchor constant:12],
+        [textView.trailingAnchor constraintEqualToAnchor:viewer.view.trailingAnchor constant:-12],
+        [textView.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-12],
+        [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+        [issueButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
+        [mailButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
+    ]];
+    self.displayedLogPath = path;
+    viewer.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(shareDisplayedLog:)];
+    [self.navigationController pushViewController:viewer animated:YES];
+}
+
+- (void)shareDisplayedLog:(UIBarButtonItem *)sender {
+    NSURL *url = [NSURL fileURLWithPath:self.displayedLogPath];
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = sender;
+    [self.navigationController.topViewController presentViewController:share animated:YES completion:nil];
 }
 
 - (void)glassActionPressed:(UIButton *)sender {
@@ -1359,9 +1381,9 @@ static NSString *PocketJAvatarCacheKey(NSString *URLString) {
         if (logData.length > 0) {
             [composer addAttachmentData:logData
                                mimeType:@"text/plain"
-                               fileName:@"latestlog.txt"];
+                               fileName:self.displayedLogPath.lastPathComponent];
         }
-        [self presentViewController:composer animated:YES completion:nil];
+        [self.navigationController.topViewController presentViewController:composer animated:YES completion:nil];
         return;
     }
     NSURLComponents *components = [NSURLComponents componentsWithString:@"mailto:report@epoxn.com"];
