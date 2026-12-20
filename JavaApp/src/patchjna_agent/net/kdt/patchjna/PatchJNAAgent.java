@@ -11,6 +11,17 @@ public class PatchJNAAgent implements ClassFileTransformer {
     public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
     ProtectionDomain protectionDomain, byte[] classfileBuffer) throws IllegalClassFormatException {
         byte[] transformeredByteCode = classfileBuffer;
+        if ("net/neoforged/fml/loading/ImmediateWindowHandler".equals(className) &&
+                Boolean.getBoolean("pocketj.neo.vanillaSplash")) {
+            try {
+                byte[] patched = vanillaSplash(classfileBuffer);
+                System.out.println("[PocketJ] NeoForge splash: " + (patched == classfileBuffer ? "unknown layout" : "vanilla"));
+                return patched;
+            } catch (IOException | RuntimeException e) {
+                System.err.println("[PocketJ] Unknown NeoForge early display: " + e);
+                return classfileBuffer;
+            }
+        }
         if (className.equals("com/mojang/blaze3d/vertex/UberGpuBuffer$UberGpuBufferHeap") &&
             "1".equals(System.getenv("POCKETJ_ANGLE_26_TEXTURE_BUFFER_WORKAROUND"))) {
             try {
@@ -202,6 +213,63 @@ public class PatchJNAAgent implements ClassFileTransformer {
         out.flush();
         if (!changed) throw new IOException("max-id-bound wrapper not found");
         return bytes.toByteArray();
+    }
+
+    // FML 10 imports a desktop GL texture into Minecraft. MobileGlues reports
+    // format 0. Use FML's own disabled-display branch for this process only.
+    // Preserve instruction offsets, stack maps, and all other config reads.
+    static byte[] vanillaSplash(byte[] b) throws IOException {
+        int n = u2(b, 8), p = 10;
+        String[] text = new String[n];
+        int[] cp = new int[n];
+        for (int i = 1; i < n; i++) {
+            cp[i] = p;
+            switch (b[p++]) {
+                case 1: int len = u2(b,p); text[i] = new String(b,p+2,len,"UTF-8"); p += 2+len; break;
+                case 5: case 6: p += 8; i++; break;
+                case 7: case 8: case 16: case 19: case 20: p += 2; break;
+                case 15: p += 3; break;
+                case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18: p += 4; break;
+                default: throw new IOException("Invalid constant");
+            }
+        }
+        String config = "net/neoforged/fml/loading/FMLConfig";
+        int field = -1, getter = -1;
+        for (int i = 1; i < n; i++) {
+            int r = cp[i];
+            if (b[r] != 9 && b[r] != 10) continue;
+            String owner = text[u2(b,cp[u2(b,r+1)]+1)];
+            int nt = cp[u2(b,r+3)];
+            String name = text[u2(b,nt+1)], desc = text[u2(b,nt+3)];
+            if ((config+"$ConfigValue").equals(owner) && "EARLY_WINDOW_CONTROL".equals(name)) field = i;
+            if (config.equals(owner) && "getBoolConfigValue".equals(name) &&
+                ("(L"+config+"$ConfigValue;)Z").equals(desc)) getter = i;
+        }
+        if (field < 0 || getter < 0) return b;
+        p += 8 + 2*u2(b,p+6);
+        int fields = u2(b,p); p += 2;
+        while (fields-- > 0) p = skipMember(b,p);
+        int methods = u2(b,p); p += 2;
+        while (methods-- > 0) {
+            if ("load".equals(text[u2(b,p+2)])) {
+                int a = p+8;
+                for (int k = u2(b,p+6); k > 0; k--, a += 6+(int)u4(b,a+2)) {
+                    if (!"Code".equals(text[u2(b,a)])) continue;
+                    int end = a+14+(int)u4(b,a+10);
+                    for (int x = a+14; x+8 < end; x++) {
+                        if ((b[x]&255)==178 && u2(b,x+1)==field && (b[x+3]&255)==184 &&
+                                u2(b,x+4)==getter && (b[x+6]&255)==154) {
+                            byte[] out = b.clone();
+                            out[x] = 3; // iconst_0
+                            java.util.Arrays.fill(out,x+1,x+6,(byte)0);
+                            return out;
+                        }
+                    }
+                }
+            }
+            p = skipMember(b,p);
+        }
+        return b;
     }
 
     private static int u2(byte[] data, int offset) {

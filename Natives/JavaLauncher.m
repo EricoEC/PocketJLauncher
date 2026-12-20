@@ -599,6 +599,9 @@ static int launchWithWorkspace(NSString *username, id launchTarget, int width, i
     }
 
     // Disable Forge 1.16.x early progress window
+    if (!launchJar && [launchTarget[@"id"] hasPrefix:@"neoforge-21.11."]) {
+        margv[++margc] = "-Dpocketj.neo.vanillaSplash=true";
+    }
     margv[++margc] = "-Dfml.earlyprogresswindow=false";
 
     // Load java
